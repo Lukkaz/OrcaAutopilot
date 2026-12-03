@@ -1,5 +1,5 @@
 import {
-  atom, Badge, Box, Button, Card, Code, env, Grid, Heading, IconButton, Image, Input, Textarea, Link, plugin, read, Row, Select, Separator, set,
+  atom, Badge, Box, Button, Card, Code, env, Grid, Heading, IconButton, Image, Input, Textarea, Link, List, ListItem, plugin, read, Row, Select, Separator, set,
   Progress, RelativeTime, Spinner, Stack, Text, type PanelContext, type Tone
 } from 'orca'
 import type { Overview, OverviewProject, ProjectInventory, IssuePreview, TaskRepository, AutomationMode, DashboardAction, DashboardSnapshot, DashboardTask } from './protocol'
@@ -8,7 +8,7 @@ const inventory = atom<ProjectInventory | null>(null)
 const inventoryError = atom('')
 const inventoryLoading = atom(false)
 const selectedProject = atom<string | null>(null)
-const projectSearch = atom('')
+const projectMenu = atom<{query:string; page:number} | null>(null)
 const projectPage = atom(0)
 const overview = atom<Overview | null>(null)
 const overviewError = atom('')
@@ -180,7 +180,7 @@ async function request(action?: DashboardAction | 'tick', expectedProject?: stri
 
 export function setup(ctx: PanelContext) {
   set(selectedProject,null)
-  set(projectSearch,'')
+  set(projectMenu,null)
   ctx.subscriptions.push(plugin.on('dashboard.changed', receive), plugin.on('dashboard.inventoryChanged',value=>{
     inventoryUpdate(value)
     if (overviewRefreshDue(Date.now())) void refreshOverview()
@@ -453,7 +453,7 @@ function canSelect(p: Project, coordinator: DashboardSnapshot | null) {
   return p.local && !p.hidden && p.kind === 'git' && !!coordinator && !['Running','Paused','Blocked'].includes(coordinator.status)
 }
 async function selectProject(id: string | null) {
-  set(projectSearch,'')
+  set(projectMenu,null)
   set(selectedProject,id)
   set(expandedTask,null)
   set(drawer,null)
@@ -713,31 +713,42 @@ function projectOptions(projects: Project[]) {
 
 function projectPicker(projects: Project[], selected: string | null) {
   const options = projectOptions(projects)
-  const query = read(projectSearch)
-  const search = (text:string) => text.trim().normalize('NFC').toLocaleLowerCase(env.locale)
+  const current = selected ? 'project:'+selected : 'all'
+  const currentLabel = options.find(option=>option.value===current)?.label ?? 'Project unavailable'
+  const menu = read(projectMenu)
+  const query = menu?.query ?? ''
+  const normalize = (text:string) => text.trim().normalize('NFC').toLocaleLowerCase(env.locale)
   const matchesFor = (text:string) => {
-    const term = search(text)
-    return options.filter(option => search(option.label).includes(term))
+    const term = normalize(text)
+    return term ? options.filter(option=>normalize(option.label).includes(term)) : options
   }
-  const searching = !!query.trim()
-  const matches = searching ? matchesFor(query) : []
+  const matches = matchesFor(query)
+  const pageSize = 12
+  const pages = Math.max(1, Math.ceil(matches.length / pageSize))
+  const page = Math.min(menu?.page ?? 0, pages-1)
   const choose = (value:string) => selectProject(value === 'all' ? null : value.slice(8))
+  const edit = (text:string) => set(projectMenu,{query:text,page:0})
   return <Stack gap="xs">
-    <Row gap="sm" align="center">
-      <Box grow minWidth={0}><Input type="search" label="Search projects" labelHidden value={query} placeholder="Search projects"
-      onChange={text=>set(projectSearch,text)} onSubmit={text=>{
-        const first = text.trim() && matchesFor(text)[0]
-        if (first) return choose(first.value)
-      }}/></Box>
-      {!searching && <Box width="51%" minWidth={0}><Select label="Orca project" labelHidden value={selected ? 'project:'+selected : 'all'}
-        options={options} onChange={choose}/></Box>}
-    </Row>
-    {searching && matches.slice(0,8).map(option=><Button key={option.value} size="sm"
-      onPress={()=>choose(option.value)}>{option.label}</Button>)}
-    {searching && !matches.length && <Text muted>No matching projects.</Text>}
-    {matches.length > 8 && <Select label="More matching projects" value="" placeholder="Choose a project"
-      options={matches.slice(8)} onChange={choose}/>}
-    {!!query && <Button size="sm" variant="ghost" onPress={()=>set(projectSearch,'')}>Clear search</Button>}
+    <Box direction="row" align="center" gap="none" border radius="md" background="muted">
+      <Box grow minWidth={0}><Input type="search" label="Orca project" labelHidden value={query}
+        placeholder={currentLabel} onChange={edit} onSubmit={text=>{
+          if (!text.trim()) {
+            set(projectMenu,menu ? null : {query:'',page:0})
+            return
+          }
+          const first = matchesFor(text)[0]
+          if (first) return choose(first.value)
+        }}/></Box>
+      <IconButton icon={menu ? 'collapse' : 'expand'} label={menu ? 'Close project list' : 'Show projects'}
+        variant="ghost" size="sm" onPress={()=>set(projectMenu,menu ? null : {query:'',page:0})}/>
+    </Box>
+    {menu && <Box border radius="md" background="card">
+      {matches.length ? <Box maxHeight={220} scroll="y"><List label="Matching projects">
+        {matches.slice(page*pageSize,(page+1)*pageSize).map(option=>
+          <ListItem key={option.value} title={option.label} current={option.value===current} onPress={()=>choose(option.value)}/>)}
+      </List></Box> : <Box padding="sm"><Text muted>No matching projects.</Text></Box>}
+      {pages>1 && pageControls(page,pages,next=>set(projectMenu,{query,page:next}),'projects')}
+    </Box>}
   </Stack>
 }
 

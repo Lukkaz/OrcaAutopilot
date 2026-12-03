@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.7
+
+- Combined project search and selection in one editable field. Type to filter or use its chevron to browse. Picking a project closes the list and shows the selection in the same field.
+
 ## 0.1.6
 
 - Added per-assignment remaining-effort bars to the team and project pipelines. Agents report completed and remaining units from their own plans. Work discovered during implementation, review or remediation can raise the remaining estimate.

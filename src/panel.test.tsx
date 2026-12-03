@@ -2,6 +2,14 @@ import { assert, mockHost, mount, test } from 'orca/testing'
 import type { DashboardAction, DashboardSnapshot, DashboardTask, OverviewProject, ProjectInventory } from './protocol'
 import * as panel from './panel'
 
+const projectField = {type:'Input' as const, label:'Orca project'}
+const projectOption = (name:string) => ({type:'ListItem' as const, label:name})
+
+async function chooseProject(view:Awaited<ReturnType<typeof mount>>, name:string) {
+  if (!view.find(projectOption(name))) await view.press({label:'Show projects'})
+  await view.press(projectOption(name))
+}
+
 const local = {id:'one', name:'Example', kind:'git' as const, local:true, hidden:false, workspaces:3, working:2, waiting:1, partial:false}
 const inventory: ProjectInventory = { projects:[local], partial:false }
 const fresh: DashboardSnapshot = {
@@ -87,7 +95,7 @@ test('remaining effort follows the current assignment across aggregate and selec
   assert.ok(view.find({text:'1 active claim'}))
   assert.equal(view.find(bar)?.props.value,40)
   assert.ok(view.find({text:'40% remaining'}))
-  await view.select({label:'Orca project'},'project:one')
+  await chooseProject(view,'Example')
   checkAssignmentHeader()
   assert.equal(view.find(bar)?.props.value,40)
   await view.press({label:'Inspect #8'})
@@ -135,7 +143,7 @@ test('a newer peer handoff replaces cached stages while verified local controls 
   }})})
   assert.ok(view.find({text:'New peer reviewer'}))
   assert.equal(view.find({text:'Former author'}),null)
-  await view.select({label:'Orca project'},'project:one')
+  await chooseProject(view,'Example')
   assert.equal(view.find({text:'Removed from queue'}),null)
   assert.ok(view.find({text:'New peer reviewer'}))
   await view.press({label:'Inspect #1'})
@@ -167,21 +175,21 @@ test('origin replacement removes the previous repository from All and the select
   assert.ok(view.find({text:'Previous origin task'}))
   await view.post('dashboard.changed',{...fresh,revision:20})
   assert.equal(view.find({text:'Previous origin task'}),null)
-  await view.select({label:'Orca project'},'project:one')
+  await chooseProject(view,'Example')
   assert.equal(view.find({text:'Previous origin task'}),null)
   await view.post('dashboard.changed',{...data,revision:30,observedRepository:'team/new',
     tasks:[{...task,id:'new-5',issue:'#5',title:'Replacement origin task'}]})
   assert.equal(view.find({text:'Previous origin task'}),null)
   assert.ok(view.find({text:'Replacement origin task'}))
   assert.ok(view.find({text:'1+'}))
-  await view.select({label:'Orca project'},'all')
+  await chooseProject(view,'All')
   assert.equal(view.find({text:'Previous origin task'}),null)
   assert.ok(view.find({text:'Replacement origin task'}))
   source={repository:'team/latest',observedAt:40,task:{...task,title:'Newly verified origin'}}
   await view.press({label:'Refresh'})
   assert.equal(view.find({text:'Replacement origin task'}),null)
   assert.ok(view.find({text:'Newly verified origin'}))
-  await view.select({label:'Orca project'},'project:one')
+  await chooseProject(view,'Example')
   assert.equal(view.find({text:'Settings'}),null)
   assert.ok(view.find({text:'Newly verified origin'}))
   assert.deepEqual(view.errors,[])
@@ -201,41 +209,64 @@ test('project autocomplete sorts the inventory and searches without changing the
     'dashboard.overview':()=>({observedAt:1,partial:false,projects:[]}),
     'dashboard.action':action=>{ actions.push(action); return running }
   }})})
-  const picker = {label:'Orca project'}
-  const search = {label:'Search projects'}
-  const type = (text:string) => view.type(search,text,{replace:true})
-  const labels = () => (view.find(picker)?.props.options as {label:string}[]).map(option=>option.label)
+  const type = (text:string) => view.type(projectField,text,{replace:true})
+  const options = () => view.findAll({type:'ListItem'}).map(item=>item.label)
+  const committed = () => view.find(projectField)?.props.placeholder
   const expected = ['All','all (local, git, reserved)','alpha (local, git, a)','Alpha (remote, git, z)','Example','project 2','Project 10']
-  assert.deepEqual(labels(),expected)
+  assert.equal(view.findAll({type:'Input'}).length,1)
+  assert.equal(view.find({type:'Select'}),null)
+  assert.equal(committed(),'All')
+  assert.equal(view.valueOf(projectField),'')
+  assert.deepEqual(options(),[])
+
+  await view.submit(projectField)
+  assert.deepEqual(options(),expected)
+  assert.equal(view.find(projectOption('All'))?.props.current,true)
   await view.post('dashboard.inventoryChanged',{projects:[...projects].reverse(),partial:false})
-  assert.deepEqual(labels(),expected)
+  assert.deepEqual(options(),expected)
+  await view.press({label:'Close project list'})
+  assert.deepEqual(options(),[])
 
   await type(' PROJect ')
   assert.ok(view.find({text:'All projects'}))
-  assert.deepEqual(view.findAll({type:'Button',text:/^project \d+$/i}).map(item=>item.text),['project 2','Project 10'])
-  await view.submit(search)
-  assert.equal(view.valueOf(picker),'project:two')
-  assert.equal(view.valueOf(search),'')
+  assert.deepEqual(options(),['project 2','Project 10'])
+  await view.submit(projectField)
+  assert.equal(committed(),'project 2')
+  assert.equal(view.valueOf(projectField),'')
+  assert.deepEqual(options(),[])
   assert.ok(view.find({text:'Read-only project view.'}))
 
   await type('ALPHA')
-  await view.press({text:'Alpha (remote, git, z)'})
-  assert.equal(view.valueOf(picker),'project:z')
+  await view.press(projectOption('Alpha (remote, git, z)'))
+  assert.equal(committed(),'Alpha (remote, git, z)')
   await type('absent')
   assert.ok(view.find({text:'No matching projects.'}))
-  await view.submit(search)
-  await view.press({text:'Clear search'})
-  assert.equal(view.valueOf(picker),'project:z')
+  await view.submit(projectField)
+  assert.ok(view.find({text:'No matching projects.'}))
+  await view.press({label:'Close project list'})
+  assert.equal(committed(),'Alpha (remote, git, z)')
+  assert.equal(view.valueOf(projectField),'')
+  await view.press({label:'Show projects'})
+  assert.equal(view.find(projectOption('Alpha (remote, git, z)'))?.props.current,true)
 
   await type('all')
-  await view.press({type:'Button',text:'All'})
-  assert.equal(view.valueOf(picker),'all')
-  await view.post('dashboard.inventoryChanged',{partial:false,projects:Array.from({length:10},(_,i)=>({
+  await view.press(projectOption('All'))
+  assert.equal(committed(),'All')
+  await view.post('dashboard.inventoryChanged',{partial:false,projects:Array.from({length:15},(_,i)=>({
     ...local,id:'item'+i,name:'Item '+i
   }))})
   await type('item')
-  await view.select({label:'More matching projects'},'project:item8')
-  assert.equal(view.valueOf(picker),'project:item8')
+  assert.equal(view.find({type:'Select'}),null)
+  assert.deepEqual(options(),Array.from({length:12},(_,i)=>'Item '+i))
+  await view.press({text:'Next projects'})
+  assert.deepEqual(options(),['Item 12','Item 13','Item 14'])
+  await view.press({text:'Previous projects'})
+  assert.ok(view.find(projectOption('Item 0')))
+  await view.press({text:'Next projects'})
+  await view.press(projectOption('Item 13'))
+  assert.equal(committed(),'Item 13')
+  assert.equal(view.valueOf(projectField),'')
+  assert.deepEqual(options(),[])
   assert.deepEqual(actions,[])
   assert.deepEqual(view.errors,[])
   assert.deepEqual(view.warnings,[])
@@ -254,9 +285,9 @@ test('discovery is read-only and onboarding is explicit', async () => {
   const view = await mount(panel, { host })
   assert.deepEqual(actions, [])
   assert.equal(view.find({ text: 'Start' }), null)
-  await view.type({label:'Search projects'},'exam')
+  await view.type(projectField,'exam')
   assert.deepEqual(actions,[])
-  await view.press({type:'Button',text:'Example'})
+  await view.press(projectOption('Example'))
   await view.press({ text: 'Finish setup' })
   assert.deepEqual(actions, [{ type: 'selectRepository', repositoryId: 'one' }, { type: 'finishOnboarding' }])
   await view.post('dashboard.changed', fresh)
@@ -279,7 +310,7 @@ test('shows reported task actions and worker failures', async () => {
     }
   } })
   const view = await mount(panel, { host })
-  await view.select({label:'Orca project'},'project:one')
+  await chooseProject(view,'Example')
   assert.equal(view.find({ text: 'Approve' }), null)
   await view.press({ label: 'Inspect #3' })
   await view.press({ text: 'Retry' })
@@ -297,7 +328,7 @@ test('sends a supported mode change for the selected project', async () => {
     'dashboard.action': action => { actions.push(action); return data }
   } })
   const view = await mount(panel, { host })
-  await view.select({label:'Orca project'},'project:one')
+  await chooseProject(view,'Example')
   await view.press({text:'Settings'})
   await view.select({ label: 'Automation mode' }, 'automatic')
   assert.deepEqual(actions, [{ type: 'setMode', mode: 'automatic' }])
@@ -317,7 +348,7 @@ test('issue creation requires submission and opens links only in the observed re
     'dashboard.createIssue': input => { submissions.push(input); return { number: 31 } }
   } })
   const view = await mount(panel, { host })
-  await view.select({label:'Orca project'},'project:one')
+  await chooseProject(view,'Example')
   await view.press({label:'Inspect #2'})
   assert.ok(view.find({ text: 'Open issue' }))
   assert.ok(view.find({ text: 'Open workspace' }))
@@ -347,7 +378,7 @@ test('emergency stop reaches the viewed project while a manual sync is still pen
     'dashboard.tick': () => { tickStarted(); return tickResult },
     'dashboard.action': action => { actions.push(action); stopStarted(); return stopResult }
   } }) })
-  await view.select({label:'Orca project'},'project:one')
+  await chooseProject(view,'Example')
   const tick = view.press({ text: 'Sync now' })
   await syncing
   const stop = view.press({ text: 'Emergency stop' })
@@ -376,7 +407,7 @@ test('a maintainer reviews the full issue and digest before a separate ready con
     'dashboard.confirmReady':input=>{writes.push(input);return {issueNumber:15}}
   }})})
   assert.equal(view.find({text:'Confirm ready designation'}),null)
-  await view.select({label:'Orca project'},'project:one')
+  await chooseProject(view,'Example')
   await view.press({text:'Tasks'})
   await view.type({label:'Open issue number'},'15')
   await view.press({text:'Preview issue'})
@@ -404,7 +435,7 @@ test('workstation reports show assigned agents, expire, and require explicit sha
   }}})
   const view = await mount(panel,{host})
   assert.deepEqual(actions,[])
-  await view.select({label:'Orca project'},'project:one')
+  await chooseProject(view,'Example')
   assert.ok(view.find({text:/Idle at last report.*0 agents assigned/}))
   assert.ok(view.find({text:'Offline or sharing stopped'}))
   await view.press({text:'Share workstation presence'})
@@ -445,14 +476,14 @@ test('locked coordinator leaves other projects inspectable and All targets emerg
     'dashboard.inventory':()=>({partial:false,projects:[local,secondary,remote]}),'dashboard.overview':()=>({observedAt:1,partial:false,projects:[]}), 'dashboard.get':()=>running,
     'dashboard.action':action=>{actions.push(action);return {...running,revision:2,status:'Stopped',controls:[]}}
   }})})
-  await view.select({label:'Orca project'},'project:two')
+  await chooseProject(view,'Other repository')
   assert.ok(view.find({text:'Read-only project view.'}))
   assert.ok(view.find({text:'7'}))
   assert.equal(view.find({text:'7 Autopilot roles assigned'}),null)
   assert.equal(view.find({text:'Settings'}),null)
-  await view.select({label:'Orca project'},'project:remote')
+  await chooseProject(view,'Remote folder')
   assert.ok(view.find({text:/Folder.*Remote.*Hidden/}))
-  await view.select({label:'Orca project'},'all')
+  await chooseProject(view,'All')
   assert.deepEqual(actions,[])
   await view.press({text:/Emergency stop.*Example/})
   assert.deepEqual(actions,[{type:'emergencyStop',projectId:'one'}])
@@ -482,9 +513,9 @@ test('All remains selectable during a project switch and hides late coordinator 
     'dashboard.overview':()=>({observedAt:1,partial:false,projects:[]}), 'dashboard.get':()=>fresh,
     'dashboard.action':action=>{requested.push(action);started();return result}
   }})})
-  const choosing=view.select({label:'Orca project'},'project:two')
+  const choosing=chooseProject(view,'Second')
   await selectionStarted
-  const all=view.select({label:'Orca project'},'all')
+  const all=chooseProject(view,'All')
   finish({...fresh,repositoryId:'two',revision:3,controls:['start']})
   await Promise.all([choosing,all])
   assert.ok(view.find({text:'Live task pipeline'}))
@@ -526,7 +557,7 @@ test('All combines owned issues with unlinked native sessions before onboarding'
   await view.press({label:'Refresh'})
   assert.ok(view.find({text:'Live reviewer handoff'}))
   assert.equal(view.find({text:'Review update'}),null)
-  await view.select({label:'Orca project'},'project:one')
+  await chooseProject(view,'Example')
   assert.ok(view.find({text:'Visible project tasks'}))
   await view.unmount()
 })
