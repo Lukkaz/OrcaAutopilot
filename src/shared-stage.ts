@@ -1,14 +1,28 @@
 import type { PipelineConfig, PipelineTask } from './pipeline'
 import { provider } from './metadata.ts'
 import { workflowState, type WorkflowState } from './workflow.ts'
+import { parseEffortEstimate, parseReportedEffort } from './effort.ts'
+import type { ReportedEffort } from './protocol'
 
-export type StageSample = {state:WorkflowState; attempts:number; role?:'author'|'reviewer'; provider?:'codex'|'claude'; head?:string}
+export type StageSample = {state:WorkflowState; attempts:number; role?:'author'|'reviewer'; provider?:'codex'|'claude'; head?:string; effort?:ReportedEffort}
 export type SharedStage = StageSample & {version:1; issue:number; generation:number; execution:string; at:number}
 type ClaimIdentity = Pick<SharedStage,'issue'|'generation'|'execution'> & {heartbeatAt:number}
 const states = new Set<WorkflowState>(['DISCOVERED','QUEUED','CLAIMED','PROVISIONING','IMPLEMENTING','IMPLEMENTATION_VALIDATION',
   'PR_CREATED','REVIEWING','CI_PENDING','REMEDIATION_REQUIRED','REMEDIATING','READY_TO_MERGE','MERGING','MERGED',
   'CLEANUP_PENDING','COMPLETE','BLOCKED','FAILED','CANCELLED','RECOVERY_REQUIRED'])
-const fields = new Set(['version','issue','generation','execution','at','state','attempts','role','provider','head'])
+const fields = new Set(['version','issue','generation','execution','at','state','attempts','role','provider','head','effort'])
+
+/** Assignment IDs also bind private completion receipts. Only the four numeric fields leave the local journal. */
+export function taskEffort(t:PipelineTask, now=Date.now()):ReportedEffort|undefined {
+  const a=t.assignment
+  if (!a || !t.effort || t.paused || t.pending || t.retryWait || !a.startedAt || a.deadline<=now ||
+      !((t.phase==='working' && a.role==='author' && t.workspace===a.workspace && (!t.head || t.head===a.startHead)) ||
+        (t.phase==='reviewing' && a.role==='reviewer' && t.head===a.startHead && t.reviewWorkspaces?.some(
+          w=>w.head===t.head && w.workspace===a.workspace && !!w.terminal && w.terminal===t.reviewer)))) return
+  const e=parseEffortEstimate(t.effort,a.id)
+  if (!e || e.observedAt<a.startedAt-1000 || e.observedAt>now+1000 || now-e.observedAt>15*60_000) return
+  return {completedUnits:e.completedUnits,remainingUnits:e.remainingUnits,percentRemaining:e.percentRemaining,observedAt:e.observedAt}
+}
 
 export function parseSharedStage(raw:unknown, claim:ClaimIdentity): SharedStage | undefined {
   if (!raw || typeof raw!=='object' || Array.isArray(raw) || Object.keys(raw).some(k=>!fields.has(k))) return
@@ -21,7 +35,14 @@ export function parseSharedStage(raw:unknown, claim:ClaimIdentity): SharedStage 
       (s.role!==undefined && s.role!=='author' && s.role!=='reviewer') ||
       (s.provider!==undefined && s.provider!=='codex' && s.provider!=='claude') ||
       (s.head!==undefined && (typeof s.head!=='string' || !/^[a-f0-9]{40}$/.test(s.head)))) return
-  return s
+  if (s.effort === undefined) return s
+  const {effort,...stage} = s
+  const valid = parseReportedEffort(effort)
+  // A missing or invalid optional reading must never deny a regular heartbeat or verified workflow stage.
+  if (!valid || !s.head || valid.observedAt>s.at+60_000 || s.at-valid.observedAt>15*60_000 ||
+      !((s.role==='author' && (s.state==='IMPLEMENTING' || s.state==='REMEDIATING')) ||
+        (s.role==='reviewer' && s.state==='REVIEWING'))) return stage
+  return {...stage,effort:valid}
 }
 
 export function stageSample(config:PipelineConfig, task:PipelineTask):StageSample {
@@ -33,6 +54,8 @@ export function stageSample(config:PipelineConfig, task:PipelineTask):StageSampl
   }
   const head = task.head ?? task.authoredHead ?? task.assignment?.startHead
   if (head && /^[a-f0-9]{40}$/.test(head)) sample.head = head
+  const effort = taskEffort(task)
+  if (effort && sample.head) sample.effort=effort
   return sample
 }
 

@@ -32,7 +32,8 @@ test('overview observes consented repositories once, retains partial sources and
 
 test('handoff uses the ledger that supplied the stage even without a local installation ID',async()=>{
   const local:DashboardTask={id:'1',issue:'#1',title:'Issue',stage:'active',state:'Implementing',dependencies:[],validation:'',activity:[],actions:['pause'],retries:0}
-  const review:DashboardTask={...local,stage:'review',state:'REVIEWING',role:'reviewer',agent:'claude',actions:[]}
+  const effort={completedUnits:1,remainingUnits:1,observedAt:Date.now(),percentRemaining:50}
+  const review:DashboardTask={...local,stage:'review',state:'REVIEWING',role:'reviewer',agent:'claude',actions:[],effort}
   const owner={issue:1,installation:'other',execution:'peer',developer:'bob',heartbeatAt:Date.now(),expiresAt:Date.now()+60000}
   let otherLedgerReads=0
   const profile={project:'p',consent:'team/a',mode:'assisted' as const}
@@ -44,12 +45,14 @@ test('handoff uses the ledger that supplied the stage even without a local insta
   })
   assert.equal(otherLedgerReads,0)
   assert.equal(result.projects[0].tasks[0].state,'REVIEWING')
+  assert.deepEqual(result.projects[0].tasks[0].effort,effort)
   assert.deepEqual(result.projects[0].tasks[0].actions,[])
   assert.deepEqual(result.projects[0].claims,[owner])
   const [expired]=observedTasks([],[],[review],[{...owner,expiresAt:Date.now()-1}])
   assert.equal(expired.state,'Lease expired')
   assert.equal(expired.agent,undefined)
   assert.equal(expired.role,undefined)
+  assert.equal(expired.effort,undefined)
 })
 
 test('ownership-only results populate partial task rows',async()=>{

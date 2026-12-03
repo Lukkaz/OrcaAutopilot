@@ -1,4 +1,6 @@
 import { parseSharedStage, type StageSample } from './shared-stage.ts'
+import { createHash } from 'node:crypto'
+import { Buffer } from 'node:buffer'
 import type { MergeIntent } from './merge'
 import { parseWorkflowLabels, type WorkflowLabels } from './labels.ts'
 export type GhRunner = (args: string[]) => Promise<string>
@@ -74,7 +76,7 @@ const queryHeader = 'query($owner:String!,$name:String!,$ref:String!'
 const lookup = queryHeader + '){repository(owner:$owner,name:$name){defaultBranchRef{name target{oid}} ref(qualifiedName:$ref){target{oid}}}}'
 const read = 'query($owner:String!,$name:String!,$expr:String!){repository(owner:$owner,name:$name){object(expression:$expr){... on Blob{text isTruncated}}}}'
 const write = 'mutation($repo:String!,$branch:String!,$oid:GitObjectID!,$path:String!,$content:Base64String!,$message:String!){createCommitOnBranch(input:{branch:{repositoryNameWithOwner:$repo,branchName:$branch},expectedHeadOid:$oid,message:{headline:$message},fileChanges:{additions:[{path:$path,contents:$content}]}}){commit{oid}}}'
-const writeStage = 'mutation($repo:String!,$branch:String!,$oid:GitObjectID!,$path:String!,$content:Base64String!,$stagePath:String!,$stageContent:Base64String!,$message:String!){createCommitOnBranch(input:{branch:{repositoryNameWithOwner:$repo,branchName:$branch},expectedHeadOid:$oid,message:{headline:$message},fileChanges:{additions:[{path:$path,contents:$content},{path:$stagePath,contents:$stageContent}]}}){commit{oid}}}'
+const writeStage = 'mutation($repo:String!,$branch:String!,$oid:GitObjectID!,$path:String!,$content:Base64String!,$stagePath:String!,$stageContent:Base64String!,$effortPath:String!,$effortContent:Base64String!,$message:String!){createCommitOnBranch(input:{branch:{repositoryNameWithOwner:$repo,branchName:$branch},expectedHeadOid:$oid,message:{headline:$message},fileChanges:{additions:[{path:$path,contents:$content},{path:$stagePath,contents:$stageContent},{path:$effortPath,contents:$effortContent}]}}){commit{oid}}}'
 function integer(n: unknown): n is number {
   return typeof n === 'number' && Number.isSafeInteger(n) && n > 0
 }
@@ -211,8 +213,15 @@ export class GitHub {
       const stage = parseSharedStage({...sample,version:1,issue:claim.issue,generation:claim.generation,
         execution:claim.execution,at:claim.heartbeatAt},claim)
       if (!stage) throw new Error('Unsupported task stage report')
+      // Older clients accept only the original stage keys. Binding the estimate to this Git blob
+      // prevents reuse after a legacy writer replaces it, even within the same heartbeat second.
+      const {effort,...legacyStage}=stage
+      const stageText=JSON.stringify(legacyStage,null,2)+'\n'
+      const stageOid=createHash('sha1').update('blob '+Buffer.byteLength(stageText)+'\0'+stageText).digest('hex')
       additions.stagePath = 'progress/'+claim.issue+'.json'
-      additions.stageContent = encode(JSON.stringify(stage))
+      additions.stageContent = encode(stageText)
+      additions.effortPath = 'progress/'+claim.issue+'.effort.json'
+      additions.effortContent = encode(JSON.stringify(effort ? {version:1,stageOid,effort} : null))
     }
     const response = JSON.parse(await this.graphql(sample ? writeStage : write, {...additions,repo:this.repository, branch:coordinationBranch, oid, path:ledgerPath(claim.issue),
       content: encode(record), message: `Autopilot claim #${claim.issue} generation ${claim.generation}`}))

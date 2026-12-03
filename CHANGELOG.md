@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.6
+
+- Added per-assignment remaining-effort bars to the team and project pipelines. Agents report completed and remaining units from their own plans. Work discovered during implementation, review or remediation can raise the remaining estimate.
+- Updated the native dashboard layout and made reporting freshness visible. A task without an estimate still shows its observed workflow state.
+
 ## 0.1.5
 
 - The project picker keeps **All** first and sorts project names alphabetically, including numeric names. Type to narrow the suggestions, then choose a match or press Enter. Searching preserves the running coordinator.

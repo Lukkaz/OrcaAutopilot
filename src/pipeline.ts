@@ -1,5 +1,6 @@
 import { observe, workflowState, type WorkflowState } from './workflow'
 import { metadata, taskOrder, type RoleAgents, type IssueMetadata, type Provider } from './metadata'
+import { parseEffortEstimate, type EffortEstimate } from './effort'
 
 export interface PipelineConfig {
   roleAgents?: RoleAgents
@@ -26,6 +27,7 @@ export interface ReviewFinding {severity: 'blocker' | 'major' | 'minor' | 'info'
 export type Phase = 'queued' | 'implement' | 'working' | 'pull' | 'review' | 'reviewing' |
   'checks' | 'approval' | 'merge' | 'remediate' | 'cleanup' | 'complete' | 'blocked' | 'cancelled'
 export interface PipelineTask extends PipelineIssue {
+  effort?: EffortEstimate
   phase: Phase
   failure?: boolean
   history?: {state: WorkflowState; at: string}[]
@@ -69,6 +71,7 @@ export interface PipelineStore {
   save(run: PipelineRun): Promise<void>
 }
 export interface PipelineExecution {
+  readEffort?(config: PipelineConfig, task: PipelineTask): Promise<EffortEstimate | undefined>
   create(config: PipelineConfig, task: PipelineTask): Promise<{workspace: string; branch: string; localBranch?: string; baseSha?: string}>
   launch(config: PipelineConfig, task: PipelineTask, role: 'implement' | 'review' | 'remediate', checkpoint?:()=>Promise<void>): Promise<string>
   stopTerminal?(task:PipelineTask,workspace:string,terminal:string):Promise<void>
@@ -134,6 +137,7 @@ function validate(config: PipelineConfig, issues: PipelineIssue[]) {
 }
 
 function transition(t: PipelineTask, phase: Phase, reason?: string) {
+  if (t.phase !== phase || !['working','reviewing'].includes(phase)) delete t.effort
   t.phase = phase
   t.reason = reason
   observe(t,workflowState(t))
@@ -313,7 +317,18 @@ export class PipelineController {
       case 'working': case 'reviewing': {
         const review = t.phase === 'reviewing'
         const report = await this.execution.poll(t, review ? 'reviewer' : 'author')
-        if (report.state === 'waiting') return
+        if (report.state === 'waiting') {
+          // Agent effort is advisory. Only the completion receipt and actual host state drive transitions.
+          const assignment = t.assignment?.id
+          let next: EffortEstimate | undefined
+          if (assignment && this.execution.readEffort) {
+            try { next = parseEffortEstimate(await this.execution.readEffort(c,t),assignment) }
+            catch { /* An absent, unreadable or partially written checkpoint supplies no estimate. */ }
+          }
+          if (next) t.effort = next
+          else delete t.effort
+          return
+        }
         if (report.state === 'failed') return transition(t, 'blocked', report.detail || 'Agent failed')
         if (!review) {
           t.authoredHead = report.head

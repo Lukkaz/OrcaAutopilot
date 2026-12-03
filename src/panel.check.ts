@@ -1,7 +1,33 @@
 import { defineCheck } from 'orca/testing'
+import type { DashboardTask, Overview } from './protocol'
+
+const observedAt=Date.now()
+const issues:DashboardTask[]=[
+  {id:'issue-42',issue:'#42',title:'Resume interrupted builds',stage:'active',state:'IMPLEMENTING',role:'author',agent:'codex',
+    effort:{completedUnits:5,remainingUnits:3,percentRemaining:38,observedAt:observedAt-2*60_000},
+    validation:'Executor checkpoint received.',retries:0,dependencies:[],actions:[],activity:[]},
+  {id:'issue-39',issue:'#39',title:'Stream deployment logs',stage:'review',state:'REVIEWING',role:'reviewer',
+    validation:'Reviewing the published head.',retries:0,dependencies:[],actions:[],activity:[]},
+  {id:'issue-34',issue:'#34',title:'Index the build manifest',stage:'complete',state:'Merged',
+    validation:'GitHub confirmed the merge.',retries:0,dependencies:[],actions:[],activity:[]}
+]
+const preview:Overview={observedAt,partial:false,projects:[{
+  projectId:'tools',repository:'studio/build-tools',policy:{base:'main',branchProtection:'enabled',mode:'assisted'},
+  tasks:issues,claims:[{issue:42,installation:'workstation-2',developer:'Mira',execution:'execution-42',
+    heartbeatAt:observedAt,expiresAt:observedAt+10*60_000}],
+  stations:[{id:'workstation-2',assigned:1,at:observedAt-60_000}],
+  sources:{tasks:'current',claims:'current',stations:'current'}
+}]}
 
 export default defineCheck({
   fresh: {},
+  agentEstimate:{requests:{
+    'dashboard.inventory':{projects:[{id:'tools',name:'Build tools',kind:'git',local:true,hidden:false,workspaces:3,
+      working:1,waiting:0,partial:false}],partial:false},
+    'dashboard.get':{revision:observedAt,repositoryId:null,repositories:[],onboarded:false,mode:'observe',
+      settingsEditable:false,status:'Idle',readiness:[],permissions:[],modes:[],controls:[],tasks:[],activity:[],audit:[]},
+    'dashboard.overview':preview
+  }},
   allProjects: {results:{
     'project.list': {projects:[
       {id:'tools', name:'Developer tools', kind:'git', hostId:'local', path:'/projects/tools'},

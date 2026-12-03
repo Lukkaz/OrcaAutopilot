@@ -19,6 +19,12 @@ Repository writers are trusted. Protect the coordination branch against deletion
 
 The `reserveMergeIntent(claim, intent)` method verifies current ownership and PR binding, then atomically creates a permanent record under `merge-intents/<pr>/<head>.json`. An existing record returns false. An ambiguous write throws and prevents enqueue. Renewing or releasing the lease preserves intent records.
 
+## Reporting task effort
+
+When publishing a stage, the owner writes the lease heartbeat, the v1 stage at `progress/<issue>.json` and `progress/<issue>.effort.json` in the same expected-head commit. The effort file contains four numeric fields and the Git blob ID of that exact stage, or JSON `null` to clear the estimate. Assignment receipt IDs stay in the local journal. Stage JSON uses two-space indentation and a trailing newline. A compact v1 stage rewritten by an older client therefore has a different blob ID even if its fields and heartbeat second match.
+
+A reader first pins the coordination revision. It reads the claim and both progress files at that revision and requires matching ownership generation, heartbeat, stage blob ID and role. Once a PR exists, its observed head must also match. A report older than 15 minutes supplies no current effort value. Missing reports leave ordinary claim, stage and CI observations available.
+
 ## Live verification
 
 On December 3, 2026, two Windows Node clients invoked this adapter with separate `gh` subprocesses against issue 2 in the authorized disposable repository `Lukkaz/orcaautopilot-live-20261203`. Both read the same coordination head before either submitted its mutation.

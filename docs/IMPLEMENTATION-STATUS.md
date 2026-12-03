@@ -1,5 +1,9 @@
 # Implementation status
 
+## Assignment effort in 0.1.6
+
+A Windows Codex author reported 8 completed and 2 remaining effort units, followed by 10 completed and 0 remaining. The native execution adapter read 20% and 0% while Orca still identified the agent as working. The separately verified completion receipt established when the assignment finished. The estimate uses the agent's current plan and can change as scope changes. [Recorded live assignment](STUDIO-EFFORT-PILOT.md)
+
 ## Studio review in 0.1.5
 
 The review covered distributed claims, guarded actions, team reporting, task visibility and the project picker. The evidence records the scoped code findings, disposable GitHub runs, and steps requiring a second developer. [Adversarial review](ADVERSARIAL-REVIEW.md) · [Two-machine procedure](STUDIO-QUALIFICATION.md)

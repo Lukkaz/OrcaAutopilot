@@ -14,6 +14,8 @@ Post the full snapshot on `dashboard.changed` after changes. Use a nondecreasing
 
 The worker expects engineFor(...).action(issueNumber, action) to revalidate an advertised task action before applying it. Numeric IDs identify tracked issues. The engine supplies the available actions on each task. Manual mode permits discovery only. Supervised is the default and uses manual merge. Autonomous requires explicit selection, trusted guarded queue configuration and an observed merge queue rule on the default branch. The engine must recheck current policy before starting an autonomous run.
 
+Active assignment rows may include an `effort` observation containing `completedUnits`, `remainingUnits`, `percentRemaining` and `observedAt`. The worker derives the percentage from the two nonnegative unit counts in the latest valid plan report. Their sum must be positive. A positive amount on both sides displays between 1% and 99% after rounding. The label identifies the work of the current assignment. Its outcome, the review verdict and the CI state are independently verified.
+
 An idle, onboarded repository can change mode through `setMode`. The dashboard displays observed agent activity. Workstation presence shares the assigned count for that repository when enabled.
 
 dashboard.tick accepts no input and returns the reconciled snapshot. It rejects unless the persisted scheduler status is Running. The worker serializes manual and timer ticks with task actions. Refresh reads current local task state while GitHub discovery refreshes in the background on a five-minute cache with jitter and exponential failure backoff.

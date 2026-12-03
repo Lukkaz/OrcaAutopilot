@@ -1,6 +1,25 @@
 import { assert, test } from 'orca/testing'
-import { stageDue, stageSample, parseSharedStage } from './shared-stage'
+import { stageDue, stageSample, parseSharedStage, taskEffort } from './shared-stage'
 import type { PipelineConfig, PipelineTask } from './pipeline'
+
+test('effort is scoped to the author or exact reviewed head, worktree and assignment, and the nonce stays private',()=>{
+  const now=Date.now(),id='40a0f02d-d58b-4ca1-987e-e75ae0d99534', head='a'.repeat(40)
+  const publicFields={completedUnits:4,remainingUnits:6,percentRemaining:60,observedAt:now}
+  const task:PipelineTask={number:1,title:'a',dependsOn:[],phase:'working',workspace:'author',head,attempts:0,
+    terminals:['author-terminal'],activity:[],effort:{...publicFields,assignment:id},
+    assignment:{id,role:'author',workspace:'author',startHead:head,startedAt:now-10000,deadline:now+3600000}}
+  assert.deepEqual(taskEffort(task,now),publicFields)
+  for(const delta of [{paused:true},{phase:'blocked' as const},{workspace:'other'},{head:'b'.repeat(40)},
+    {assignment:{...task.assignment!,id:'12341234-1234-4234-8234-123412341234'}}]) assert.equal(taskEffort({...task,...delta},now),undefined)
+  assert.equal(taskEffort(task,now+16*60000),undefined)
+  task.phase='reviewing'
+  task.assignment={...task.assignment!,role:'reviewer',workspace:'review'}
+  task.reviewer='review-terminal'
+  assert.equal(taskEffort(task,now),undefined)
+  task.reviewWorkspaces=[{workspace:'review',terminal:task.reviewer,branch:'review',head}]
+  assert.deepEqual(taskEffort(task,now),publicFields)
+  assert.equal(taskEffort({...task,reviewer:'old'},now),undefined)
+})
 
 test('stage reporting carries only controlled execution metadata and rate limits updates',()=>{
   const config:PipelineConfig={id:'run',repository:'team/repo',projectId:'local',base:'main',agent:'codex',roleAgents:{review:'claude'},maxRemediations:3}

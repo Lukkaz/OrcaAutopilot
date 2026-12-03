@@ -62,6 +62,34 @@ function fixture() {
   }
   return {controller, store, tick, events, remote, github, execution}
 }
+test('agent effort updates and failures are observational and a new assignment cannot reuse an old reading',async()=>{
+  const f=fixture()
+  const id='40a0f02d-d58b-4ca1-987e-e75ae0d99534', newer='12341234-1234-4234-8234-123412341234'
+  const startedAt=Date.now()
+  const checkpoint={assignment:id,completedUnits:3,remainingUnits:1,percentRemaining:25,observedAt:startedAt}
+  const run=await f.controller().start(config,[issue])
+  Object.assign(run.tasks[0],{phase:'working',workspace:'w',
+    assignment:{id,workspace:'w',startHead:first,role:'author',startedAt,deadline:startedAt+600000}})
+  await f.store.save(run)
+  f.execution.poll=async()=>({state:'waiting'})
+  f.execution.readEffort=async()=>checkpoint
+  assert.deepEqual((await f.tick(1)).tasks[0].effort,checkpoint)
+  f.execution.readEffort=async()=>{throw Error('transient read')}
+  const absent=(await f.tick(1)).tasks[0]
+  assert.equal(absent.phase,'working')
+  assert.equal(absent.effort,undefined)
+  const changed=(await f.controller().get())!
+  changed.tasks[0].assignment!.id=newer
+  await f.store.save(changed)
+  f.execution.readEffort=async()=>checkpoint
+  assert.equal((await f.tick(1)).tasks[0].effort,undefined)
+  f.execution.readEffort=async()=>({...checkpoint,assignment:newer})
+  assert.equal((await f.tick(1)).tasks[0].effort?.assignment,newer)
+  f.execution.poll=async()=>({state:'done',head:first})
+  const completed=(await f.tick(1)).tasks[0]
+  assert.equal(completed.phase,'pull')
+  assert.equal(completed.effort,undefined)
+})
 test('pause persists for a blocked run so the operator can resume after reconciliation',async()=>{
   const f=fixture(), c=f.controller()
   const run=await c.start(config,[issue])

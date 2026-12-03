@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer'
+import { parseReportedEffort } from './effort'
 import type { AutomationMode, DashboardTask, Overview, OverviewProject, Ownership, Station } from './protocol'
 import { display, projectPull } from './worker-observability'
 
@@ -28,12 +29,14 @@ async function sharedSources(repo:string, read:Readers) {
 
 function summary(task:DashboardTask,repository:string): DashboardTask {
   const pr = projectPull(task.pr,repository)
+  const effort = parseReportedEffort(task.effort)
   return { id:display(task.id,128), issue:display(task.issue,28), title:display(task.title,140),
     state:display(task.state,72), stage:task.stage, retries:task.retries, validation:display(task.validation,180),
     ...(pr ? {pr} : {}),
     ...(task.agent ? {agent:display(task.agent,48)} : {}),
     ...(task.head && /^[a-f0-9]{40}$/.test(task.head) ? {head:task.head} : {}),
     ...(task.role ? {role:task.role} : {}),
+    ...(effort ? {effort} : {}),
     ...(task.workspace && display(task.workspace,256)===task.workspace ? {workspace:task.workspace} : {}),
     dependencies:task.dependencies.slice(0,10).map(d=>display(d,20)), actions:[], activity:task.activity.slice(0,3).map(a=>display(a,96)) }
 }
@@ -48,7 +51,7 @@ export function observedTasks(tracked:DashboardTask[], ready:DashboardTask[], pr
     const issue = '#'+claim.issue
     const task = shared.get(issue)
     if (claim.expiresAt<=now && task && task.stage!=='complete' && task.stage!=='blocked') {
-      shared.set(issue,{...task,stage:'blocked',state:'Lease expired',role:undefined,agent:undefined})
+      shared.set(issue,{...task,stage:'blocked',state:'Lease expired',role:undefined,agent:undefined,effort:undefined})
     }
   }
   const owners = new Map(claims.filter(claim=>claim.expiresAt>now).map(claim=>['#'+claim.issue,claim]))
