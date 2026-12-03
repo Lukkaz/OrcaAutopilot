@@ -82,11 +82,65 @@ test('issue creation requires submission and opens links only in the observed re
   assert.ok(view.find({ text: 'Open workspace' }))
   assert.equal(view.find({ text: 'Open pull request' }), null)
   await view.type({ label: 'Issue title' }, 'New task')
-  await view.type({ label: 'Description' }, 'Some details')
+  await view.type({ label: 'Description' }, 'Some details', {replace:true})
   assert.equal(submissions.length, 0)
   await view.press({ text: 'Create issue' })
   assert.deepEqual(submissions, [{ repository, title: 'New task', body: 'Some details' }])
   assert.ok(view.find({ text: 'Open created issue #31' }))
   assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('emergency stop reaches the viewed project while a manual sync is still pending', async () => {
+  const running: DashboardSnapshot = { ...fresh, status: 'Running', repositoryId: 'one', controls: ['pause','emergencyStop'] }
+  let tickStarted!: () => void, stopStarted!: () => void
+  const syncing = new Promise<void>(resolve => { tickStarted = resolve })
+  const stopping = new Promise<void>(resolve => { stopStarted = resolve })
+  let finishTick!: (snapshot: DashboardSnapshot) => void, finishStop!: (snapshot: DashboardSnapshot) => void
+  const tickResult = new Promise<DashboardSnapshot>(resolve => { finishTick = resolve })
+  const stopResult = new Promise<DashboardSnapshot>(resolve => { finishStop = resolve })
+  const actions: DashboardAction[] = []
+  const view = await mount(panel, { host: mockHost({ requests: {
+    'dashboard.get': () => running,
+    'dashboard.tick': () => { tickStarted(); return tickResult },
+    'dashboard.action': action => { actions.push(action); stopStarted(); return stopResult }
+  } }) })
+  const tick = view.press({ text: 'Sync now' })
+  await syncing
+  const stop = view.press({ text: 'Emergency stop' })
+  await stopping
+  assert.deepEqual(actions, [{ type: 'emergencyStop', projectId: 'one' }])
+  finishStop({ ...running, revision: 3, status: 'Stopped', controls: [] })
+  finishTick({ ...running, revision: 2 })
+  await Promise.all([stop,tick])
+  assert.ok(view.find({ text: 'Stopped' }))
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('a maintainer reviews the full issue and digest before a separate ready confirmation', async () => {
+  const repository = {projectId:'p',fullName:'example/repo',nodeId:'node'}
+  const selection = {repository,issueNumber:15}
+  const digest = 'd'.repeat(64)
+  const body = '<script>literal issue text</script>\n\n## Checks\n- Preserve whitespace'
+  const writes: unknown[] = []
+  const view = await mount(panel,{host:mockHost({requests:{
+    'dashboard.get':()=>({...fresh,issueRepository:repository}),
+    'dashboard.previewIssue': input => {
+      assert.deepEqual(input,selection)
+      return {issueNumber:15,title:'Review me',body,digest,readyLabel:'team:ready',maintainer:'dev',alreadyDesignated:false}
+    },
+    'dashboard.confirmReady':input=>{writes.push(input);return {issueNumber:15}}
+  }})})
+  assert.equal(view.find({text:'Confirm ready designation'}),null)
+  await view.type({label:'Open issue number'},'15')
+  await view.press({text:'Preview issue'})
+  assert.ok(view.find({text:'Review me'}))
+  assert.ok(view.find({text:body}))
+  assert.ok(view.find({text:digest}))
+  assert.equal(writes.length,0)
+  await view.press({text:'Confirm ready designation'})
+  assert.deepEqual(writes,[{...selection,digest}])
+  assert.ok(view.find({text:'Ready designation confirmed for #15'}))
   await view.unmount()
 })

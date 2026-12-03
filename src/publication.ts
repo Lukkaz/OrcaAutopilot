@@ -1,0 +1,35 @@
+import type { Claim, GhRunner } from './github'
+
+const refQuery = 'query($owner:String!,$name:String!,$ref:String!){repository(owner:$owner,name:$name){defaultBranchRef{name} ref(qualifiedName:$ref){target{oid}}}}'
+type Ref = { data: { repository: { defaultBranchRef: {name:string}; ref: {target:{oid:string}} | null } }; errors?: unknown }
+
+/** Establish a branch at the verified base before asking whether this exact ref is protected. */
+export async function checkPublication(
+  claim: Claim, base: string, previous: string | undefined, head: string,
+  verify: () => Promise<unknown>, run: GhRunner
+) {
+  const sha = /^[0-9a-f]{40}$/
+  if (!sha.test(base) || !sha.test(head) || (previous !== undefined && !sha.test(previous)) ||
+      !/^autopilot-[0-9]+-[a-f0-9-]+$/.test(claim.branch)) throw new Error('Invalid publication target')
+  const [owner,name] = claim.repository.split('/')
+  const ref = 'refs/heads/' + claim.branch
+  const api = ['api','--hostname','github.com']
+  const repo = 'repos/' + claim.repository
+  const lookup = JSON.parse(await run([...api,'graphql','-f','query=' + refQuery,
+    '-f','owner=' + owner,'-f','name=' + name,'-f','ref=' + ref])) as Ref
+  const remote = lookup.data?.repository
+  if (lookup.errors || !remote?.defaultBranchRef?.name || remote.defaultBranchRef.name === claim.branch ||
+      !Object.hasOwn(remote,'ref')) throw new Error('Cannot verify a non-default publication target')
+  if (remote.ref === null) {
+    if (previous) throw new Error('Previously published branch was removed')
+    await verify()
+    // A lost response is reconciled by the authenticated read below.
+    try { await run([...api,repo + '/git/refs','-X','POST','-f','ref=' + ref,'-f','sha=' + base]) } catch {}
+  }
+  const branch = JSON.parse(await run([...api,repo + '/branches/' + encodeURIComponent(claim.branch)]))
+  if (branch.name !== claim.branch || branch.protected !== false ||
+      ![previous ?? base,head].includes(branch.commit?.sha)) {
+    throw new Error('Target branch is protected, changed, or cannot be verified')
+  }
+  await verify()
+}

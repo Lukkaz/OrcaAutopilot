@@ -1,4 +1,9 @@
+import { observe, workflowState, type WorkflowState } from './workflow'
+import { metadata, provider, taskOrder, type RoleAgents, type IssueMetadata, type Provider } from './metadata'
+
 export interface PipelineConfig {
+  roleAgents?: RoleAgents
+  providerCaps?: Partial<Record<Provider,number>>
   id: string
   repository: string
   projectId: string
@@ -12,7 +17,7 @@ export interface PipelineConfig {
   agentTimeoutMs?: number
 }
 
-export interface PipelineIssue {
+export interface PipelineIssue extends IssueMetadata {
   number: number
   title: string
   body?: string
@@ -24,15 +29,18 @@ export type Phase = 'queued' | 'implement' | 'working' | 'pull' | 'review' | 're
   'checks' | 'approval' | 'merge' | 'remediate' | 'cleanup' | 'complete' | 'blocked' | 'cancelled'
 export interface PipelineTask extends PipelineIssue {
   phase: Phase
+  failure?: boolean
+  history?: {state: WorkflowState; at: string}[]
   attempts: number
   activity: string[]
   workspace?: string
   branch?: string
   localBranch?: string
+  reviewIntent?: {id:string;head:string;workspace?:string;launching?:boolean}
   initialPanes?: Record<string,{id:string; incarnation:string; outputAt:number}[]>
   cleanupJournal?: Record<string,{path:string;common:string;branch:string;head:string;confirmed:boolean}>
   reviewWorkspaces?: {workspace: string; branch: string; head: string; terminal?: string}[]
-  assignment?: {id: string; startHead: string; deadline: number; workspace: string; role: 'author' | 'reviewer'}
+  assignment?: {id: string; startHead: string; startedAt?: number; deadline: number; workspace: string; role: 'author' | 'reviewer'}
   completedTerminals?: {id: string; stateStartedAt: number}[]
   authoredHead?: string
   baseSha?: string
@@ -48,7 +56,9 @@ export interface PipelineTask extends PipelineIssue {
   reason?: string
   pending?: Phase
   paused?: boolean
+  retryWait?: { attempt: number; next: number; operation: string }
   retryPhase?: Phase
+  ciFailures?: string[]
 }
 export interface PipelineRun {
   config: PipelineConfig
@@ -61,7 +71,8 @@ export interface PipelineStore {
 }
 export interface PipelineExecution {
   create(config: PipelineConfig, task: PipelineTask): Promise<{workspace: string; branch: string; localBranch?: string; baseSha?: string}>
-  launch(config: PipelineConfig, task: PipelineTask, role: 'implement' | 'review' | 'remediate'): Promise<string>
+  launch(config: PipelineConfig, task: PipelineTask, role: 'implement' | 'review' | 'remediate', checkpoint?:()=>Promise<void>): Promise<string>
+  recoverReview?(config:PipelineConfig,task:PipelineTask):Promise<void>
   poll(task: PipelineTask, role: 'author' | 'reviewer'): Promise<{
     state: 'waiting' | 'done' | 'failed'; head?: string; approved?: boolean; detail?: string; findings?: ReviewFinding[]
   }>
@@ -70,15 +81,35 @@ export interface PipelineExecution {
 }
 export interface PipelineGithub {
   /** Acquire or renew the durable remote claim for this run/issue; reject if another run owns it. */
-  claim(config: PipelineConfig, task: PipelineTask): Promise<void>
+  claim(config: PipelineConfig, task: PipelineTask): Promise<void | { completedPr: number; url: string }>
   release(config: PipelineConfig, task: PipelineTask): Promise<void>
   pull(config: PipelineConfig, task: PipelineTask): Promise<{number: number; url: string; head: string}>
   inspect(config: PipelineConfig, task: PipelineTask): Promise<{
-    head: string; merged: boolean; checks: 'pending' | 'passed' | 'failed'; detail?: string
+    head: string; merged: boolean; checks: 'pending' | 'passed' | 'failed'; detail?: string; failedChecks?: string[]
   }>
   merge(config: PipelineConfig, task: PipelineTask, expectedHead: string): Promise<'waiting' | 'queued' | 'merged' | void>
 }
 const sha = /^[0-9a-f]{40}$/i
+export class RetryableRead extends Error {
+  constructor(readonly operation: string, detail: string, readonly contention = false) { super(detail) }
+}
+
+// Only wrap operations known to have no external side effects. GitHub error output can contain credentials.
+export async function safeRead<T>(operation: string, fn: () => Promise<T>): Promise<T> {
+  try { return await fn() }
+  catch (error) {
+    const text = error instanceof Error ? error.message : ''
+    if (/permission|forbidden|authentication|invalid|digest|unauthorized/i.test(text)) throw error
+    if (/rate limit|HTTP 429/i.test(text)) throw new RetryableRead(operation, 'GitHub rate limit')
+    if (/connectivity or timeout|network|ECONNRESET|ETIMEDOUT|EAI_AGAIN|HTTP 50[234]/i.test(text)) throw new RetryableRead(operation, 'Network or service temporarily unavailable')
+    throw error
+  }
+}
+
+class MergeConflict extends Error {}
+export function checkMergeConflict(state: string, mergeState: string) {
+  if (state === 'OPEN' && mergeState === 'DIRTY') throw new MergeConflict('Merge conflict. Pause and reconcile the PR branch with its base manually, preserving linear history. Retry to inspect the resolved head and obtain fresh review.')
+}
 const settled = (phase: Phase) => ['complete', 'cancelled', 'blocked'].includes(phase)
 function occupiesSlot(t: PipelineTask) {
   if (t.phase !== 'blocked') return !settled(t.phase) && t.phase !== 'queued'
@@ -112,12 +143,16 @@ function validate(config: PipelineConfig, issues: PipelineIssue[]) {
 function transition(t: PipelineTask, phase: Phase, reason?: string) {
   t.phase = phase
   t.reason = reason
+  observe(t,workflowState(t))
   t.activity.unshift(reason ? phase + ' — ' + reason : phase)
   t.activity.length = Math.min(t.activity.length, 100)
 }
 function remediate(t: PipelineTask, config: PipelineConfig, reason: string) {
   delete t.approvedHead
-  if (t.attempts >= config.maxRemediations) return transition(t, 'blocked', 'Remediation limit reached. ' + reason)
+  if (t.attempts >= config.maxRemediations) {
+    t.failure = true
+    return transition(t, 'blocked', 'Remediation limit reached. ' + reason)
+  }
   t.attempts++
   transition(t, 'remediate', reason)
 }
@@ -130,7 +165,21 @@ function recordHead(t: PipelineTask, head: string) {
 
 export class PipelineController {
   private tail: Promise<unknown> = Promise.resolve()
-  constructor(private store: PipelineStore, private execution: PipelineExecution, private github: PipelineGithub) {}
+  constructor(private store: PipelineStore, private execution: PipelineExecution, private github: PipelineGithub,
+    private clock: { now: () => number; random: () => number } = { now:Date.now, random:Math.random }, private checkpoint:()=>void = () => {}) {}
+  private defer(t: PipelineTask, error: unknown) {
+    if (!(error instanceof RetryableRead)) return false
+    const attempt = (t.retryWait?.operation === error.operation ? t.retryWait.attempt : 0) + 1
+    if (!error.contention && attempt > 6) {
+      delete t.retryWait
+      return false
+    }
+    const base = Math.min(300_000, 15_000 * 2 ** Math.min(5,attempt - 1))
+    const delay = Math.min(300_000, Math.round(base * (0.8 + 0.4 * this.clock.random())))
+    t.retryWait = { attempt:Math.min(attempt,7), next:this.clock.now() + delay, operation:error.operation }
+    transition(t,t.phase,error.operation + ': ' + error.message + '. Recheck at ' + new Date(t.retryWait.next).toISOString())
+    return true
+  }
   private serialized<T>(f: () => Promise<T>): Promise<T> {
     const result = this.tail.then(f)
     this.tail = result.catch(() => undefined)
@@ -142,7 +191,7 @@ export class PipelineController {
       validate(config, issues)
       const previous = await this.store.load()
       if (previous && previous.status !== 'complete') throw new Error('An unfinished run already exists')
-      const tasks: PipelineTask[] = [...issues].sort((a,b) => a.number - b.number)
+      const tasks: PipelineTask[] = issues.map(issue => ({...issue,...metadata(issue.body ?? '')})).sort(taskOrder)
         .map(issue => ({...issue, branch: 'autopilot-' + issue.number + '-' + config.id, phase: 'queued', attempts: 0, activity: ['queued'], terminals: []}))
       const run: PipelineRun = {config, status: 'running', tasks}
       await this.store.save(run)
@@ -175,11 +224,13 @@ export class PipelineController {
       } else throw new Error('Action unavailable for this task')
     })
   }
-  tick() {
+  tick(launchCapacity = Number.MAX_SAFE_INTEGER, heartbeatOnly = false) {
     return this.edit(async run => {
       if (run.status !== 'running') return
-      for (const t of run.tasks) {
-        if (t.paused || settled(t.phase)) continue
+      for (const t of [...run.tasks].sort(taskOrder)) {
+        this.checkpoint()
+        if (t.paused || settled(t.phase) || (t.retryWait && t.retryWait.next > this.clock.now())) continue
+        if (heartbeatOnly && (t.phase === 'queued' || t.pending)) continue
         if (t.pending) {
           transition(t, 'blocked', 'Reconcile interrupted ' + t.pending + ' operation before continuing')
           continue
@@ -191,24 +242,60 @@ export class PipelineController {
           if (active.length >= (run.config.concurrency ?? 1)) continue
         }
         const phase = t.phase
+        let waitForCapacity = false
+        if (phase === 'implement' || phase === 'review' || phase === 'remediate') {
+          const selected = provider(run.config,t,phase === 'implement' ? 'implementation' : phase === 'review' ? 'review' : 'remediation')
+          const live = run.tasks.filter(task => {
+            const terminal = task.assignment?.role === 'reviewer' ? task.reviewer : task.author
+            return task.phase === 'working' || task.phase === 'reviewing' ||
+              (task.phase === 'blocked' && !!task.assignment && !task.completedTerminals?.some(x => x.id === terminal))
+          })
+          const same = live.filter(task => provider(run.config,task,
+            task.assignment?.role === 'reviewer' || task.phase === 'reviewing' ? 'review' : task.attempts ? 'remediation' : 'implementation') === selected)
+          waitForCapacity = live.length >= launchCapacity || same.length >= (run.config.providerCaps?.[selected as Provider] ?? 2)
+        }
         const mutation = ['queued','implement','remediate','review','pull','merge','cleanup'].includes(phase)
         try {
-          await this.github.claim(run.config, t)
+          const result = await this.github.claim(run.config, t)
+          if (result) {
+            if (phase !== 'queued' || t.workspace || t.terminals.length || t.pending) throw new Error('Cannot adopt external completion after local execution')
+            t.pr = result.completedPr
+            t.url = result.url
+            delete t.retryWait
+            transition(t,'complete','Completed externally in verified merged PR #' + result.completedPr)
+            await this.store.save(run)
+            continue
+          }
         } catch (error) {
+          if (this.defer(t,error)) { await this.store.save(run); continue }
           t.retryPhase = phase
           transition(t, 'blocked', 'Remote ownership unavailable. ' + String(error))
           await this.store.save(run)
           continue
         }
+        this.checkpoint()
+        if (waitForCapacity || heartbeatOnly) continue
         if (mutation) {
+          if (phase === 'queued') observe(t,'CLAIMED')
           t.pending = phase
+          observe(t,workflowState(t))
           await this.store.save(run)
         }
         try {
-          await this.advance(run.config, t)
+          await this.advance(run.config, t, () => this.store.save(run))
+          if (t.retryWait && t.reason?.includes('. Recheck at ')) delete t.reason
+          delete t.retryWait
           delete t.pending
         } catch (error) {
-          if (!mutation) t.retryPhase = phase
+          if (this.defer(t,error)) {
+            delete t.pending
+            await this.store.save(run)
+            continue
+          }
+          if (error instanceof MergeConflict) {
+            delete t.pending
+            t.retryPhase = 'checks'
+          } else if (!mutation) t.retryPhase = phase
           transition(t, 'blocked', String(error))
         }
         await this.store.save(run)
@@ -220,16 +307,16 @@ export class PipelineController {
         run.tasks.some(t => t.phase === 'blocked' || t.phase === 'cancelled')) run.status = 'blocked'
     })
   }
-  private async advance(c: PipelineConfig, t: PipelineTask) {
+  private async advance(c: PipelineConfig, t: PipelineTask, checkpoint:()=>Promise<void>) {
     switch (t.phase) {
       case 'queued':
         Object.assign(t, await this.execution.create(c, t))
         return transition(t, 'implement')
       case 'implement': case 'remediate': case 'review': {
         const review = t.phase === 'review'
-        const terminal = await this.execution.launch(c, t, t.phase)
+        const terminal = await this.execution.launch(c, t, t.phase, checkpoint)
         if (!terminal || t.terminals.includes(terminal)) throw new Error('Expected a fresh agent terminal')
-        if (review) t.reviewer = terminal
+        if (review) { t.reviewer = terminal; delete t.reviewIntent }
         else t.author = terminal
         t.terminals.push(terminal)
         return transition(t, review ? 'reviewing' : 'working')
@@ -268,12 +355,25 @@ export class PipelineController {
           return transition(t, pr.merged ? 'blocked' : 'review', 'PR head changed')
         }
         if (!t.approvedHead || t.approvedHead !== pr.head) return transition(t, 'review')
-        if (pr.merged) return transition(t, 'cleanup')
+        if (pr.merged) {
+          observe(t,'MERGED')
+          return transition(t,'cleanup')
+        }
         if (t.submittedHead === pr.head) {
           if (pr.checks === 'failed') transition(t, 'blocked', 'Checks failed after queue submission; reconcile the queue entry')
           return
         }
-        if (pr.checks === 'failed') return remediate(t, c, pr.detail || 'Required checks failed')
+        if (pr.checks === 'failed') {
+          if (pr.failedChecks?.length) {
+            const signature = JSON.stringify([...new Set(pr.failedChecks)].sort())
+            if (t.ciFailures?.includes(signature)) {
+              t.failure = true
+              return transition(t,'blocked','Same CI checks failed after repair. Inspect the failing jobs before continuing. ' + (pr.detail ?? ''))
+            }
+            ;(t.ciFailures ??= []).push(signature)
+          }
+          return remediate(t, c, pr.detail || 'Required checks failed')
+        }
         if (pr.checks !== 'passed') return t.phase === 'merge' ? transition(t, 'checks') : undefined
         if (t.phase === 'approval') return
         if (t.phase === 'checks') return transition(t, c.assisted !== false ? 'approval' : 'merge')

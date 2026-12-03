@@ -1,4 +1,4 @@
-﻿# Testing and packaging
+# Testing and packaging
 
 The development environment used Orca 1.4.287, Node.js 26.12.1 and npm 11.20.0. From a trusted checkout, run `npm ci` then `npm run verify`. The latter stops at the first failing stage.
 
@@ -16,3 +16,14 @@ For live acceptance, record both contenders in a claim race, author and reviewer
 Review `git status --short` and `git ls-tree -r --name-only HEAD`. From the root of the verified commit, run `npm run build`. The command creates a ZIP in `.orca/releases/` with the manifest at its root and prints its full Git commit and SHA-256. Uncommitted edits and untracked files are excluded.
 
 Build twice with the same Git version at the same commit and compare the printed digests. Use `tar -tf <archive.zip>` to inspect the entries. Extract to an empty folder and run `orca plugin validate <extracted-folder>`. The build creates a local artifact.
+
+## Residual live acceptance matrix
+
+| Scenario | Local evidence | Live evidence still needed |
+| --- | --- | --- |
+| Delayed or missing provider startup | An absent Orca agent waits during the 90-second launch grace period. An expired assignment stops for reconciliation. | Delay detection and recovery for both Codex and Claude after host restart. |
+| Restart during PR publication | The recovery decision compares stored PR number, execution branch head and open PR head. Conflicting identities stay pending. | Interrupt each remote write and local checkpoint on two independent hosts. Check that only one PR and assignment survive. |
+| Review or CI repair | Negative review launches repair and independent re-review. Repeated failing check names and outcomes on a repaired head stop further attempts. | PR 9 exercised a real failing Actions check and an agent repair on a new head. A reviewer-requested repair still needs live qualification. [Remediation evidence](LIVE-REMEDIATION.md) |
+| Conflicted PR | A DIRTY open PR blocks before queue submission. Retry preserves evidence and reads the current head; a changed head requires review. | Resolve a real conflict manually with linear history and confirm the resolved commit receives new review and CI. |
+| Capacity and contention | Local tests exercise competing claims, configured provider limits and simulated concurrency. | Measure sustained multi-host work with real provider throttling and lease expiry. |
+| Guarded merge and cleanup | Tests cover queue eligibility, receipt checks and workspace identity. | Record live queue admission under enforced policy and recovery from partial removal. See implementation status for the fixture's current cleanup evidence. |

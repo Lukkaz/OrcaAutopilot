@@ -3,13 +3,16 @@ export type AutomationMode = 'observe' | 'assisted' | 'automatic'
 export type TaskStage = 'queue' | 'active' | 'review' | 'ci' | 'merge' | 'blocked' | 'complete'
 export type DashboardAction =
   | { type: 'selectRepository'; repositoryId: string }
-  | { type: 'finishOnboarding' | 'start' | 'pause' | 'emergencyStop' }
+  | { type: 'finishOnboarding' | 'start' | 'pause' }
+  | { type:'emergencyStop'; projectId?:string }
   | { type: 'setMode'; mode: AutomationMode }
   | { type: 'setConcurrency'; maxConcurrency: number }
   | { type: 'task'; taskId: string; action: Exclude<TaskAction, 'approve'> }
   | { type: 'task'; taskId: string; action: 'approve'; expectedHead: string; repository: TaskRepository }
 
 export type TaskRepository = { projectId: string; fullName: string; nodeId: string }
+export type IssueSelection = { repository: TaskRepository; issueNumber: number }
+export type IssuePreview = { issueNumber: number; title: string; body: string; digest: string; readyLabel: string; maintainer: string; alreadyDesignated: boolean }
 export type NewIssue = { repository: TaskRepository; title: string; body: string }
 
 export type Ownership = { issue: number; installation: string; developer: string; execution: string; heartbeatAt: number; expiresAt: number }
@@ -34,7 +37,7 @@ export interface DashboardTask {
 
 export interface DashboardSnapshot {
   ledger?: { status: 'current' | 'stale' | 'unknown' | 'partial'; observedAt?: number; claims: Ownership[] }
-  resources?: { memoryPercent?: number; cliAgents?: string[]; assigned: number; preferredAgent?: string }
+  resources?: { memoryPercent?: number; cliAgents?: string[]; assigned: number; preferredAgent?: string; roleAgents?: Partial<Record<'implementation' | 'review' | 'remediation', 'codex' | 'claude'>> }
   omittedTasks?: number
   revision: number
   repositories: { id: string; name: string }[]
@@ -59,6 +62,8 @@ export interface DashboardSnapshot {
 declare module 'orca' {
   interface PluginRequests {
     'dashboard.get': { output: DashboardSnapshot }
+    'dashboard.previewIssue': { input: IssueSelection; output: IssuePreview }
+    'dashboard.confirmReady': { input: IssueSelection & { digest: string }; output: { issueNumber: number } }
     'dashboard.createIssue': { input: NewIssue; output: { number: number } }
     'dashboard.openWorkspace': { input: { repository: TaskRepository; taskId: string }; output: { opened: boolean } }
     'dashboard.tick': { output: DashboardSnapshot }

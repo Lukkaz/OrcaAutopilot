@@ -1,4 +1,4 @@
-﻿# Product requirements
+# Product requirements
 
 Autopilot lets a repository operator turn an authorized GitHub issue into a reviewed PR from the Orca sidebar. Team policy defines eligible work and the conditions under which the plugin may request merge queue admission.
 

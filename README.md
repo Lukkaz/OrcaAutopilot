@@ -1,12 +1,24 @@
-﻿# Orca Autopilot
+# Orca Autopilot
 
-Autopilot coordinates authorized GitHub issues from the Orca sidebar. It claims work in GitHub, launches isolated coding and review sessions, tracks CI and supports guarded merge queue admission. The private live fixture produced a reviewed PR with two passing Actions jobs. An operator submitted the multiline review prompt, recovered the run after reload and merged the PR. [Implementation status](docs/IMPLEMENTATION-STATUS.md)
+Autopilot for Orca takes a maintainer-designated GitHub issue through an execution lease, an isolated coding session, a draft pull request, independent review, CI and supervised merge. It runs as a native Orca panel and trusted worker. GitHub holds shared claims and repository policy. Orca holds local execution and recovery state.
 
-The private source repository is [Lukkaz/OrcaAutopilot](https://github.com/Lukkaz/OrcaAutopilot).
+## Install
+
+Use Orca 1.4.287 or later with Git, an authenticated GitHub CLI and an installed Codex or Claude Code account. Each teammate needs read access to the private source repository.
+
+```sh
+orca plugin install Lukkaz/OrcaAutopilot
+```
+
+Inspect the access list and run the approval command printed by Orca. On Linux outside an Orca terminal, use `orca-ide` in place of `orca`. A complete extracted release ZIP also installs with `orca plugin install .` from its root. [Team setup](docs/TEAM-SETUP.md)
+
+Open the **Autopilot** sidebar, select a local Orca Git project, and finish setup. Use **Create issue** for a new task, enter its number under **Designate an issue ready**, review the full title and body, and confirm that exact revision. The task CLI also supports designation. Click **Start** to authorize the shared coordination branch and scheduling. Each developer uses their own credentials. Supervised runs can hand the verified PR to a human on GitHub. Autonomous admission requires a locally enabled, policy-protected merge queue. [Operator tools](docs/OPERATOR-TOOLS.md) / [Configuration](docs/CONFIGURATION.md)
+
+Three supervised fixture tasks reached merged, closed and cleaned-up state on Windows. The third exercised a real CI failure, an agent repair and a fresh independent review. Operators merged the exact reviewed heads. The live checks and interventions are recorded in the verification log. [Implementation status](docs/IMPLEMENTATION-STATUS.md)
 
 ## Develop
 
-With Orca CLI, Node.js, npm and Git on PATH, run these commands in a trusted checkout.
+With Orca CLI, Node.js 22.18 or newer, npm and Git on PATH, run these commands in a trusted checkout.
 
 ```sh
 npm ci

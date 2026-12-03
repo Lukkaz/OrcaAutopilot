@@ -1,4 +1,4 @@
-﻿# Security model
+# Security model
 
 Autopilot runs a trusted Node.js worker under the Orca host user's operating-system account. The worker can invoke local Git, GitHub CLI and Orca CLI. GitHub operations use the credentials available to those tools on that host. Orca's manifest permissions govern host API calls. They do not constrain direct filesystem access, subprocesses or the host account's network access. Approving an installation therefore trusts its source and dependencies with that account's access. [Orca plugin authoring](https://github.com/stablyai/orca/blob/275047f51cf02398b44c5f365947d0bab1ae4d0b/docs/reference/plugin-authoring.md) · [Manifest reference](https://github.com/stablyai/orca/blob/275047f51cf02398b44c5f365947d0bab1ae4d0b/docs/reference/plugin-manifest.md)
 
@@ -18,3 +18,7 @@ The operator selects a repository and starts a run. Team policy comes from a Git
 | Cleanup | Cleanup verifies ownership, merged head, workspace identity, local changes, ignored files and recorded terminals. Verification and removal are separate host operations. Preserve uncertain resources for inspection. |
 
 Use a dedicated host account and GitHub identity with access limited to the intended repositories. Keep credentials out of issue bodies, completion receipts, source and logs. See [GitHub coordination](github-api.md), [team setup](TEAM-SETUP.md) and [implementation status](IMPLEMENTATION-STATUS.md).
+
+## Branch publication
+
+Before pushing implementation commits, Autopilot establishes its unique remote ref at the verified base, checks that GitHub reports that exact branch as unprotected, revalidates the claim, and performs a normal fast-forward push. It rejects default branches and unexpected ref changes. GitHub still enforces policy at write time; use accounts without bypass privileges. Push events on the coordination and implementation branches may trigger existing repository workflows. Scope deployment and release workflows and protect production environments before enabling automation. [GitHub protected branches](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches)

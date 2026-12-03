@@ -1,9 +1,15 @@
+import { checkPublication } from './publication'
+import { readAuthority, validateAuthority, type AuthorityPin } from './authority'
+import { workflowState } from './workflow'
+import { ciEvidence, pollWithCI } from './ci'
+import { reconcileWorkflowLabels, labelPlan } from './labels'
 import type { OrcaWorkerApi, JsonValue } from 'orca/worker'
 import { randomUUID } from 'node:crypto'
-import { freemem } from 'node:os'
+import { availableParallelism, freemem } from 'node:os'
+import { metadata, provider } from './metadata'
 import { GitHub, checksPassed, type Claim } from './github'
 import { createExecution } from './execution'
-import { PipelineController, type PipelineRun, type PipelineTask, type PipelineConfig } from './pipeline'
+import { RetryableRead, safeRead, checkMergeConflict, PipelineController, type PipelineRun, type PipelineTask, type PipelineConfig } from './pipeline'
 import { githubRead, command, verifyDesignation } from './policy'
 import { readConfig } from './config'
 import { ingest, nextScan, type IntakeClock } from './intake'
@@ -12,15 +18,27 @@ import { isDeepStrictEqual } from 'node:util'
 import type { DashboardTask, TaskAction, TaskStage } from './protocol'
 
 type RunPolicy = Awaited<ReturnType<typeof readConfig>>
-type Context = { runId: string; installation: string; viewer: string; supervised?: boolean; base: string; sha: string; policy: RunPolicy }
+type Context = AuthorityPin & { runId: string; installation: string; viewer: string; supervised?: boolean; base: string; sha: string; policy: RunPolicy }
 const stages: Record<PipelineTask['phase'],TaskStage> = {
   queued:'queue', implement:'active', working:'active', pull:'active', review:'review', reviewing:'review',
   checks:'ci', approval:'merge', merge:'merge', remediate:'active', cleanup:'active', complete:'complete',
   blocked:'blocked', cancelled:'blocked'
 }
 const ttl = 20 * 60_000
+export function publicationRecovery(expectedHead: string, recordedPr: number | undefined, remoteHead: string | undefined,
+  found: {number:number;state:string;headRefOid:string} | null, priorHead?: string) {
+  if (priorHead && remoteHead === priorHead && priorHead !== expectedHead) {
+    if (!found && !recordedPr) return 'retry'
+    if (found?.number === recordedPr && found?.state === 'OPEN' && found.headRefOid === priorHead) return 'retry'
+    return 'hold'
+  }
+  if ((remoteHead && remoteHead !== expectedHead) || (recordedPr && found?.number !== recordedPr)) return 'hold'
+  if (!found) return 'retry'
+  return found.state === 'OPEN' && found.headRefOid === expectedHead && remoteHead === expectedHead ? 'adopt' : 'hold'
+}
 function actions(t: PipelineTask, supervised = false): TaskAction[] {
   if (t.pending === 'cleanup' && t.phase === 'blocked') return ['retry']
+  if (t.pending === 'review' && t.phase === 'blocked' && !t.reviewIntent?.launching) return ['retry']
   if (t.pending) return []
   if (t.phase === 'blocked') return t.retryPhase ? ['retry'] : []
   if (t.paused) return ['queue']
@@ -30,12 +48,24 @@ function actions(t: PipelineTask, supervised = false): TaskAction[] {
   return ['pause']
 }
 
-export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: string) {
+export async function externalCompletion(repository:string, issue:number, claim:Claim, base:string,
+  readIssue:()=>Promise<{number:number;state:string;state_reason:string;pull_request?:unknown}>,
+  readPr:()=>ReturnType<GitHub['findPr']>) {
+  if (claim.state !== 'released' || claim.repository !== repository.toLowerCase() || claim.issue !== issue || !claim.pr || !claim.branch || !base) return
+  const row = await readIssue()
+  if (row.number !== issue || row.pull_request || row.state !== 'closed' || row.state_reason !== 'completed') return
+  // findPr binds the released claim branch to this repository and the run's base.
+  const pr = await readPr()
+  if (pr?.number !== claim.pr || pr.state !== 'MERGED' || !/^[a-f0-9]{40}$/.test(pr.headRefOid)) throw new Error('Closed issue has no confirmed merged PR for its released claim')
+  return {completedPr:pr.number,url:'https://github.com/' + repository + '/pull/' + pr.number}
+}
+
+export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: string, checkpoint:()=>void = () => {}) {
   const prefix = 'engine.v1.' + projectId + '.' + repository.toLowerCase().replace('/','.')
   const get = async <T>(key: string) => (await orca.storage.get(prefix + '.' + key)) as unknown as T | null
   const set = (key: string, value: unknown) => orca.storage.set(prefix + '.' + key, JSON.parse(JSON.stringify(value)) as JsonValue)
-  const gh = new GitHub(repository, args => command('gh', args))
-  const execution = createExecution(orca)
+  const gh = new GitHub(repository, args => { checkpoint(); return command('gh', args) })
+  const execution = createExecution(orca,undefined,undefined,checkpoint)
   async function context(config: PipelineConfig) {
     const ctx = await get<Context>('context')
     if (!ctx || ctx.runId !== config.id) throw new Error('Run metadata requires recovery')
@@ -46,22 +76,72 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
     if (!claim) throw new Error('Missing local task claim')
     return gh.verify(claim)
   }
+  async function authorized(c:PipelineConfig, live?:Awaited<ReturnType<typeof readAuthority>>, mergedCleanup = false) {
+    const ctx = await context(c)
+    const verified = await validateAuthority(repository,ctx,live ?? await readAuthority(repository),async () => {
+      const run = await get<PipelineRun>('run')
+      if (!run || run.config.id !== c.id) return false
+      for (const t of run.tasks) {
+        const local = await get<Claim>('claim.' + t.number)
+        if (!local || local.execution !== c.id + '-' + t.number || local.installation !== ctx.installation ||
+            local.developer !== ctx.viewer || local.branch !== t.branch || local.repository !== repository.toLowerCase()) continue
+        const remote = await gh.readClaim(t.number)
+        if (remote?.generation === local.generation && remote.issue === t.number && remote.execution === local.execution &&
+            remote.repository === local.repository && remote.developer === local.developer &&
+            remote.installation === local.installation && remote.branch === local.branch) return true
+      }
+      return false
+    },readConfig,mergedCleanup)
+    if (!isDeepStrictEqual(verified,ctx)) await set('context',verified)
+    return ctx
+  }
   async function heartbeat(c: PipelineConfig, t: PipelineTask) {
     const ctx = await context(c)
     const id = c.id + '-' + t.number
     const key = 'claim.' + t.number
+    const mark = 'acquire.pending.' + id
     let claim = await get<Claim>(key)
-    if (claim?.execution !== id) {
-      await verifyDesignation(repository,t.number,t,ctx.policy.readyLabel)
-      const remote = await gh.readClaim(t.number)
-      claim = remote?.execution === id && remote.installation === ctx.installation
-        ? await gh.verify(remote)
-        : await gh.acquire(t.number,{ execution:id, installation:ctx.installation, developer:ctx.viewer, branch:t.branch! },ttl,undefined,ctx.policy.maxConcurrency)
-      await set(key,claim)
-    } else {
-      claim = await gh.verify(claim)
+    if (claim?.execution === id) {
+      claim = await safeRead('Verify claim',() => gh.verify(claim!))
       if (Date.now() + ttl / 2 >= claim.expiresAt || (t.pr && claim.pr !== t.pr)) await set(key,await gh.renew(claim,ttl,t.pr))
+      return
     }
+    await safeRead('Verify repository authority',() => authorized(c))
+    const remote = await safeRead('Read claim',() => gh.readClaim(t.number))
+    if (remote?.execution === id && remote.installation === ctx.installation && remote.developer === ctx.viewer && remote.branch === t.branch) {
+      claim = await safeRead('Reconcile own claim',() => gh.verify(remote))
+      await set(key,claim)
+      await set(mark,false)
+      return
+    }
+    if (await get<boolean>(mark)) throw new RetryableRead('Reconcile acquisition','Prior request outcome unknown; waiting for matching ownership evidence')
+    if (remote?.state === 'active') throw new RetryableRead('Wait for ownership','Another execution owns this issue; expiry requires owner reconciliation',true)
+    if (remote?.state === 'released' && remote.pr && t.phase === 'queued' && !t.workspace && !t.terminals.length && !t.pending) {
+      const result = await safeRead('Verify external completion',() => externalCompletion(repository,t.number,remote,ctx.base,
+        () => githubRead<{number:number;state:string;state_reason:string;pull_request?:unknown}>(repository,'issues/' + t.number),
+        () => gh.findPr(remote.branch,ctx.base)))
+      if (result) return result
+    }
+    await safeRead('Verify ready designation',() => verifyDesignation(repository,t.number,t,ctx.policy.readyLabel))
+    await set(mark,true)
+    try {
+      claim = await gh.acquire(t.number,{ execution:id, installation:ctx.installation, developer:ctx.viewer, branch:t.branch! },ttl,undefined,ctx.policy.maxConcurrency)
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : ''
+      if (msg === 'Repository concurrency limit reached' || msg === 'Claim held or recovery requires confirmed prior execution shutdown') {
+        await set(mark,false)
+        throw new RetryableRead('Wait for claim capacity',msg,true)
+      }
+      if (/rate limit|HTTP 429/i.test(msg)) {
+        await set(mark,false)
+        throw new RetryableRead('Acquire claim','GitHub rate limit')
+      }
+      // An uncertain CAS may have committed. Only subsequent reads may recover it.
+      if (/Claim write unconfirmed|connectivity|network|timeout|rate limit/i.test(msg)) throw new RetryableRead('Reconcile acquisition','Acquisition unconfirmed; checking for our exact claim')
+      throw error
+    }
+    await set(key,claim)
+    await set(mark,false)
   }
   async function cleanupClaim(c:PipelineConfig,t:PipelineTask) {
     const expected = await get<Claim>('claim.' + t.number)
@@ -76,6 +156,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
     return [t.workspace,...(t.reviewWorkspaces ?? []).map(r => r.workspace)].every(id => id && t.cleanupJournal?.[id]?.confirmed)
   }
   async function cleanup(c:PipelineConfig,t:PipelineTask) {
+    await authorized(c,undefined,true)
     const claim = await cleanupClaim(c,t)
     const status = await gh.findPr(claim.branch,(await context(c)).base)
     if (!status || status.number !== t.pr || status.state !== 'MERGED' || status.headRefOid !== t.approvedHead || t.head !== t.approvedHead)
@@ -89,6 +170,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
     })
   }
   async function release(c:PipelineConfig,t:PipelineTask) {
+    await authorized(c,undefined,true)
     if (!fullyRemoved(t)) throw new Error('Every owned worktree must be confirmed removed before release')
     const claim = await cleanupClaim(c,t)
     if (claim.state !== 'released') await gh.release(claim)
@@ -97,19 +179,37 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
     load: () => get<PipelineRun>('run'), save: run => set('run',run)
   }, {
     ...execution,
+    async poll(t,role) {
+      if(role!=='reviewer' || !t.pr || !t.head) return safeRead('Read agent status',() => execution.poll(t,role))
+      const prNumber=t.pr, head=t.head
+      return pollWithCI(()=>safeRead('Read agent status',()=>execution.poll(t,role)),async()=>{
+        const key='ci.review.'+t.number
+        const last=await get<{head:string;next:number}>(key)
+        if(last?.head===head && last.next>Date.now()) return
+        await set(key,{head,next:Date.now()+60_000})
+        const ctx=await get<Context>('context')
+        const claim=await owned(t)
+        if(!ctx || claim.pr!==prNumber || (await gh.findPr(claim.branch,ctx.base))?.number!==prNumber) return
+        const pr=await gh.checks(prNumber)
+        if(pr.number!==prNumber || pr.headRefOid!==head || pr.state!=='OPEN') return
+        const evidence=await ciEvidence(repository,pr,head,ctx.policy.requiredChecks)
+        await set('ci.'+t.number,{head,detail:evidence.detail})
+      })
+    },
     async create(c,t) {
-      await verifyDesignation(repository,t.number,t,(await context(c)).policy.readyLabel)
+      await verifyDesignation(repository,t.number,t,(await authorized(c)).policy.readyLabel)
       await owned(t)
       return execution.create(c,t)
     },
-    async launch(c,t,role) {
-      await verifyDesignation(repository,t.number,t,(await context(c)).policy.readyLabel)
+    async launch(c,t,role,checkpoint) {
+      await verifyDesignation(repository,t.number,t,(await authorized(c)).policy.readyLabel)
       await owned(t)
-      return execution.launch(c,t,role)
+      return execution.launch(c,t,role,checkpoint)
     },
     async publish(c,t) {
-      await verifyDesignation(repository,t.number,t,(await context(c)).policy.readyLabel)
-      await owned(t)
+      await verifyDesignation(repository,t.number,t,(await authorized(c)).policy.readyLabel)
+      const claim = await owned(t)
+      await checkPublication(claim,t.baseSha ?? '',t.pr ? t.head : undefined,t.authoredHead ?? '',() => owned(t),args => command('gh',args))
       return execution.publish!(c,t)
     },
     cleanup
@@ -117,7 +217,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
     claim:heartbeat,
     release,
     async pull(c,t) {
-      const ctx = await context(c)
+      const ctx = await authorized(c)
       const claim = await owned(t)
       await verifyDesignation(repository,t.number,t,ctx.policy.readyLabel)
       const remote = await githubRead<{object:{sha:string}}>(repository,'git/ref/heads/' + claim.branch)
@@ -136,59 +236,56 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
     },
     async inspect(c,t) {
       const ctx = await context(c)
-      const claim = await owned(t)
-      if (!t.pr || (await gh.findPr(claim.branch,ctx.base))?.number !== t.pr) throw new Error('PR identity changed')
-      const pr = await gh.checks(t.pr)
+      const claim = await safeRead('Verify PR claim',() => owned(t))
+      if (!t.pr || (await safeRead('Read claimed PR',() => gh.findPr(claim.branch,ctx.base)))?.number !== t.pr) throw new Error('PR identity changed')
+      const pr = await safeRead('Read PR checks',() => gh.checks(t.pr!))
+      if(pr.number!==t.pr) throw new Error('PR check identity changed')
+      checkMergeConflict(pr.state,pr.mergeStateStatus)
       if (pr.state === 'CLOSED') throw new Error('PR closed without merging')
-      const checks = pr.statusCheckRollup
-      const failed = checks.some(x => ['FAILURE','CANCELLED','ERROR','TIMED_OUT','ACTION_REQUIRED'].includes(x.conclusion || x.state || ''))
+      if(t.head!==pr.headRefOid) return {head:pr.headRefOid,merged:pr.state==='MERGED',checks:'pending'}
+      const {detail,failedChecks}=await ciEvidence(repository,pr,t.head,ctx.policy.requiredChecks)
+      const failed = failedChecks.length > 0
       const passed = checksPassed(pr,ctx.policy.requiredChecks)
-      if (passed && !failed && pr.state==='OPEN' && pr.isDraft && t.approvedHead===pr.headRefOid)
+      if (passed && !failed && pr.state==='OPEN' && pr.isDraft && t.approvedHead===pr.headRefOid) {
+        await authorized(c)
         await gh.readyForReview(claim,ctx.base,pr.headRefOid,ctx.policy.requiredChecks)
-      const missing = ctx.policy.requiredChecks.filter(name => !checks.some(x => (x.name ?? x.context) === name))
-      const summary = checks.map(x => (x.name ?? x.context ?? 'Check') + ' ' + (x.conclusion || x.state || x.status || 'unknown'))
-      if (!ctx.policy.requiredChecks.length) summary.push('No required check names configured for this run. Manual merge required.')
-      if (missing.length) summary.push('Missing required checks: ' + missing.join(', '))
-      const detail = summary.join(' · ').slice(0,2000)
+      }
       await set('ci.' + t.number,{head:pr.headRefOid,detail})
-      return {head:pr.headRefOid,merged:pr.state === 'MERGED',checks:failed ? 'failed' : passed ? 'passed' : 'pending',detail}
+      return {head:pr.headRefOid,merged:pr.state === 'MERGED',checks:failed ? 'failed' : passed ? 'passed' : 'pending',detail,failedChecks}
     },
     async merge(c,t,head) {
+      if ((metadata(t.body ?? '').risk ?? t.risk) === 'high') return 'waiting'
       const ctx = await context(c)
       const guarded = ctx.policy.guardedQueue
       if ((c.assisted !== false && !ctx.supervised) || !guarded || !t.pr) throw new Error('Manual GitHub merge required')
       const pr = t.pr
       const claim = await owned(t)
+      await authorized(c)
       const verify = async () => {
         await gh.verify(claim)
         const linked = await gh.findPr(claim.branch,ctx.base)
         if (claim.pr!==pr || linked?.number!==pr || linked.headRefOid!==head) throw new Error('Claimed PR or approved head changed')
-        const base = await githubRead<{sha:string}>(repository,'commits/' + encodeURIComponent(ctx.base))
-        const current = await readConfig(repository,base.sha)
-        if (!isDeepStrictEqual(current,ctx.policy)) throw new Error('Repository policy changed since run start')
-        await verifyDesignation(repository,t.number,t,current.readyLabel)
+        await verifyDesignation(repository,t.number,t,ctx.policy.readyLabel)
       }
+      checkpoint()
       return mergeEligible(repository,pr,head,verify,{
         mode:'queue',base:ctx.base,...guarded,sensitivePaths:ctx.policy.sensitivePaths,
         reserveIntent:intent=>gh.reserveMergeIntent(claim,intent)
-      })
+      },args=>{checkpoint();return command('gh',args)})
     }
-  })
+  },undefined,checkpoint)
   return {
     async start(options: {autonomous?: boolean; supervised?: boolean; maxConcurrency?: number} = {}) {
       const localCap = options.maxConcurrency ?? 3
-      if (!Number.isInteger(localCap) || localCap<1 || localCap>30) throw new Error('Local concurrency must be 1–30')
+      if (!Number.isInteger(localCap) || localCap<1 || localCap>30) throw new Error('Local concurrency must be 1 through 30')
       const previous = await controller.get()
-      const info = await gh.inspect()
-      const base = info.repo.defaultBranchRef?.name
-      if (!base || !['ADMIN','WRITE','MAINTAIN'].includes(info.repo.viewerPermission) || info.repo.isArchived) throw new Error('Writable GitHub project required')
-      const {sha} = await githubRead<{sha:string}>(repository,'commits/' + encodeURIComponent(base))
-      const policy = await readConfig(repository,sha)
-      if (options.autonomous===true && !policy.guardedQueue) throw new Error('Autonomous merge requires guardedQueue in the trusted repository configuration')
+      const live = await readAuthority(repository)
+      const {base,sha} = live
       if (previous && previous.status !== 'complete') {
         if (previous.status !== 'paused') throw new Error('An existing run needs attention')
-        const ctx = await context(previous.config)
-        if (ctx.base !== base || !isDeepStrictEqual(ctx.policy,policy) || ctx.viewer !== info.viewer ||
+        const ctx = await authorized(previous.config,live)
+        const policy = ctx.policy
+        if (
             previous.config.assisted !== (options.autonomous !== true) ||
             Boolean(ctx.supervised) !== (options.supervised === true && !!policy.guardedQueue) ||
             (previous.config.concurrency ?? 1) > Math.min(localCap,policy.maxConcurrency)) {
@@ -197,12 +294,15 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
         await controller.resume()
         return
       }
+      const policy = await readConfig(repository,sha)
+      if (options.autonomous===true && !policy.guardedQueue) throw new Error('Autonomous merge requires guardedQueue in the trusted repository configuration')
       let installation = await get<string>('installation')
       if (!installation) { installation = randomUUID(); await set('installation',installation) }
       const id = randomUUID()
       await gh.initializeCoordination()
-      await set('context',{runId:id,installation,viewer:info.viewer,supervised:options.supervised === true && !!policy.guardedQueue,base,sha,policy})
+      await set('context',{runId:id,installation,...live,supervised:options.supervised === true && !!policy.guardedQueue,policy})
       const run: PipelineRun = {config:{id,repository,projectId,base,sensitivePaths:policy.sensitivePaths,agent:policy.agent,
+        roleAgents:policy.roleAgents,providerCaps:policy.providerCaps,
         concurrency:Math.min(policy.maxConcurrency,localCap),maxRemediations:policy.maxRemediations,assisted:options.autonomous!==true},
         status:'running',tasks:previous?.tasks ?? []}
       await set('run',run)
@@ -214,6 +314,18 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
       const task = run?.tasks.find(t => t.number === number)
       const ctx = await get<Context>('context')
       if (!task || !actions(task,ctx?.supervised).includes(action)) throw new Error('Task action unavailable')
+      if (run && task.pending === 'review' && action === 'retry') {
+        await authorized(run.config)
+        await owned(task)
+        await execution.recoverReview!(run.config,task)
+        delete task.pending
+        delete task.reason
+        task.phase = 'review'
+        task.activity.unshift('Verified the unlaunched review worktree at the assigned commit')
+        run.status = 'running'
+        await set('run',run)
+        return
+      }
       if (run && task.pending === 'cleanup' && action === 'retry') {
         try {
           await cleanup(run.config,task)
@@ -245,7 +357,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
       for (const t of run.tasks) {
         const workspaces = new Set([t.workspace,...(t.reviewWorkspaces ?? []).map(w => w.workspace)])
         for (const workspaceId of workspaces) {
-          if (!workspaceId) continue
+          if (!workspaceId || t.cleanupJournal?.[workspaceId]?.confirmed || t.phase === 'complete') continue
           try {
             const live = await orca.host.call('agents.list',{workspaceId})
             for (const a of live.agents) {
@@ -261,16 +373,20 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
     async tick() {
       const run = await controller.get()
       if (run && run.status !== 'paused') {
+        const stored = await context(run.config)
+        if ((!stored.repositoryId || !stored.viewerId) && run.tasks.some(t => !['cleanup','complete','cancelled'].includes(t.phase) && t.pending !== 'cleanup')) {
+          try { await authorized(run.config) }
+          catch {
+            run.status = 'paused'
+            await set('run',run)
+            throw new Error('Paused legacy run. Reconcile repository identity, viewer and original claim before resuming.')
+          }
+        }
         const clock = await get<IntakeClock>('intake.clock')
         if (!clock || Date.now() >= clock.next) {
           let failed = true
           try {
-            const ctx = await context(run.config)
-            const repo = JSON.parse(await command('gh',['api','--hostname','github.com','repos/' + repository]))
-            if (repo.archived || repo.default_branch !== ctx.base) throw new Error('Default branch changed or repository archived')
-            const base = await githubRead<{sha:string}>(repository,'commits/' + encodeURIComponent(ctx.base))
-            const current = await readConfig(repository,base.sha)
-            if (!isDeepStrictEqual(current,ctx.policy)) throw new Error('Repository policy changed')
+            const current = (await authorized(run.config)).policy
             const candidates = await gh.readyIssues(current.readyLabel)
             failed = await ingest(run,candidates,t => verifyDesignation(repository,t.number,t,current.readyLabel),async n => {
               const i = await githubRead<{state:string;state_reason:string;pull_request?:unknown}>(repository,'issues/' + n)
@@ -289,10 +405,10 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
           // Reconcile by exact ref and PR. A normal push of the same verified object
           // is idempotent, and refuses to replace a newer divergent commit.
           const match = await command('git',['ls-remote','--heads','https://github.com/' + repository + '.git','refs/heads/' + claim.branch])
-          if (match && match.split(/\s+/)[0] !== t.authoredHead) continue
           const pr = await gh.findPr(claim.branch,ctx.base)
-          if (pr && (pr.headRefOid !== t.authoredHead || pr.state !== 'OPEN')) continue
-          if (pr && match && (!t.pr || t.pr === pr.number)) {
+          const recovery = publicationRecovery(t.authoredHead!,t.pr,match.split(/\s+/)[0],pr,t.pr ? t.head : t.baseSha)
+          if (recovery === 'hold') continue
+          if (pr && recovery === 'adopt') {
             await set('claim.' + t.number,await gh.renew(claim,ttl,pr.number))
             Object.assign(t,{pr:pr.number,url:pr.url,head:pr.headRefOid,phase:'review'})
             delete t.pending
@@ -334,11 +450,22 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
           await set('run',run)
         }
       }
-      if (run?.status !== 'running') return
-      if (freemem() >= 512 * 1024 * 1024) await controller.tick()
-      else for (const t of run.tasks) {
-        if (!['queued','blocked','cancelled','complete'].includes(t.phase)) await heartbeat(run.config,t)
-      }
+      if (!run || run.status==='paused') return
+      if (run.status==='running' && freemem() >= 512 * 1024 * 1024) await controller.tick(Math.min(availableParallelism(), Math.floor(freemem() / 1024 ** 3)))
+      else if(run.status==='running') await controller.tick(0,true)
+      try {
+        const ctx=await context(run.config), labels=ctx.policy.workflowLabels
+        if(!labels) return
+        const latest=await controller.get()
+        if(!latest || latest.config.id!==run.config.id || latest.status==='paused') return
+        await reconcileWorkflowLabels(gh,latest,ctx.installation,ctx.policy.readyLabel,labels,get,set,async()=>{
+          const repo=JSON.parse(await command('gh',['api','--hostname','github.com','repos/'+repository]))
+          if(repo.default_branch!==ctx.base || repo.archived) return
+          const base=await githubRead<{sha:string}>(repository,'commits/'+encodeURIComponent(ctx.base))
+          const current=await readConfig(repository,base.sha)
+          if(current.workflowLabels) return labelPlan(repository,current.readyLabel,current.workflowLabels).digest
+        },message=>orca.log(message))
+      } catch { orca.log('Workflow label sync deferred. Check local authorization and repository configuration.') }
     },
     async tasks(): Promise<DashboardTask[]> {
       const run = await controller.get()
@@ -346,8 +473,8 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
       return Promise.all((run?.tasks ?? []).map(async t => {
         const ci = t.pr ? await get<{head:string;detail:string}>('ci.' + t.number) : null
         return {id:String(t.number),issue:'#' + t.number,title:t.title,stage:stages[t.phase],
-        state:t.paused ? 'Paused' : t.phase,agent:run!.config.agent,...(t.workspace ? {workspace:t.workspace} : {}),...(t.pr && t.url ? {pr:t.url} : {}),dependencies:t.dependsOn.map(n => '#' + n),
-        validation:[t.reason,ci && ci.head === t.head ? ci.detail : null,t.approvedHead ? 'Review recorded for ' + t.approvedHead : null].filter(Boolean).join(' · ') || 'Awaiting evidence',
+        state:t.paused ? 'Paused / ' + workflowState(t) : workflowState(t),agent:provider(run!.config,t,['review','reviewing'].includes(t.phase) ? 'review' : t.attempts ? 'remediation' : 'implementation'),...(t.workspace ? {workspace:t.workspace} : {}),...(t.pr && t.url ? {pr:t.url} : {}),dependencies:t.dependsOn.map(n => '#' + n),
+        validation:[t.reason,ci && ci.head === t.head ? ci.detail : null,t.approvedHead ? 'Review recorded for ' + t.approvedHead : null].filter(Boolean).join(' | ') || 'Awaiting evidence',
         retries:t.attempts,activity:t.activity,actions:actions(t,ctx?.supervised),...(t.head ? {head:t.head} : {})}
       }))
     }

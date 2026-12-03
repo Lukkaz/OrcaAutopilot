@@ -91,6 +91,8 @@ async function setup(temp: string) {
       prompts.push(input.prompt)
       return {terminalId:input.workspaceId === 'r' ? 'reader' : 'writer'}
     }
+    if (input.workspaceId === 'r' && !prompts.length && (method === 'agents.list' || method === 'terminal.list'))
+      return method === 'agents.list' ? {agents:[]} : {terminals:state.foreign ? [{id:'unrelated'}] : [],truncated:false}
     if (method === 'agents.list') return {agents:input.workspaceId === 'r' ?
       [{terminalId:'reader',state:state.agent,stateStartedAt:state.reviewerStartedAt}] : [{terminalId:'writer',state:state.agent,stateStartedAt:1}]}
     if (method === 'terminal.list') return {truncated:false,terminals:input.workspaceId === 'r' ?
@@ -133,6 +135,31 @@ test('isolates review and accepts a waiting reviewer only with matching receipt 
 test('refuses reuse of the writer workspace for independent review', () => localReview(async f => {
   f.state.sameWorkspace = true
   await assert.rejects(f.launch,/reused/)
+}))
+test('checkpoints the nonce before provisioning and recovers exactly one verified review worktree before launch', () => localReview(async f => {
+  let intent:PipelineTask['reviewIntent']
+  await assert.rejects(() => f.execution.launch(f.config,f.task,'review',async () => {
+    intent = structuredClone(f.task.reviewIntent)
+    if (intent?.workspace) throw new Error('restart after create')
+    assert.equal(f.workspaces.length,1)
+    assert.equal(intent?.head,f.task.head)
+  }),/restart after create/)
+  assert.equal(intent?.workspace,'r')
+  assert.equal(f.prompts.length,0)
+  f.task.reviewIntent = intent
+  f.state.foreign = true
+  await assert.rejects(() => f.execution.recoverReview!(f.config,f.task),/unrecognized/)
+  f.state.foreign = false
+  const original = f.task.head
+  f.task.head = 'f'.repeat(40)
+  await assert.rejects(() => f.execution.recoverReview!(f.config,f.task),/uncertain/)
+  f.task.head = original
+  await f.execution.recoverReview!(f.config,f.task)
+  await f.launch()
+  assert.equal(f.workspaces.length,2)
+  assert.equal(f.prompts.length,1)
+  assert.equal(f.task.reviewIntent?.launching,true)
+  await assert.rejects(() => f.execution.recoverReview!(f.config,f.task),/uncertain/)
 }))
 test('all Orca launch prompts submit one physical line including the completion receipt', () => localReview(async f => {
   f.task.title = 'Example\r\nsecond'
@@ -191,7 +218,7 @@ test('expires a persisted assignment without rerunning or terminating its agent'
   assert.deepEqual(f.removed,[])
 }))
 
-for (const scenario of ['removed secret','merge','submodule'] as const) {
+for (const scenario of ['removed secret','removed outside scope','final outside scope','merge','submodule'] as const) {
   test('blocks publication of history containing ' + scenario, () => localReview(async f => {
     const path = f.workspaces[0].path
     const commit = (subject: string) => git(path,'-c','user.email=test@example.test','-c','user.name=Test',
@@ -202,6 +229,12 @@ for (const scenario of ['removed secret','merge','submodule'] as const) {
       git(path,'add','.env')
       commit('Intermediate commit')
       git(path,'rm','-q','.env')
+    } else if (scenario === 'removed outside scope' || scenario === 'final outside scope') {
+      f.task.body = 'Allowed paths: ' + (scenario === 'removed outside scope' ? 'feature.txt' : 'other.txt')
+      await writeFile(join(path,'other.txt'),'ordinary intermediate file')
+      git(path,'add','other.txt')
+      commit('Intermediate change')
+      git(path,'rm','-q','other.txt')
     } else if (scenario === 'submodule') {
       git(path,'update-index','--add','--cacheinfo','160000,' + f.task.baseSha + ',vendor')
       commit('Add gitlink')
@@ -217,7 +250,7 @@ for (const scenario of ['removed secret','merge','submodule'] as const) {
     commit('Final implementation')
     f.task.authoredHead = git(path,'rev-parse','HEAD')
     const execution = createExecution(f.orca,undefined,async () => {throw new Error('Unexpected push')})
-    await assert.rejects(() => execution.publish!(f.config,f.task),/scope and security|linear commit history|submodule/)
+    await assert.rejects(() => execution.publish!(f.config,f.task),/scope and security|linear commit history|submodule|outside the issue allowed paths/)
   }))
 }
 test('cleanup verifies both worktrees before removal and preserves unrelated panes and later waiting turns', () => localReview(async f => {

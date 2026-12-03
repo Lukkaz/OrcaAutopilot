@@ -1,10 +1,24 @@
 import { assert, test } from 'orca/testing'
-import { PipelineController } from './pipeline'
+import { PipelineController, RetryableRead, safeRead } from './pipeline'
+import { externalCompletion } from './engine'
+import type { Claim } from './github'
 import type { PipelineExecution, PipelineGithub, PipelineRun, PipelineStore } from './pipeline'
 
 const first = 'a'.repeat(40), second = 'b'.repeat(40)
 const config = {id: 'local-test', repository: 'owner/repo', projectId: 'p', base: 'main', agent: 'codex', maxRemediations: 1}
 const issue = {number: 1, title: 'Implement', dependsOn: []}
+
+test('capacity defers launches without blocking other roles or discarding the claim', async () => {
+  const f = fixture()
+  const controller = f.controller()
+  await controller.start({...config,concurrency:3,providerCaps:{codex:1}},[issue,{...issue,number:2}])
+  await controller.tick()
+  await controller.tick(0)
+  assert.equal(f.events.filter(e=>e==='implement').length,0)
+  await controller.tick(3)
+  assert.equal(f.events.filter(e=>e==='implement').length,1)
+  assert.deepEqual((await controller.get())?.tasks.map(t=>t.phase),['working','implement'])
+})
 function fixture() {
   let saved: PipelineRun | null = null
   let terminal = 0
@@ -106,7 +120,7 @@ test('30 simulated authors and 30 independent reviewers resume through verified 
   f.github.pull = async (_c,t) => ({number:100+t.number,url:'https://example.test/' + t.number,head:head(t.number)})
   f.github.inspect = async (_c,t) => ({head:head(t.number),merged:merged.has(t.number),checks:'passed'})
   f.github.merge = async (_c,t,expected) => {assert.equal(expected,head(t.number)); merged.add(t.number)}
-  await f.controller().start({...config,concurrency:30,assisted:false},issues)
+  await f.controller().start({...config,concurrency:30,providerCaps:{codex:30},assisted:false},issues)
   const authors = await f.tick(2)
   assert.equal(authors.tasks.filter(t => t.phase === 'working').length,30)
   const reviews = await f.tick(3)
@@ -143,4 +157,103 @@ test('waiting for a human review keeps the approved head eligible for a later qu
   assert.equal(waiting.tasks[0].pending,undefined)
   f.github.merge = async () => 'queued'
   assert.equal((await f.tick(1)).tasks[0].submittedHead,first)
+})
+
+test('read retries persist across controllers and obey jitter, pause and a bounded attempt limit', async () => {
+  const f = fixture()
+  let now = 1000, reads = 0
+  const clock = { now:()=>now, random:()=>0.5 }
+  const next = () => new PipelineController(f.store,f.execution,f.github,clock)
+  f.github.claim = () => safeRead('Verify claim',async()=>{ reads++; throw new Error('HTTP 429 rate limit') })
+  await next().start(config,[issue])
+  await next().tick()
+  let task = (await next().get())!.tasks[0]
+  assert.equal(task.retryWait?.next,16000)
+  assert.match(task.reason!,/GitHub rate limit/)
+  await next().tick()
+  assert.equal(reads,1)
+  await next().action(1,'pause')
+  now = 16000
+  await next().tick()
+  assert.equal(reads,1)
+  await next().action(1,'resume')
+  for (let i=0;i<6;i++) {
+    await next().tick()
+    task=(await next().get())!.tasks[0]
+    if (task.retryWait) now=task.retryWait.next
+  }
+  assert.equal(task.phase,'blocked')
+  assert.equal(reads,7)
+  assert.deepEqual(f.events,[])
+})
+
+test('another owner or full repository waits without launching and a confirmed external completion unblocks dependents',async()=>{
+  let now=0, checks=0
+  const f=fixture()
+  const clock={now:()=>now,random:()=>0.5}
+  const c=new PipelineController(f.store,f.execution,f.github,clock)
+  f.github.claim=async (_config,t) => {
+    if(t.number!==1) return
+    checks++
+    if(checks<=2) throw new RetryableRead('Wait for ownership','Another execution owns the issue',true)
+    return {completedPr:8,url:'https://github.com/owner/repo/pull/8'}
+  }
+  await c.start(config,[issue,{...issue,number:2,dependsOn:[1]}])
+  await c.tick()
+  await c.tick()
+  assert.equal(checks,1)
+  now=15000
+  await c.tick()
+  now=45000
+  await c.tick()
+  assert.deepEqual((await c.get())!.tasks.map(t=>t.phase),['complete','implement'])
+  assert.deepEqual(f.events,['create2'])
+})
+
+test('network errors are deferred only inside explicitly read-only operations',async()=>{
+  const f=fixture()
+  let now=0, calls=0
+  const c=new PipelineController(f.store,f.execution,f.github,{now:()=>now,random:()=>0})
+  f.github.claim=()=>safeRead('Read claim',async()=>{ if(!calls++) throw new Error('ECONNRESET') })
+  f.execution.create=async()=>{ throw new Error('ECONNRESET') }
+  await c.start(config,[issue])
+  await c.tick()
+  assert.equal((await c.get())!.tasks[0].retryWait?.next,12000)
+  now=12000
+  await c.tick()
+  const t=(await c.get())!.tasks[0]
+  assert.equal(t.phase,'blocked')
+  assert.equal(t.pending,'queued')
+  for(const detail of ['HTTP 403 forbidden','invalid issue digest']) {
+    await assert.rejects(safeRead('Verify',async()=>{throw new Error(detail)}),e=>!(e instanceof RetryableRead))
+  }
+})
+
+test('external completion requires an exact released claim, a completed issue and its merged PR',async()=>{
+  const claim:Claim={issue:1,repository:'owner/repo',installation:'other',developer:'maintainer',execution:'external',
+    branch:'topic',generation:1,claimedAt:1,heartbeatAt:2,expiresAt:3,state:'released',pr:8}
+  const row={number:1,state:'closed',state_reason:'completed'}
+  const pr={number:8,isDraft:false,state:'MERGED' as const,headRefOid:first,url:'https://github.com/owner/repo/pull/8'}
+  const verify=(state:Claim=claim,reason='completed',number=8)=>externalCompletion('owner/repo',1,state,'main',
+    async()=>({...row,state_reason:reason}),async()=>({...pr,number}))
+  assert.equal((await verify())?.completedPr,8)
+  assert.equal(await verify({...claim,state:'active'}),undefined)
+  assert.equal(await verify(claim,'not_planned'),undefined)
+  await assert.rejects(verify(claim,'completed',9),/no confirmed merged PR/)
+})
+
+test('cancelling a queued task during claim backpressure fences all future rechecks',async()=>{
+  const f=fixture()
+  let now=0,calls=0
+  f.github.claim=async()=>{ calls++; throw new RetryableRead('Wait for claim capacity','Repository concurrency limit reached',true) }
+  const c=new PipelineController(f.store,f.execution,f.github,{now:()=>now,random:()=>1})
+  await c.start(config,[issue])
+  await c.tick()
+  const pending=(await c.get())!.tasks[0]
+  assert.equal(pending.retryWait?.next,18000)
+  await c.action(1,'cancel')
+  now=1000000
+  await c.tick()
+  assert.equal((await c.get())!.tasks[0].phase,'cancelled')
+  assert.equal(calls,1)
 })

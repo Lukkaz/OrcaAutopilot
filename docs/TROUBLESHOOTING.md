@@ -17,3 +17,11 @@ From the trusted plugin checkout run `node scripts/doctor.mjs`. For a redacted J
 The report contains a numeric plugin version, executable presence for Node, Git, GitHub CLI, Orca, Codex and Claude, manifest validation status and local package presence. Presence does not verify authentication or agent readiness. A package marked present is a nonempty regular file with the expected name for the current commit and working manifest version. Use the packaging guide to verify its contents. Unknown means the lookup could not establish a result. Paths, repository names, commit hashes, hostnames, command output, credentials and terminal logs are excluded. No report is submitted automatically.
 
 Run `node --test scripts/diagnostics.test.mjs` to check the export field allowlist and redaction behavior.
+
+## Operator commands
+
+For a fenced claim handoff, expired-claim inspection or a local CI workflow preview, see the [operator tools guide](OPERATOR-TOOLS.md).
+
+## Reviewer opens with the prompt still in the terminal
+
+On the Windows acceptance host, Orca occasionally opened the assigned Codex terminal with its original review prompt pasted but unsubmitted. Inspect the task's recorded reviewer workspace, terminal and HEAD. If that exact prompt is visibly waiting for submission and the agent has not begun it, submit it in the existing session. On a blocked observation, use the task's Retry control to reconcile. A new launch can duplicate an assignment. Completing review still requires the original nonce-bound receipt and the current commit. [Live operator record](LIVE-REMEDIATION.md)

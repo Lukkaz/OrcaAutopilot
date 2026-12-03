@@ -1,11 +1,16 @@
 import { Buffer } from 'node:buffer'
 import { TextDecoder } from 'node:util'
 import { githubRead } from './policy'
+import { parseWorkflowLabels, type WorkflowLabels } from './labels'
 import type { MergePolicy } from './merge'
+import type { RoleAgents, Role, Provider } from './metadata'
 
 type GuardedQueue = Pick<MergePolicy,'checks'|'humanReviewers'>
 
 export interface TeamConfig {
+  workflowLabels?: WorkflowLabels
+  roleAgents?: RoleAgents
+  providerCaps?: Partial<Record<Provider,number>>
   guardedQueue?: GuardedQueue
   readyLabel: string
   requiredChecks: string[]
@@ -17,7 +22,7 @@ export interface TeamConfig {
 
 const oid = /^[a-f0-9]{40}$/
 const maxBytes = 16 * 1024
-const keys = new Set(['schemaVersion', 'readyLabel', 'requiredChecks', 'sensitivePaths', 'maxConcurrency', 'maxRemediations', 'agent','guardedQueue'])
+const keys = new Set(['schemaVersion', 'readyLabel', 'requiredChecks', 'sensitivePaths', 'maxConcurrency', 'maxRemediations', 'agent','guardedQueue','roleAgents','providerCaps','workflowLabels'])
 
 function invalid(field: string): never {
   throw new Error('Invalid .autopilot/config.json ' + field)
@@ -80,14 +85,28 @@ export function parseConfig(input: unknown): TeamConfig {
   const agent = data.agent === undefined ? 'codex' : data.agent
   if (agent !== 'codex' && agent !== 'claude') invalid('agent')
   const requiredChecks = names(data.requiredChecks, 'requiredChecks')
+  const readyLabel = name(data.readyLabel === undefined ? 'ai:ready' : data.readyLabel, 'readyLabel', 50)
   const queue = data.guardedQueue === undefined ? undefined : queueConfig(data.guardedQueue,requiredChecks)
+  const roleAgents: RoleAgents = {}
+  const providerCaps: Partial<Record<Provider,number>> = {}
+  for (const [role,value] of Object.entries(data.roleAgents === undefined ? {} : object(data.roleAgents))) {
+    if (!['implementation','review','remediation'].includes(role) || (value !== 'codex' && value !== 'claude')) invalid('roleAgents')
+    roleAgents[role as Role] = value
+  }
+  for (const [key,value] of Object.entries(data.providerCaps === undefined ? {} : object(data.providerCaps))) {
+    if (key !== 'codex' && key !== 'claude') invalid('providerCaps')
+    providerCaps[key] = integer(value,1,30,'providerCaps')
+  }
   return {
+    ...(data.roleAgents !== undefined ? {roleAgents} : {}),
+    ...(data.providerCaps !== undefined ? {providerCaps} : {}),
     ...(queue ? {guardedQueue:queue} : {}),
-    readyLabel: name(data.readyLabel === undefined ? 'ai:ready' : data.readyLabel, 'readyLabel', 50),
+    readyLabel,
+    ...(data.workflowLabels===undefined ? {} : {workflowLabels:parseWorkflowLabels(data.workflowLabels,readyLabel)}),
     requiredChecks: queue ? queue.checks.map(c=>c.name) : requiredChecks,
     sensitivePaths,
     maxConcurrency: integer(data.maxConcurrency === undefined ? 3 : data.maxConcurrency, 1, 30, 'maxConcurrency'),
-    maxRemediations: integer(data.maxRemediations === undefined ? 1 : data.maxRemediations, 0, 3, 'maxRemediations'),
+    maxRemediations: integer(data.maxRemediations === undefined ? 3 : data.maxRemediations, 0, 3, 'maxRemediations'),
     agent
   }
 }

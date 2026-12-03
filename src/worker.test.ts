@@ -1,4 +1,5 @@
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import * as workerModule from './worker'
 import { githubOrigin, register } from './worker'
 
 test('accepts GitHub remote forms and rejects ambiguous origins', () => {
@@ -21,6 +22,11 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
   ], truncated: false }, 'workspace.list': { workspaces: [{ id: 'ws', kind: 'worktree', name: 'Task', path: 'fake', branch: 'branch', hostId: 'local', projectId: 'p' }], truncated: false }, 'workspace.open': { opened: true } } })
   let runtime!: ReturnType<typeof register>
   let origin = 'example/repo'
+  const digest = 'c'.repeat(64)
+  let issueBody = '## Outcome\n\nFix parsing'
+  const previewIssue = async (repository:string,issueNumber:number,readyLabel:string) => ({
+    repository, issueNumber, title:'Issue title', body:issueBody, digest, readyLabel, maintainer:'developer', alreadyDesignated:false
+  })
   const calls: string[] = []
   let tracking = false
   let completed = false
@@ -29,6 +35,12 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
     runtime = register(orca, {
       ledger: async () => ({ claims: [], partial: false }), cliAgents: async () => [],
       origin: async () => origin,
+      prepare: previewIssue,
+      designate: async (repo,n,label,expected) => {
+        assert.equal(expected,digest)
+        calls.push('designate')
+        return {...await previewIssue(repo,n,label), alreadyDesignated:true}
+      },
       identity: async repo => 'node-' + repo,
       createIssue: async (node, title, body) => {
         assert.deepEqual([node, title, body], ['node-example/repo','New task','Description'])
@@ -83,39 +95,77 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
     await worker.request('dashboard.action', { type: 'setConcurrency', maxConcurrency: 2 })
     const manual = await worker.request('dashboard.action', { type: 'setMode', mode: 'observe' })
     assert.equal(manual.controls.includes('start'), true)
+    const selection = { repository: manual.issueRepository!, issueNumber: 14 }
+    await assert.rejects(worker.request('dashboard.confirmReady',{...selection,digest}))
+    const preview = await worker.request('dashboard.previewIssue',selection)
+    assert.equal(preview.body,issueBody)
+    assert.equal(calls.includes('designate'),false)
+    await assert.rejects(worker.request('dashboard.confirmReady',{...selection,digest:'b'.repeat(64)}))
+    await worker.request('dashboard.previewIssue',selection)
+    await assert.rejects(worker.request('dashboard.confirmReady',{...selection,digest,repository:{...selection.repository,nodeId:'wrong'}}))
+    issueBody = 'a'.repeat(4001)
+    await assert.rejects(worker.request('dashboard.previewIssue',selection),/CLI inspect/)
+    issueBody = 'Full description'
+    await worker.request('dashboard.previewIssue',selection)
+    assert.deepEqual(await worker.request('dashboard.confirmReady',{...selection,digest}),{issueNumber:14})
+    await assert.rejects(worker.request('dashboard.confirmReady',{...selection,digest}))
+    assert.equal(calls.filter(c=>c==='designate').length,1)
+    await worker.request('dashboard.get')
+    await runtime.discoverySettled()
     const create = { repository: manual.issueRepository!, title: ' New task ', body: 'Description' }
     await assert.rejects(worker.request('dashboard.createIssue', { ...create, title: ' ' }))
     await assert.rejects(worker.request('dashboard.createIssue', { ...create, repository: { ...create.repository, nodeId: 'stale' } }))
     assert.deepEqual(await worker.request('dashboard.createIssue', create), { number: 14 })
     assert.equal(calls.filter(c => c === 'createIssue').length, 1)
     await worker.request('dashboard.action', { type: 'setMode', mode })
+    host.respond('project.list', {projects:['p','q'].map(id=>({id,name:id,kind:'git',hostId:'local',path:'fake'})),truncated:false})
+    const oldTask = (await worker.request('dashboard.get')).tasks[0]?.id
+    const other = await worker.request('dashboard.action', { type: 'selectRepository', repositoryId: 'q' })
+    assert.equal(other.onboarded, false)
+    assert.equal(other.maxConcurrency, 3)
+    assert.equal(other.mode, 'assisted')
+    await runtime.discoverySettled()
+    await worker.request('dashboard.action', { type: 'finishOnboarding' })
+    await runtime.discoverySettled()
+    await worker.request('dashboard.action', { type: 'setConcurrency', maxConcurrency: 7 })
+    if (oldTask) {
+      tracking = true
+      await assert.rejects(worker.request('dashboard.action', { type:'task', taskId:oldTask, action:'pause' }))
+      tracking = false
+    }
+    const restored = await worker.request('dashboard.action', { type: 'selectRepository', repositoryId: 'p' })
+    assert.equal(restored.onboarded, true)
+    assert.equal(restored.maxConcurrency, 2)
+    assert.equal(restored.mode, mode)
+    await runtime.discoverySettled()
     await Promise.all([
       worker.request('dashboard.action', { type: 'start' }),
       worker.request('dashboard.action', { type: 'pause' })
     ])
+    await assert.rejects(worker.request('dashboard.action', {type:'selectRepository',repositoryId:'q'}), /Stop the current run/)
     await runtime.poll()
     assert.deepEqual(calls.filter(c => ['start','pause','tick'].includes(c)), ['start','pause'])
     await worker.request('dashboard.action', { type: 'start' })
     tracking = true
     const active = await worker.request('dashboard.get')
     assert.equal(active.status, 'Running')
-    assert.deepEqual(await worker.request('dashboard.openWorkspace', { repository: active.issueRepository!, taskId: '1' }), { opened: true })
+    assert.deepEqual(await worker.request('dashboard.openWorkspace', { repository: active.issueRepository!, taskId: active.tasks[0].id }), { opened: true })
     await assert.rejects(worker.request('dashboard.openWorkspace', { repository: active.issueRepository!, taskId: 'unknown' }))
     host.respond('workspace.list', { workspaces: [{ id: 'ws', kind: 'worktree', name: 'Task', path: 'fake', branch: 'branch', hostId: 'local', projectId: 'different' }], truncated: false })
-    await assert.rejects(worker.request('dashboard.openWorkspace', { repository: active.issueRepository!, taskId: '1' }))
+    await assert.rejects(worker.request('dashboard.openWorkspace', { repository: active.issueRepository!, taskId: active.tasks[0].id }))
     assert.equal(host.callsOf('workspace.open').length, 1)
     assert.equal(active.settingsEditable, false)
     await assert.rejects(worker.request('dashboard.action', { type: 'setConcurrency', maxConcurrency: 1 }))
     assert.ok(active.tasks[0].actions.includes('pause'))
-    await worker.request('dashboard.action', { type: 'task', taskId: '1', action: 'pause' })
+    await worker.request('dashboard.action', { type: 'task', taskId: active.tasks[0].id, action: 'pause' })
     assert.ok(calls.includes('pause1'))
-    const approve = { type: 'task', taskId: '1', action: 'approve', repository: active.issueRepository! } as const
+    const approve = { type: 'task', taskId: active.tasks[0].id, action: 'approve', repository: active.issueRepository! } as const
     await assert.rejects(worker.request('dashboard.action', { ...approve, expectedHead: 'a'.repeat(40) }))
     if (mode === 'assisted' && guardedQueue) {
       await worker.request('dashboard.action', { ...approve, expectedHead: 'b'.repeat(40) })
       assert.ok(calls.includes('approve1'))
     }
-    assert.equal(calls.filter(entry => entry === 'issues').length, 1)
+    assert.equal(calls.filter(entry => entry === 'issues').length, 4)
     completed = true
     const synced = await worker.request('dashboard.tick')
     assert.equal(synced.status, 'Running')
@@ -131,6 +181,42 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
     assert.equal(inspections, before)
     assert.ok(failed.readiness.some(r => r.detail.includes('Next retry')))
     assert.equal(calls.filter(entry => entry === 'tick').length, 1)
+    origin = 'example/repo'
+    const stopped = await worker.request('dashboard.action', {type:'emergencyStop'})
+    assert.equal(stopped.repositoryId, 'p')
+    assert.equal(stopped.status, 'Stopped')
+    assert.equal(calls.filter(c=>c==='stop').length, 1)
+    const otherRestored = await worker.request('dashboard.action', {type:'selectRepository',repositoryId:'q'})
+    assert.equal(otherRestored.maxConcurrency, 7)
+    assert.equal(otherRestored.status, 'Idle')
     assert.deepEqual(worker.refusals, [])
   } finally { await worker.deactivate() }
+})
+
+test('migrates a running legacy profile once while retaining emergency stop ownership', async () => {
+  const host = mockHost({storage:{'dashboard.v1':{project:'legacy',consent:'team/repo',revision:19,
+    status:'Running',audit:['original audit']}}, results:{'project.list':{projects:[],truncated:false}}})
+  const worker = await mountWorker(workerModule,{host})
+  try {
+    const [a,b] = await Promise.all([worker.request('dashboard.get'),worker.request('dashboard.get')])
+    assert.equal(a.status,'Running')
+    assert.equal(b.repositoryId,'legacy')
+    assert.deepEqual(host.data().storage['dashboard.v1'],{schemaVersion:2,revision:19,selected:'legacy',
+      profiles:[{project:'legacy',consent:'team/repo',status:'Running',audit:['original audit'],mode:'assisted',maxConcurrency:3}]})
+    await assert.rejects(worker.request('dashboard.action',{type:'selectRepository',repositoryId:'other'}),/Stop the current run/)
+  } finally { await worker.deactivate() }
+})
+
+test('rejects unknown versions and inconsistent coordinator ownership without modifying storage', async () => {
+  const base={project:'a',consent:'team/repo',mode:'assisted',status:'Running',maxConcurrency:3,audit:[]}
+  for (const raw of [{schemaVersion:3,revision:1,selected:'a',profiles:[base]},
+    {schemaVersion:2,revision:1,selected:'a',profiles:[base,{...base,project:'b',status:'Paused'}]}]) {
+    const host=mockHost({storage:{'dashboard.v1':raw}})
+    const worker=await mountWorker(workerModule,{host})
+    try {
+      await assert.rejects(worker.request('dashboard.get'))
+      await assert.rejects(worker.request('dashboard.tick'))
+      assert.deepEqual(host.data().storage['dashboard.v1'],raw)
+    } finally { await worker.deactivate() }
+  }
 })

@@ -3,16 +3,23 @@ import { createHash } from 'node:crypto'
 import { promisify } from 'node:util'
 
 const execute = promisify(execFile)
+export function commandFailure(program: 'git'|'gh', error: unknown) {
+  const stderr = String((error as {stderr?:unknown} | null)?.stderr ?? '')
+  const category = /rate limit|HTTP 429/i.test(stderr) ? 'rate limit' :
+    /HTTP 401|bad credentials|authentication failed|not logged|gh auth login/i.test(stderr) ? 'authentication' :
+    /HTTP 403|forbidden|permission denied|resource not accessible/i.test(stderr) ? 'permissions' : 'connectivity or timeout'
+  return new Error(program + ' operation failed (' + category + ').')
+}
 export async function command(program: 'git' | 'gh', args: string[], cwd?: string) {
   try {
     const { stdout } = await execute(program, args, {
       cwd, windowsHide: true, timeout: 20_000, maxBuffer: 4 * 1024 * 1024,
-      env: { ...process.env, GH_PROMPT_DISABLED: '1', GIT_TERMINAL_PROMPT: '0' }
+      env: { ...process.env, GH_PROMPT_DISABLED: '1', GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS:'1' }
     })
     return stdout.trimEnd()
-  } catch {
+  } catch (error) {
     // Command arguments and stderr may contain repository data or authenticated URLs.
-    throw new Error(program + ' operation failed or timed out. Check authentication and connectivity.')
+    throw commandFailure(program,error)
   }
 }
 
@@ -21,8 +28,11 @@ export async function githubRead<T>(repository: string, path: string): Promise<T
   return JSON.parse(await command('gh', ['api', '--hostname', 'github.com', 'repos/' + repository + '/' + path]))
 }
 
-type Issue = { id: number; number: number; pull_request?: unknown; title: string; body: string | null; state: string; updated_at: string; labels: {name: string}[] }
+type Issue = { id: number; number: number; pull_request?: unknown; title: string; body: string | null; state: string; labels: {name: string}[] }
 type LabelEvent = { event: string; label?: { name: string }; created_at: string; actor?: { login: string } | null; user?: { login: string }; updated_at?: string; body?: string }
+export function designationDigest(repository:string,issue:{number:number;id:number;title:string;body:string|null}) {
+  return createHash('sha256').update(JSON.stringify([repository.toLowerCase(),issue.number,issue.id,issue.title,issue.body??''])).digest('hex')
+}
 export async function verifyDesignation(repository: string, number: number, expected: { title: string; body?: string }, label = 'ai:ready', read = githubRead) {
   if (!Number.isSafeInteger(number) || number < 1) throw new Error('Invalid issue')
   const [issue, events] = await Promise.all([
@@ -32,9 +42,10 @@ export async function verifyDesignation(repository: string, number: number, expe
   if (events.length >= 100) throw new Error('Task history exceeds verification limit')
   const last = events.filter(e => ['labeled','unlabeled'].includes(e.event) && e.label?.name === label).pop()
   if (issue.number !== number || !Number.isSafeInteger(issue.id) || issue.pull_request || issue.state !== 'open' || !issue.labels.some(l => l.name === label) || last?.event !== 'labeled' ||
-      !last.actor || issue.updated_at > last.created_at || issue.title !== expected.title ||
+      !last.actor || issue.title !== expected.title ||
       (issue.body ?? '') !== (expected.body ?? '')) throw new Error('A maintainer must renew the ready designation for this issue revision')
-  const digest = createHash('sha256').update(JSON.stringify([repository.toLowerCase(), number, issue.id, issue.title, issue.body ?? ''])).digest('hex')
+  // GitHub updates issue timestamps on label changes. Bind authorization to the designated content.
+  const digest = designationDigest(repository,issue)
   const before = events.slice(0, events.indexOf(last))
   const previous = before.reduce((index, e, i) => e.label?.name === label && ['labeled','unlabeled'].includes(e.event) ? i : index, -1)
   const login = last.actor.login

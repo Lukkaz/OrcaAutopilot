@@ -1,16 +1,21 @@
-import type { OrcaWorkerApi } from 'orca/worker'
+import { StopInterlock, stopScope } from './interlock'
+import { createHash } from 'node:crypto'
+import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import type { AutomationMode, NewIssue, TaskRepository, DashboardAction, DashboardSnapshot, DashboardTask } from './protocol'
 import { GitHub } from './github'
 import { availableAgents, boundDashboard, memory, readLedger } from './worker-observability'
+import type { RoleAgents } from './metadata'
 import type { PipelineRun } from './pipeline'
 import { engineFor } from './engine'
+import { prepareDesignation, designate } from './designate'
 import { readConfig } from './config'
 import { command, dependencies, githubRead, verifyDesignation } from './policy'
 
 const KEY = 'dashboard.v1'
 
 type Status = 'Idle' | 'Running' | 'Paused' | 'Stopped' | 'Blocked'
-type State = { revision: number; project: string; consent: string; status: Status; audit: string[]; mode: AutomationMode; maxConcurrency: number }
+type Profile = { project: string; consent: string; status: Status; audit: string[]; mode: AutomationMode; maxConcurrency: number }
+type State = Profile & { revision: number; others: Profile[] }
 
 export function githubOrigin(raw: string): string {
   const match = /^(?:https:\/\/github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)([a-z0-9][a-z0-9-]{0,38})\/([a-z0-9_.-]+?)\/?$/i.exec(raw.trim())
@@ -19,17 +24,42 @@ export function githubOrigin(raw: string): string {
   return (match[1] + '/' + repo).toLowerCase()
 }
 
-async function load(orca: OrcaWorkerApi): Promise<State> {
-  const raw = await orca.storage.get(KEY)
-  if (raw === null) return { revision: 0, project: '', consent: '', status: 'Idle', audit: [], mode: 'assisted', maxConcurrency: 3 }
-  if (typeof raw !== 'object' || Array.isArray(raw) || typeof raw.project !== 'string' ||
-      typeof raw.consent !== 'string' || typeof raw.revision !== 'number' || !Number.isSafeInteger(raw.revision) ||
-      !['Idle','Running','Paused','Stopped','Blocked'].includes(String(raw.status)) ||
+function freshProfile(project: string): Profile {
+  return { project, consent: '', status: 'Idle', audit: [], mode: 'assisted', maxConcurrency: 3 }
+}
+
+function parseProfile(raw: JsonValue, legacy = false): Profile {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || typeof raw.project !== 'string' ||
+      typeof raw.consent !== 'string' || !['Idle','Running','Paused','Stopped','Blocked'].includes(String(raw.status)) ||
       !Array.isArray(raw.audit) || !raw.audit.every(entry => typeof entry === 'string')) throw new Error('Stored dashboard state requires recovery.')
-  const mode = raw.mode ?? 'assisted'
-  const maxConcurrency = raw.maxConcurrency ?? 3
+  const mode = legacy && raw.mode === undefined ? 'assisted' : raw.mode
+  const maxConcurrency = legacy && raw.maxConcurrency === undefined ? 3 : raw.maxConcurrency
   if (!['observe', 'assisted', 'automatic'].includes(String(mode)) || !validConcurrency(maxConcurrency)) throw new Error('Stored scheduler settings require recovery.')
-  return { ...raw, mode, maxConcurrency } as State
+  return { project:raw.project, consent:raw.consent, status:raw.status as Status, audit:raw.audit as string[], mode:mode as AutomationMode, maxConcurrency }
+}
+
+function storedState(s: State) {
+  const { revision, others, ...selected } = s
+  return { schemaVersion: 2, revision, selected: s.project, profiles: s.project ? [...others, selected] : others }
+}
+
+function decode(raw: JsonValue): State {
+  if (raw === null) return { ...freshProfile(''), revision: 0, others: [] }
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid dashboard storage.')
+  if (('schemaVersion' in raw && raw.schemaVersion !== 2) || 'version' in raw) throw new Error('Unsupported dashboard storage version.')
+  if (typeof raw.revision !== 'number' || !Number.isSafeInteger(raw.revision) || raw.revision < 0) throw new Error('Invalid dashboard revision.')
+  if (!('schemaVersion' in raw)) return { ...parseProfile(raw, true), revision: raw.revision, others: [] }
+  if (typeof raw.selected !== 'string' || !Array.isArray(raw.profiles)) throw new Error('Invalid dashboard project directory.')
+  const profiles = raw.profiles.map(p => parseProfile(p))
+  if (profiles.some(p => !p.project) || new Set(profiles.map(p => p.project)).size !== profiles.length) throw new Error('Ambiguous dashboard project directory.')
+  const current = raw.selected ? profiles.find(p => p.project === raw.selected) : freshProfile('')
+  const others = profiles.filter(p => p.project !== raw.selected)
+  if (!current || others.some(p => ['Running','Paused','Blocked'].includes(p.status))) throw new Error('Dashboard scheduler ownership requires recovery.')
+  return { ...current, revision: raw.revision, others }
+}
+
+function taskKey(project: string, repository: string, id: string) {
+  return createHash('sha256').update(JSON.stringify([project,repository,id])).digest('hex')
 }
 
 function validConcurrency(value: unknown): value is number {
@@ -44,10 +74,12 @@ async function projects(orca: OrcaWorkerApi) {
 type Adapters = {
   origin(path: string): Promise<string>
   github(repo: string): Pick<GitHub, 'inspect' | 'readyIssues'>
-  policy(repo: string, base: string): Promise<{ readyLabel: string; guardedQueue: boolean; preferredAgent?: string }>
+  policy(repo: string, base: string): Promise<{ readyLabel: string; guardedQueue: boolean; preferredAgent?: string; roleAgents?: RoleAgents }>
   ledger: (repo: string) => ReturnType<typeof readLedger>
   cliAgents: typeof availableAgents
   identity(repo: string): Promise<string>
+  prepare: typeof prepareDesignation
+  designate: typeof designate
   createIssue(nodeId: string, title: string, body: string): Promise<number>
   verify: typeof verifyDesignation
   engine: typeof engineFor
@@ -77,7 +109,7 @@ const defaults: Adapters = {
   async policy(repo, base) {
     const head = await githubRead<{ sha: string }>(repo, 'commits/' + encodeURIComponent(base))
     const policy = await readConfig(repo, head.sha)
-    return { readyLabel: policy.readyLabel, guardedQueue: Boolean(policy.guardedQueue), preferredAgent: policy.agent }
+    return { readyLabel: policy.readyLabel, guardedQueue: Boolean(policy.guardedQueue), preferredAgent: policy.agent, roleAgents: policy.roleAgents }
   },
   async identity(repo) {
     const data = JSON.parse(await command('gh', ['api', '--hostname', 'github.com', 'repos/' + repo]))
@@ -94,6 +126,7 @@ const defaults: Adapters = {
   },
   ledger: repo => readLedger(repo, args => command('gh', args)),
   cliAgents: availableAgents,
+  prepare: prepareDesignation, designate,
   verify: verifyDesignation,
   engine: engineFor
 }
@@ -101,6 +134,19 @@ const defaults: Adapters = {
 function message(error: unknown) { return error instanceof Error ? error.message : 'Operation unavailable.' }
 
 export function register(orca: OrcaWorkerApi, adapters = defaults) {
+  // The initial promise also fences concurrent first reads against the single atomic migration.
+  let initialization: Promise<void> | undefined
+  async function load() {
+    initialization ??= (async () => {
+      const raw = await orca.storage.get(KEY)
+      const state = decode(raw)
+      if (raw !== null && typeof raw === 'object' && !('schemaVersion' in raw)) await orca.storage.set(KEY, storedState(state))
+    })().catch(error => { initialization = undefined; throw error })
+    await initialization
+    return decode(await orca.storage.get(KEY))
+  }
+  const interlock = new StopInterlock(key=>orca.storage.get(key),async (key,value)=>{ await orca.storage.set(key,value) })
+  let activeScope: {project:string;consent:string;status:Status} | undefined
   let tail = Promise.resolve()
   let pendingPoll = false
   let closed = false
@@ -113,7 +159,8 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
   async function save(s: State, note: string) {
     s.revision = Math.max(Date.now(), lastRevision + 1, s.revision + 1)
     s.audit = [new Date().toISOString() + ' · ' + note, ...s.audit].slice(0, 50)
-    await orca.storage.set(KEY, s)
+    await orca.storage.set(KEY, storedState(s))
+    activeScope = ['Running','Paused','Blocked'].includes(s.status) ? {project:s.project,consent:s.consent,status:s.status} : undefined
   }
   async function selected(s: State) {
     const project = (await projects(orca)).find(p => p.id === s.project)
@@ -123,7 +170,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
   async function bound(s: State) {
     const repo = await selected(s)
     if (!s.consent || repo !== s.consent) throw new Error('Repository identity changed. Complete setup for the selected origin.')
-    return adapters.engine(orca, s.project, repo)
+    return adapters.engine(orca, s.project, repo, () => interlock.check(stopScope(s.project,repo)))
   }
 
   const jitter = (ms: number) => Math.round(ms * (0.85 + Math.random() * 0.3))
@@ -131,7 +178,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     const gh = adapters.github(repo)
     const info = await gh.inspect()
     if (info.repo.nameWithOwner.toLowerCase() !== repo || !info.viewer) throw new Error('GitHub identity could not be verified against origin.')
-    const { readyLabel, guardedQueue, preferredAgent } = await adapters.policy(repo, info.repo.defaultBranchRef?.name || 'HEAD')
+    const { readyLabel, guardedQueue, preferredAgent, roleAgents } = await adapters.policy(repo, info.repo.defaultBranchRef?.name || 'HEAD')
     const tasks: DashboardTask[] = []
     if (onboarded) {
       for (const issue of await gh.readyIssues(readyLabel)) {
@@ -153,7 +200,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       onboarded ? adapters.ledger(repo).catch(() => undefined) : undefined,
       adapters.cliAgents().catch(() => undefined), adapters.identity(repo)
     ])
-    return { info, readyLabel, guardedQueue, preferredAgent, tasks, nodeId, ledger, cliAgents }
+    return { info, readyLabel, guardedQueue, preferredAgent, roleAgents, tasks, nodeId, ledger, cliAgents }
   }
   type Discovery = {
     key: string; retryAt: number; failures: number; checkedAt?: number; error?: string
@@ -196,7 +243,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         }
         view.resources = { memoryPercent: memory(), assigned: tracked.filter(t => t.role).length }
       }
-      view.tasks.push(...tracked)
+      view.tasks.push(...tracked.map(t => ({...t, id:taskKey(s.project,repo,t.id)})))
       view.activity = tracked.flatMap(t => t.activity.slice(0,3).map(entry => t.issue + ' · ' + entry)).slice(0, 50)
       const key = JSON.stringify([s.project, repo, view.onboarded])
       if (cache?.key !== key) cache = { key, retryAt: 0, failures: 0 }
@@ -215,7 +262,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         }).finally(() => {
           entry.pending = undefined
           if (!closed && cache === entry) {
-            void serial(async () => orca.panels.post('dashboard.changed', await snapshot(await load(orca), false)))
+            void serial(async () => orca.panels.post('dashboard.changed', await snapshot(await load(), false)))
               .catch(error => orca.log(message(error)))
           }
         })
@@ -228,12 +275,13 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       if (view.resources) {
         view.resources.cliAgents = result.cliAgents
         view.resources.preferredAgent = result.preferredAgent
+        view.resources.roleAgents = result.roleAgents
       }
       if (view.onboarded && result.ledger && entry.checkedAt) {
         const status = entry.error || Date.now()-entry.checkedAt > 60_000 ? 'stale' : result.ledger.partial ? 'partial' : 'current'
         view.ledger = { claims: result.ledger.claims, status, observedAt: entry.checkedAt }
         const events = [...result.ledger.claims].sort((a,b)=>b.heartbeatAt-a.heartbeatAt).slice(0,10)
-        view.activity.unshift(...events.map(c => '#' + c.issue + ' ? ' + c.developer + ' ? heartbeat ' + new Date(c.heartbeatAt).toISOString()))
+        view.activity.unshift(...events.map(c => '#' + c.issue + ' · ' + c.developer + ' · heartbeat ' + new Date(c.heartbeatAt).toISOString()))
       }
       const writable = reportInspection(view, result.info, result.readyLabel)
       const required = ['storage:own', 'workspace:read', 'workspace:create', 'agent:read', 'agent:launch', 'terminal:send']
@@ -259,22 +307,26 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         if (!entry.error && !entry.pending && !['Running','Paused','Blocked'].includes(s.status)) view.controls.push('finishOnboarding')
         return boundDashboard(view)
       }
-      view.tasks.push(...result.tasks.filter(task => !tracked.some(t => t.id === task.id)))
+      view.tasks.push(...result.tasks.filter(task => !tracked.some(t => t.id === task.id)).map(t => ({...t,id:taskKey(s.project,repo,t.id)})))
       if ((s.mode !== 'automatic' || eligible) && !entry.error && !entry.pending && writable && consented && !['Running','Blocked'].includes(s.status)) view.controls.push('start')
 
     } catch (error) { check('Discovery', false, message(error)) }
     return boundDashboard(view)
   }
 
-  async function action(input: DashboardAction) {
-    const s = await load(orca)
+  async function action(input: DashboardAction, requestedScope?:string) {
+    const s = await load()
+    let note: string = input.type
     if (input.type === 'selectRepository') {
       if (['Running','Paused','Blocked'].includes(s.status)) throw new Error('Stop the current run before switching repositories.')
       if (!(await projects(orca)).some(p => p.id === input.repositoryId)) throw new Error('Unknown local Git repository.')
-      s.project = input.repositoryId
-      s.consent = ''
-      s.mode = 'assisted'
-      s.status = 'Idle'
+      if (input.repositoryId !== s.project) {
+        const { revision, others, ...previous } = s
+        const next = others.find(p => p.project === input.repositoryId) ?? freshProfile(input.repositoryId)
+        const remaining = others.filter(p => p.project !== next.project)
+        if (previous.project) remaining.push(previous)
+        Object.assign(s, next, { revision, others: remaining })
+      }
     } else if (input.type === 'setMode' || input.type === 'setConcurrency') {
       const view = await snapshot(s)
       if (!view.settingsEditable) throw new Error('Settings can change only for an onboarded, idle repository.')
@@ -287,11 +339,12 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       }
     } else if (input.type === 'task') {
       const engine = await bound(s)
-      const task = (await engine.tasks()).find(t => t.id === input.taskId)
-      const number = Number(input.taskId)
+      const task = (await engine.tasks()).find(t => taskKey(s.project,s.consent,t.id) === input.taskId)
+      const number = Number(task?.id)
       if (!task?.actions.includes(input.action) || !Number.isSafeInteger(number) || number < 1) {
         throw new Error('Task control unavailable.')
       }
+      note = input.action + ' #' + number
       if (input.action === 'approve') {
         await assertTarget(s, input.repository)
         if (s.mode !== 'assisted' || !/^[0-9a-f]{40}$/.test(input.expectedHead) || task.head !== input.expectedHead) {
@@ -300,8 +353,13 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         await engine.action(number, input.action, input.expectedHead)
       } else await engine.action(number, input.action)
     } else if (input.type === 'pause' || input.type === 'emergencyStop') {
+      if (requestedScope && requestedScope !== stopScope(s.project,s.consent)) throw new Error('Selected coordinator changed before stop.')
+      if (requestedScope && s.status === 'Stopped') {
+        await interlock.finish(requestedScope)
+        return snapshot(s,false)
+      }
       if (!s.consent || !['Running','Paused','Blocked'].includes(s.status) || (input.type === 'pause' && s.status !== 'Running')) throw new Error('Control unavailable.')
-      const engine = await bound(s)
+      const engine = input.type === 'emergencyStop' ? adapters.engine(orca,s.project,s.consent) : await bound(s)
       s.status = 'Blocked'
       await save(s, 'Suspended scheduler before ' + input.type)
       if (input.type === 'pause') await engine.pause()
@@ -313,8 +371,12 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       if (input.type === 'finishOnboarding') {
         const inspected = view.readiness.find(check => check.label === 'GitHub origin')!.detail
         if (await selected(s) !== inspected) throw new Error('Origin changed during setup.')
+        if (s.consent && s.consent !== inspected) s.mode = 'assisted'
         s.consent = inspected
       } else {
+        const scope = stopScope(s.project,s.consent)
+        if (await interlock.restore(scope)) throw new Error('Complete the pending emergency stop before starting.')
+        activeScope = {project:s.project,consent:s.consent,status:'Blocked'}
         const engine = await bound(s)
         s.status = 'Blocked'
         await save(s, 'Starting scheduler')
@@ -327,7 +389,11 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         s.status = 'Running'
       }
     }
-    await save(s, input.type === 'task' ? input.action + ' #' + input.taskId : input.type)
+    await save(s, note)
+    if (requestedScope && s.status === 'Stopped') {
+      await interlock.finish(requestedScope)
+      activeScope = undefined
+    }
     const result = await snapshot(s)
     orca.panels.post('dashboard.changed', result)
     return result
@@ -340,8 +406,56 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     }
   }
 
+  const previews = new Map<string, { target: string; digest: string; label: string; maintainer: string; expires: number }>()
+  async function designationScope(repository: TaskRepository, issueNumber: number) {
+    if (!Number.isSafeInteger(issueNumber) || issueNumber < 1) throw new Error('Enter a positive issue number.')
+    await assertTarget(await load(),repository)
+    const {repo} = await adapters.github(repository.fullName).inspect()
+    if (repo.nameWithOwner.toLowerCase() !== repository.fullName || !repo.defaultBranchRef?.name ||
+        repo.isArchived || !repo.hasIssuesEnabled) throw new Error('Repository unavailable for designation.')
+    return (await adapters.policy(repository.fullName,repo.defaultBranchRef.name)).readyLabel
+  }
+  const selectionKey = (target: TaskRepository, issue: number) => JSON.stringify([target.projectId,target.nodeId,target.fullName,issue])
+  orca.panels.handle('dashboard.previewIssue', (input,ctx) => serial(async () => {
+    previews.delete(ctx.panel.id)
+    const {repository,issueNumber} = input
+    const label = await designationScope(repository,issueNumber)
+    const preview = await adapters.prepare(repository.fullName,issueNumber,label).catch(error => {
+      if (error instanceof Error && /safe full-preview limits/.test(error.message)) {
+        throw new Error('This panel cannot display the complete issue safely. Use the task CLI inspect command to review it.')
+      }
+      throw error
+    })
+    if (preview.repository.toLowerCase() !== repository.fullName || preview.issueNumber !== issueNumber || preview.readyLabel !== label ||
+        !/^[a-f0-9]{64}$/.test(preview.digest)) throw new Error('Issue preview identity changed.')
+    if (preview.title.length > 256 || preview.body.length > 4000 ||
+        /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(preview.title + preview.body)) {
+      throw new Error('This panel cannot display the complete issue safely. Review it with the task CLI inspect command.')
+    }
+    if (!preview.alreadyDesignated) {
+      for (const [id,entry] of previews) if (entry.expires < Date.now()) previews.delete(id)
+      if (previews.size >= 64) throw new Error('Too many open previews. Retry after an existing preview expires.')
+      previews.set(ctx.panel.id,{target:selectionKey(repository,issueNumber),digest:preview.digest,label,maintainer:preview.maintainer,expires:Date.now()+600_000})
+    }
+    return preview
+  }))
+  orca.panels.handle('dashboard.confirmReady', (input,ctx) => serial(async () => {
+    const {repository,issueNumber,digest} = input
+    const reviewed = previews.get(ctx.panel.id)
+    previews.delete(ctx.panel.id)
+    if (!reviewed || reviewed.expires < Date.now() || reviewed.target !== selectionKey(repository,issueNumber) ||
+        reviewed.digest !== digest) throw new Error('Preview the current issue in this panel before confirming.')
+    const label = await designationScope(repository,issueNumber)
+    if (label !== reviewed.label) throw new Error('Ready label changed. Preview again.')
+    const current = await adapters.prepare(repository.fullName,issueNumber,label)
+    if (current.digest !== digest || current.maintainer !== reviewed.maintainer || current.alreadyDesignated) throw new Error('Issue or maintainer changed. Preview again.')
+    await assertTarget(await load(),repository)
+    await adapters.designate(repository.fullName,issueNumber,label,digest)
+    cache = undefined
+    return {issueNumber}
+  }))
   orca.panels.handle('dashboard.createIssue', (input: NewIssue) => serial(async () => {
-    const state = await load(orca)
+    const state = await load()
     await assertTarget(state, input.repository)
     if (typeof input.title !== 'string' || !input.title.trim() || input.title.length > 256 ||
         typeof input.body !== 'string' || input.body.length > 8000) throw new Error('Enter a title up to 256 characters and a description up to 8000 characters.')
@@ -353,18 +467,29 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     return { number }
   }))
   orca.panels.handle('dashboard.openWorkspace', input => serial(async () => {
-    const state = await load(orca)
+    const state = await load()
     await assertTarget(state, input.repository)
-    const task = (await adapters.engine(orca, state.project, state.consent).tasks()).find(t => t.id === input.taskId)
+    const task = (await adapters.engine(orca, state.project, state.consent).tasks()).find(t => taskKey(state.project,state.consent,t.id) === input.taskId)
     if (!task?.workspace) throw new Error('Task workspace unavailable.')
     const { workspaces } = await orca.host.call('workspace.list')
     if (!workspaces.some(w => w.id === task.workspace && w.projectId === state.project)) throw new Error('Task workspace no longer belongs to this project.')
     return orca.host.call('workspace.open', { workspaceId: task.workspace })
   }))
-  orca.panels.handle('dashboard.get', async () => snapshot(await load(orca)))
-  orca.panels.handle('dashboard.action', input => serial(() => action(input)))
+  orca.panels.handle('dashboard.get', async () => snapshot(await load()))
+  orca.panels.handle('dashboard.action', async input => {
+    if (input.type !== 'emergencyStop') return serial(() => action(input))
+    const selected = activeScope ?? await load()
+    if (!selected.project || !selected.consent || (input.projectId && input.projectId !== selected.project) ||
+        !['Running','Paused','Blocked'].includes(selected.status)) throw new Error('No matching active coordinator.')
+    const scope = stopScope(selected.project,selected.consent)
+    await interlock.request(scope)
+    return serial(() => action(input,scope))
+  })
   async function reconcile(s: State) {
+    const scope = stopScope(s.project,s.consent)
+    activeScope = {project:s.project,consent:s.consent,status:s.status}
     try {
+      if (await interlock.restore(scope)) return action({type:'emergencyStop'},scope)
       const engine = await bound(s)
       await engine.tick()
     } catch (error) {
@@ -376,7 +501,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     return result
   }
   orca.panels.handle('dashboard.tick', () => serial(async () => {
-    const state = await load(orca)
+    const state = await load()
     if (state.status !== 'Running') throw new Error('Sync requires a running scheduler.')
     return reconcile(state)
   }))
@@ -385,8 +510,12 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     pendingPoll = true
     try {
       await serial(async () => {
-        const state = await load(orca)
-        if (!closed && state.status === 'Running') await reconcile(state)
+        const state = await load()
+        if (closed) return
+        const scope = stopScope(state.project,state.consent)
+        if (state.project && state.consent && await interlock.restore(scope)) {
+          await action({type:'emergencyStop'},scope)
+        } else if (state.status === 'Running') await reconcile(state)
       })
     } finally { pendingPoll = false }
   }

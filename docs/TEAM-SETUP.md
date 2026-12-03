@@ -23,7 +23,7 @@ Use the actual installed key from `orca plugin list` in `orca plugin update <plu
 
 ## Create and designate a task
 
-Sign in to GitHub CLI on the operator's machine using the intended GitHub.com account. Generate a local body template, edit the outcome, acceptance criteria and scope, then create the issue. For dependencies add a line such as `Depends on: #12, #34`. Issue creation leaves it outside the ready queue.
+Sign in to GitHub CLI on the operator's machine using the intended GitHub.com account. In the Autopilot sidebar, select and onboard the project. Use **Create issue** for a new task, then enter its issue number under **Designate an issue ready**. Review the full title and body and confirm. A maintainer can also use the commands below from the extracted ZIP or a checkout with Node.js 22.18 or newer. The installed plugin runs without npm. Generate a local body template, edit the outcome, acceptance criteria and scope, then create the issue. For dependencies add a line such as `Depends on: #12, #34`. Issue creation leaves it outside the ready queue.
 
 ```sh
 node scripts/task.mjs template > task.md

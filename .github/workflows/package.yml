@@ -1,0 +1,33 @@
+name: Package reviewed plugin
+on:
+  workflow_dispatch:
+    inputs:
+      verified_commit:
+        description: Full commit SHA that passed npm run verify on an Orca host
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Match verified revision
+        env:
+          VERIFIED_COMMIT: ${{ inputs.verified_commit }}
+        run: test "$(git rev-parse HEAD)" = "$VERIFIED_COMMIT"
+      - name: Build the committed tree
+        run: |
+          node scripts/package.mjs
+          cd .orca/releases
+          sha256sum *.zip > SHA256SUMS
+          unzip -t *.zip
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: autopilot-${{ github.sha }}
+          path: .orca/releases/
+          include-hidden-files: true
+          if-no-files-found: error

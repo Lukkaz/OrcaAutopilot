@@ -39,7 +39,7 @@ test('loads only pinned commit, trees and blob', async () => {
 test('defaults only after a complete tree establishes absence', async () => {
   for (const [path, sha] of [[tree, root], [sub, dir]]) {
     const result = await readConfig(repo, base, reader({ ...fixture(), [path]: { sha, truncated: false, tree: [] } }))
-    assert.deepEqual(result, { readyLabel: 'ai:ready', requiredChecks: [], sensitivePaths: [], maxConcurrency: 3, maxRemediations: 1, agent: 'codex' })
+    assert.deepEqual(result, { readyLabel: 'ai:ready', requiredChecks: [], sensitivePaths: [], maxConcurrency: 3, maxRemediations: 3, agent: 'codex' })
   }
   await assert.rejects(readConfig(repo, base, reader({})), /GitHub request failed/)
 })

@@ -1,4 +1,4 @@
-﻿import { Buffer } from 'node:buffer'
+import { Buffer } from 'node:buffer'
 import { freemem, totalmem } from 'node:os'
 import { access, stat } from 'node:fs/promises'
 import { constants } from 'node:fs'
@@ -83,11 +83,30 @@ export function boundDashboard(view: DashboardSnapshot) {
   view.readiness = view.readiness.slice(0,32).map(r=>({...r,label:display(r.label,60),detail:display(r.detail,220)}))
   view.permissions = view.permissions.slice(0,16).map(r=>({...r,label:display(r.label,60),detail:display(r.detail,120)}))
   view.repositories = view.repositories.filter(r => r.id.length <= 512).slice(0,60).map(r=>({...r,name:display(r.name,80)}))
+  if (view.ledger) {
+    const claims = view.ledger.claims
+    view.ledger = { ...view.ledger, claims:claims.slice(0,100).map(c=>({
+      issue:c.issue, heartbeatAt:c.heartbeatAt, expiresAt:c.expiresAt,
+      installation:display(c.installation,80), developer:display(c.developer,50), execution:display(c.execution,96)
+    })) }
+    if (claims.length > 100) view.ledger.status = 'partial'
+  }
+  if (view.repositoryId && (view.repositoryId.length>512 || display(view.repositoryId,512)!==view.repositoryId)) view.repositoryId = null
+  if (view.issueRepository && (view.issueRepository.fullName.length>160 || view.issueRepository.nodeId.length>256 ||
+      view.issueRepository.projectId!==view.repositoryId)) delete view.issueRepository
+  view.repositories = view.repositories.filter(r => display(r.id,512) === r.id)
   const tasks = view.tasks
   view.tasks = []
   let bytes = Buffer.byteLength(JSON.stringify(view)) + 256
+  while (bytes > 64 * 1024 && (view.repositories.length || view.ledger?.claims.length)) {
+    if (view.repositories.length > 1) view.repositories.pop()
+    else if (view.ledger?.claims.length) { view.ledger.claims.pop(); view.ledger.status = 'partial' }
+    else view.repositories.pop()
+    bytes = Buffer.byteLength(JSON.stringify(view)) + 256
+  }
   for (const task of tasks) {
-    if (view.tasks.length >= 100 || task.id.length > 128) continue
+    if (view.tasks.length >= 100) break
+    if (task.id.length > 128 || display(task.id,128) !== task.id) continue
     const item: DashboardTask = { id:task.id,title:display(task.title,140),issue:display(task.issue,28),stage:task.stage,
       state:display(task.state,72),validation:display(task.validation,180),retries:task.retries,
       dependencies:clean(task.dependencies,10,20),activity:clean(task.activity,3,96),actions:task.actions.slice(0,6) }
@@ -102,5 +121,5 @@ export function boundDashboard(view: DashboardSnapshot) {
     view.tasks.push(item)
   }
   view.omittedTasks = tasks.length - view.tasks.length
-  return view
+  return JSON.parse(JSON.stringify(view)) as DashboardSnapshot
 }

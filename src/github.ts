@@ -1,4 +1,5 @@
 import type { MergeIntent } from './merge'
+import { parseWorkflowLabels, type WorkflowLabels } from './labels'
 export type GhRunner = (args: string[]) => Promise<string>
 export const coordinationBranch = 'autopilot/coordination'
 
@@ -131,6 +132,39 @@ export class GitHub {
       `repos/${this.repository}/issues?state=open&per_page=100&labels=${encodeURIComponent(label)}`, '--paginate','--slurp'))
     return pages.flat().filter(i => !i.pull_request && i.labels.some(l => l.name === label))
       .map(i => ({number:i.number, title:i.title, body:i.body ?? '', url:i.html_url, labels:i.labels})).sort((a,b) => a.number-b.number)
+  }
+  async syncWorkflowLabel(issue: number, repositoryId: string, ready: string, labels: WorkflowLabels,
+    stage: keyof WorkflowLabels, authorize: ()=>Promise<void>) {
+    const managed=Object.values(parseWorkflowLabels(labels,ready)).map(n=>n.toLowerCase())
+    const desired=labels[stage]
+    if (!integer(issue) || !repositoryId || !desired) throw new Error('Invalid label sync target')
+    const {owner,name}=this.variables()
+    // Use existing node IDs so a missing definition can never be created as a side effect.
+    const query='query($owner:String!,$name:String!,$issue:Int!,$desired:String!){repository(owner:$owner,name:$name){id label(name:$desired){id name} issue(number:$issue){id number labels(first:100){nodes{id name} pageInfo{hasNextPage}}}}}'
+    const inspect=async()=>{
+      const response=await this.json<{errors?:unknown;data?:{repository:{id:string;label:{id:string;name:string}|null;issue:{
+        id:string;number:number;labels:{nodes:{id:string;name:string}[];pageInfo:{hasNextPage:boolean}}}|null}}}>(
+        ['api','--hostname','github.com','graphql','-f','query='+query,'-f','owner='+owner,'-f','name='+name,'-F','issue='+issue,'-f','desired='+desired])
+      const repo=response.data?.repository, row=repo?.issue, def=repo?.label
+      if(response.errors || repo?.id!==repositoryId || !row?.id || row.number!==issue || !def?.id || def.name!==desired ||
+        row.labels?.pageInfo?.hasNextPage!==false || !Array.isArray(row.labels.nodes)) throw new Error('Missing label definition, changed repository, or incomplete issue labels')
+      if (!row.labels.nodes.some(l=>l.name.toLowerCase()===ready.toLowerCase())) throw new Error('Ready designation removed')
+      return {row,def}
+    }
+    const mutate=async(action:'addLabelsToLabelable'|'removeLabelsFromLabelable',id:string,labelId:string)=>{
+      await authorize()
+      const query='mutation($issue:ID!,$label:ID!){'+action+'(input:{labelableId:$issue,labelIds:[$label]}){labelable{... on Issue{id}}}}'
+      const result=JSON.parse(await this.graphql(query,{issue:id,label:labelId}))
+      if(result.errors || result.data?.[action]?.labelable?.id!==id) throw new Error('Workflow label mutation unconfirmed')
+    }
+    const {row,def}=await inspect()
+    if(!row.labels.nodes.some(l=>l.id===def.id)) await mutate('addLabelsToLabelable',row.id,def.id)
+    for(const label of row.labels.nodes.filter(l=>l.id!==def.id && managed.includes(l.name.toLowerCase()))) {
+      const fresh=await inspect()
+      if (fresh.row.id!==row.id || fresh.def.id!==def.id || !fresh.row.labels.nodes.some(l=>l.id===def.id))
+        throw new Error('Issue or desired status label changed')
+      if(fresh.row.labels.nodes.some(l=>l.id===label.id && l.name===label.name)) await mutate('removeLabelsFromLabelable',row.id,label.id)
+    }
   }
   async initializeCoordination() {
     const result = JSON.parse(await this.graphql(lookup, this.variables()))

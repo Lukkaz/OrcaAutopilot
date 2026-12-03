@@ -1,4 +1,5 @@
 import { dependencies } from './policy'
+import { metadata, taskOrder } from './metadata'
 import type { PipelineIssue, PipelineRun } from './pipeline'
 
 type Candidate = {number: number; title: string; body: string}
@@ -32,7 +33,7 @@ export async function ingest(run: PipelineRun, candidates: Candidate[],
       await verify(c)
       const dependsOn = await openDeps(c.body)
       if (task) task.dependsOn = task.dependsOn.filter(n => dependsOn.includes(n))
-      else proposed.set(c.number, {number:c.number,title:c.title,body:c.body,dependsOn})
+      else proposed.set(c.number, {number:c.number,title:c.title,body:c.body,dependsOn,...metadata(c.body)})
     } catch (error) {
       // A single malformed or revoked issue must not starve unrelated work.
       if (/operation failed|timed out|rate limit|network|connectivity/i.test(String(error))) {
@@ -51,10 +52,10 @@ export async function ingest(run: PipelineRun, candidates: Candidate[],
       admitted.add(number)
       changed = true
       run.tasks.push({...issue, branch:'autopilot-' + number + '-' + run.config.id,
-        phase:'queued',attempts:0,activity:['queued'],terminals:[]})
+        history:[{state:'DISCOVERED',at:new Date().toISOString()},{state:'QUEUED',at:new Date().toISOString()}],phase:'queued',attempts:0,activity:['queued'],terminals:[]})
     }
   }
-  run.tasks.sort((a,b) => a.number-b.number)
+  run.tasks.sort(taskOrder)
   if ((run.status === 'complete' || run.status === 'blocked') &&
       run.tasks.some(t => t.phase === 'queued' && !t.paused && !t.pending &&
         t.dependsOn.every(n => known.get(n)?.phase === 'complete'))) run.status = 'running'
