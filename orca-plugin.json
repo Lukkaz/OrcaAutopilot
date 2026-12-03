@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "autopilot",
   "name": "Autopilot for Orca",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Coordinate GitHub issues, coding agents, and pull requests in Orca workspaces.",
   "engines": {
     "orca": ">=1.4.287"
@@ -15,7 +15,10 @@
       {
         "id": "autopilot",
         "title": "Autopilot",
-        "icon": "blocks",
+        "icon": {
+          "path": "M5 2h5a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z M7 11v4a3 3 0 0 0 3 3h3 M15 13h5a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-5a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2z",
+          "mode": "stroke"
+        },
         "entry": "src/panel.tsx",
         "ui": "components"
       }
@@ -50,5 +53,6 @@
     {
       "kind": "workspace:write"
     }
-  ]
+  ],
+  "icon": "assets/autopilot.png"
 }

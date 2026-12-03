@@ -38,6 +38,8 @@ export interface DashboardTask {
 export interface DashboardSnapshot {
   ledger?: { status: 'current' | 'stale' | 'unknown' | 'partial'; observedAt?: number; claims: Ownership[] }
   resources?: { memoryPercent?: number; cliAgents?: string[]; assigned: number; preferredAgent?: string; roleAgents?: Partial<Record<'implementation' | 'review' | 'remediation', 'codex' | 'claude'>> }
+  localInstallation?: string
+  totals?: { queued: number; active: number; review: number; merged: number }
   omittedTasks?: number
   revision: number
   repositories: { id: string; name: string }[]

@@ -96,6 +96,14 @@ export function boundDashboard(view: DashboardSnapshot) {
       view.issueRepository.projectId!==view.repositoryId)) delete view.issueRepository
   view.repositories = view.repositories.filter(r => display(r.id,512) === r.id)
   const tasks = view.tasks
+  if (view.resources) {
+    view.totals = {
+      queued: tasks.filter(t => t.stage === 'queue').length,
+      active: tasks.filter(t => t.stage === 'active' && t.state !== 'CLEANUP_PENDING' && t.state !== 'MERGED').length,
+      review: tasks.filter(t => t.stage === 'review').length,
+      merged: tasks.filter(t => t.stage === 'complete' || t.state === 'CLEANUP_PENDING' || t.state === 'MERGED').length
+    }
+  }
   view.tasks = []
   let bytes = Buffer.byteLength(JSON.stringify(view)) + 256
   while (bytes > 64 * 1024 && (view.repositories.length || view.ledger?.claims.length)) {

@@ -44,6 +44,7 @@ test('shows reported task actions and worker failures', async () => {
   } })
   const view = await mount(panel, { host })
   assert.equal(view.find({ text: 'Approve' }), null)
+  await view.press({ label: 'Inspect #3' })
   await view.press({ text: 'Retry' })
   assert.ok(view.find({ text: /Repository unavailable/ }))
   assert.deepEqual(view.errors, [])
@@ -59,6 +60,7 @@ test('sends supported mode and local concurrency choices to the worker', async (
     'dashboard.action': action => { actions.push(action); return data }
   } })
   const view = await mount(panel, { host })
+  await view.press({text:'Settings'})
   await view.select({ label: 'Automation mode' }, 'automatic')
   await view.select({ label: 'Local concurrency limit' }, '30')
   assert.deepEqual(actions, [{ type: 'setMode', mode: 'automatic' }, { type: 'setConcurrency', maxConcurrency: 30 }])
@@ -78,9 +80,11 @@ test('issue creation requires submission and opens links only in the observed re
     'dashboard.createIssue': input => { submissions.push(input); return { number: 31 } }
   } })
   const view = await mount(panel, { host })
+  await view.press({label:'Inspect #2'})
   assert.ok(view.find({ text: 'Open issue' }))
   assert.ok(view.find({ text: 'Open workspace' }))
   assert.equal(view.find({ text: 'Open pull request' }), null)
+  await view.press({text:'Tasks'})
   await view.type({ label: 'Issue title' }, 'New task')
   await view.type({ label: 'Description' }, 'Some details', {replace:true})
   assert.equal(submissions.length, 0)
@@ -133,6 +137,7 @@ test('a maintainer reviews the full issue and digest before a separate ready con
     'dashboard.confirmReady':input=>{writes.push(input);return {issueNumber:15}}
   }})})
   assert.equal(view.find({text:'Confirm ready designation'}),null)
+  await view.press({text:'Tasks'})
   await view.type({label:'Open issue number'},'15')
   await view.press({text:'Preview issue'})
   assert.ok(view.find({text:'Review me'}))

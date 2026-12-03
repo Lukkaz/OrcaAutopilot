@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.1
+
+- Replaced the boxes icon with a linked workflow mark in the Orca tab and plugin listing.
+- Reorganized the sidebar around project counters, workstation assignments, a compact task pipeline and policy status. Task details expand in place. Setup, issue tools and audit history remain accessible from the dashboard.
+
 ## 0.1.0
 
 - Replaced the starter counter with a repository dashboard, consent and readiness checks, task state, review and CI evidence, and scheduler controls.

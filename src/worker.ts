@@ -233,8 +233,10 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       const tracked = view.onboarded ? await adapters.engine(orca, s.project, repo).tasks() : []
       if (view.onboarded) {
         view.ledger = { status: 'unknown', claims: [] }
-        const key = 'engine.v1.' + s.project + '.' + repo.replace('/','.') + '.run'
-        const run = await orca.storage.get(key) as unknown as PipelineRun | null
+        const prefix = 'engine.v1.' + s.project + '.' + repo.replace('/','.')
+        const [savedRun, installation] = await Promise.all([orca.storage.get(prefix + '.run'), orca.storage.get(prefix + '.installation')])
+        const run = savedRun as unknown as PipelineRun | null
+        if (typeof installation === 'string' && /^[a-f0-9-]{36}$/i.test(installation)) view.localInstallation = installation
         const assignments = new Map((run?.config?.repository === repo && run.config.projectId === s.project ? run.tasks : [])
           .filter(t => t.phase === 'working' || t.phase === 'reviewing').map(t => [String(t.number), t.assignment?.role]))
         for (const task of tracked) {

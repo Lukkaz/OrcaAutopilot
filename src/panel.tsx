@@ -1,8 +1,8 @@
 import {
-  atom, Badge, Button, Card, Code, Heading, Input, Textarea, Link, plugin, read, Row, Select, set,
-  Spinner, Stack, Text, type PanelContext
+  atom, Badge, Box, Button, Card, Code, Grid, Heading, IconButton, Image, Input, Textarea, Link, plugin, read, Row, Select, Separator, set,
+  Spinner, Stack, Text, type PanelContext, type Tone
 } from 'orca'
-import type { IssuePreview, TaskRepository, AutomationMode, DashboardAction, DashboardSnapshot, DashboardTask, TaskStage } from './protocol'
+import type { IssuePreview, TaskRepository, AutomationMode, DashboardAction, DashboardSnapshot, DashboardTask } from './protocol'
 
 const snapshot = atom<DashboardSnapshot | null>(null)
 const error = atom('')
@@ -88,10 +88,6 @@ function intakeForm(repo: TaskRepository, pending: boolean) {
     {form.confirmed && <Text>{'Ready designation confirmed for #' + form.number}</Text>}
   </Stack></Card>
 }
-const labels = {
-  queue: 'Queue', active: 'Active agents', review: 'Review', ci: 'CI',
-  merge: 'Merge', blocked: 'Blocked', complete: 'Complete'
-} satisfies Record<TaskStage, string>
 const modeLabels: Record<AutomationMode, string> = { observe: 'Manual', assisted: 'Supervised', automatic: 'Autonomous' }
 const controlLabels = {
   finishOnboarding: 'Finish setup', start: 'Start', pause: 'Pause', emergencyStop: 'Emergency stop'
@@ -156,23 +152,142 @@ function taskCard(task: DashboardTask, pending: boolean, repo?: TaskRepository, 
   </Card>
 }
 
+const expandedTask = atom<string | null>(null)
+const drawer = atom<'settings' | 'issues' | 'activity' | null>(null)
+const taskPage = atom(0)
+
+function glyph(src: string, size: number) {
+  return <Box width={size} height={size} shrink={false}><Image src={src} size="full" fit="contain" alt=""/></Box>
+}
+
+function workstationRows(data: DashboardSnapshot) {
+  const remote = new Map<string, {developer: string; count: number; expires: number}>()
+  for (const claim of data.ledger?.claims ?? []) {
+    if (claim.installation === data.localInstallation) continue
+    const row = remote.get(claim.installation)
+    remote.set(claim.installation, {developer: claim.developer, count: (row?.count ?? 0) + 1,
+      expires: Math.max(row?.expires ?? 0, claim.expiresAt)})
+  }
+  const assigned = data.resources?.assigned
+  const percent = Math.min(100, Math.round(100 * (assigned ?? 0) / data.maxConcurrency))
+  return <Stack gap="md">
+    <Heading level={2}>Connected development team</Heading>
+    <Row align="center" gap="sm">
+      {glyph('assets/workstation.png',19)}
+      <Box grow minWidth={0} gap="xs">
+        <Row justify="between"><Text weight="semibold">This workstation</Text><Badge tone="success">Connected</Badge></Row>
+        <Text muted>{assigned === undefined ? data.maxConcurrency + ' agent slots configured' : assigned + ' of ' + data.maxConcurrency + ' agent slots assigned'}</Text>
+        {assigned !== undefined && <Box background="card" height={5} radius="full">{percent > 0 &&
+          <Box width={`${percent}%`} height={5} background="success" radius="full"/>}</Box>}
+      </Box>
+    </Row>
+    {Array.from(remote).slice(0,5).map(([id, row]) => <Row key={id} align="center" gap="sm">
+      {glyph('assets/workstation.png',19)}
+      <Box grow minWidth={0} gap="xs">
+        <Row justify="between" wrap><Text weight="semibold">{row.developer}</Text>
+          <Badge tone={data.ledger?.status === 'current' && row.expires > Date.now() ? 'success' : 'neutral'}>
+            {data.ledger?.status !== 'current' ? 'Last observed' : row.expires > Date.now() ? 'Lease active' : 'Lease expired'}</Badge></Row>
+        <Text muted>{'Workstation ' + id.slice(0,8) + ' \u00b7 ' + row.count + (row.count === 1 ? ' task claim' : ' task claims')}</Text>
+      </Box>
+    </Row>)}
+    {remote.size > 5 && <Text muted>{remote.size - 5} more workstations in Activity.</Text>}
+    {data.onboarded && data.ledger?.status !== 'current' && <Text muted size="xs">{'Team ownership \u00b7 ' + (data.ledger?.status ?? 'unknown')}</Text>}
+  </Stack>
+}
+
+function pipeline(data: DashboardSnapshot, pending: boolean) {
+  const selected = read(expandedTask)
+  const pages = Math.max(1, Math.ceil(data.tasks.length / 6))
+  const page = Math.min(read(taskPage), pages - 1)
+  const tasks = data.tasks.slice(page * 6, (page + 1) * 6)
+  const tone = {queue:'neutral',active:'accent',review:'warning',ci:'accent',merge:'accent',complete:'success',blocked:'neutral'} as const
+  const short: Record<string,string> = {COMPLETE:'Merged', REVIEWING:'Reviewing', IMPLEMENTING:'Implementing', CI_PENDING:'CI pending',
+    READY_TO_MERGE:'Ready to merge', CLEANUP_PENDING:'Cleanup pending'}
+  return <Stack gap="sm">
+    <Heading level={2}>Live task pipeline</Heading>
+    {!tasks.length && <Text muted>{data.onboarded ? 'No tasks reported for this project.' : 'Select and connect a project to see its tasks.'}</Text>}
+    {tasks.map(task => <Stack key={task.id} gap="xs">
+      <Row gap="sm" align="center">
+        <Box shrink={false}><Text muted>{task.issue}</Text></Box>
+        <Box grow minWidth={0}><Text weight="semibold" truncate>{task.title}</Text></Box>
+        <Box shrink={false}><Badge tone={tone[task.stage]}>{short[task.state] ?? (task.state.includes('_') ? task.state.toLowerCase().replace(/_/g,' ') : task.state)}</Badge></Box>
+        <IconButton icon={selected === task.id ? 'collapse' : 'expand'} label={'Inspect ' + task.issue} tooltip={task.title}
+          variant="ghost" size="xs" onPress={() => set(expandedTask,selected === task.id ? null : task.id)}/>
+      </Row>
+      {selected === task.id && taskCard(task,pending,data.issueRepository,data.canOpenWorkspace)}
+    </Stack>)}
+    {pages > 1 && <Row gap="sm" align="center">
+      <Button variant="ghost" size="xs" disabled={page === 0} onPress={() => set(taskPage,page - 1)}>Previous</Button>
+      <Text muted>{page + 1} / {pages}</Text>
+      <Button variant="ghost" size="xs" disabled={page + 1 >= pages} onPress={() => set(taskPage,page + 1)}>Next</Button>
+    </Row>}
+    {!!data.omittedTasks && <Text muted>{data.omittedTasks} additional tasks omitted from this view.</Text>}
+  </Stack>
+}
+
+function policyRow(icon: string, label: string, value: string, tone: Tone) {
+  return <Row justify="between" gap="sm">
+    <Row gap="sm">{glyph(icon,17)}<Text>{label}</Text></Row><Badge tone={tone}>{value}</Badge>
+  </Row>
+}
+
 export default function Panel() {
   const data = read(snapshot)
   const stopPending = read(stopping)
   const pending = read(busy) || stopPending
   const failure = read(error)
-  return <Stack gap="md">
-    <Row justify="between"><Heading>Autopilot</Heading>{data && <Badge>{data.status}</Badge>}</Row>
+  const tab = read(drawer)
+  const protection = data?.readiness.find(item => item.label === 'Branch protection')
+  const stale = data?.readiness.some(item => item.label === 'Discovery' && !item.ready)
+  const protectedBranch = !stale && protection?.detail === 'Enabled'
+  const queue = data?.guardedQueueEligible === true && data?.mode === 'automatic'
+  const metrics = [['Queued',data?.totals?.queued],['Active',data?.totals?.active],['Review',data?.totals?.review],['Merged',data?.totals?.merged]] as const
+  return <Box border radius="lg" background="muted" padding="lg" gap="lg">
+    <Row justify="between" align="center">
+      <Row gap="sm" align="center">{glyph('assets/autopilot.png',27)}
+        <Stack gap="none"><Heading>Autopilot</Heading><Text muted>Team dashboard</Text></Stack></Row>
+      <Badge tone={data?.status === 'Running' ? 'success' : data?.status === 'Blocked' ? 'warning' : 'neutral'}>{data?.status ?? 'Connecting'}</Badge>
+    </Row>
     {failure && <Card title="Request failed"><Text>{failure}</Text></Card>}
     {!data && pending && <Spinner label="Loading dashboard" />}
-    <Button variant="ghost" disabled={pending} onPress={() => request()}>Refresh</Button>
-    {data?.status === 'Running' && <Button disabled={pending} onPress={() => request('tick')}>Sync now</Button>}
-    {data && <Stack gap="md">
-      {!data.onboarded && <Card title="Set up Autopilot"><Text>Choose a repository, check its permissions, then finish setup.</Text></Card>}
-      <Select label="Orca repository" placeholder="Choose a repository" value={data.repositoryId ?? ''}
+    {data && <Stack gap="lg">
+      <Select label="Orca repository" labelHidden placeholder="Organization / Project" value={data.repositoryId ?? ''}
         disabled={pending || !data.repositories.length}
-        options={data.repositories.map(repo => ({ value: repo.id, label: repo.name }))}
-        onChange={repositoryId => request({ type: 'selectRepository', repositoryId })} />
+        options={data.repositories.map(repo => ({ value: repo.id, label: repo.id === data.repositoryId ? data.issueRepository?.fullName ?? repo.name : repo.name }))}
+        onChange={repositoryId => {set(expandedTask,null); set(taskPage,0); return request({ type: 'selectRepository', repositoryId })}} />
+      <Grid columns={4} gap="sm">{metrics.map(([name,value]) => <Stack key={name} gap="xs">
+        <Text muted>{name}</Text><Heading>{value === undefined ? '\u2014' : String(value)}</Heading>
+      </Stack>)}</Grid>
+      <Separator/>
+      {workstationRows(data)}
+      <Separator/>
+      {pipeline(data,pending)}
+      <Separator/>
+      <Stack gap="md">
+        {policyRow('assets/shield.png','Protected default branch', protectedBranch ? 'Enabled' : stale ? 'Unknown' : protection?.detail === 'Disabled' ? 'Disabled' : 'Unknown', protectedBranch ? 'success' : 'neutral')}
+        {policyRow('assets/lock.png','Distributed task ownership',data.ledger?.status === 'current' ? 'Observed' : data.ledger?.status === 'stale' ? 'Stale' : data.ledger?.status === 'partial' ? 'Partial' : data.repositoryId ? 'Unknown' : 'Awaiting project',data.ledger?.status === 'current' ? 'success' : 'neutral')}
+        {policyRow('assets/merge.png','Quality-gated merging',queue && !stale ? 'Automatic' : data.mode === 'automatic' ? 'Unavailable' : modeLabels[data.mode],queue && !stale ? 'success' : 'neutral')}
+      </Stack>
+      <Separator/>
+      {(data.controls.includes('finishOnboarding') || data.controls.includes('start')) &&
+        <Text size="xs" muted>{data.readiness.find(item => item.label === (data.onboarded ? 'Automation' : 'Read-only onboarding'))?.detail}</Text>}
+      {!!data.controls.length && <Row wrap>{data.controls.map(type => {
+        if (type === 'emergencyStop') {
+          const projectId = data.repositoryId
+          return projectId && <Button key={type} disabled={stopPending}
+            onPress={() => request({ type, projectId })}>{stopPending ? 'Stopping...' : controlLabels[type]}</Button>
+        }
+        return <Button key={type} disabled={pending} onPress={() => request({ type })}>{controlLabels[type]}</Button>
+      })}</Row>}
+
+      <Row wrap gap="xs">
+        <Button variant="ghost" size="sm" icon="settings" onPress={() => set(drawer,tab === 'settings' ? null : 'settings')}>Settings</Button>
+        {data.issueRepository && <Button variant="ghost" size="sm" icon="add" onPress={() => set(drawer,tab === 'issues' ? null : 'issues')}>Tasks</Button>}
+        <Button variant="ghost" size="sm" icon="activity" onPress={() => set(drawer,tab === 'activity' ? null : 'activity')}>Activity</Button>
+        {data.status === 'Running' && <Button size="sm" disabled={pending} onPress={() => request('tick')}>Sync now</Button>}
+        <IconButton icon="refresh" label="Refresh" variant="ghost" size="sm" disabled={pending} onPress={() => request()}/>
+      </Row>
+      {tab === 'settings' && <Stack gap="sm">
       <Card title="Readiness and permissions"><Stack gap="xs">
         {!data.readiness.length && <Text>Readiness has not been reported.</Text>}
         {data.readiness.map((item, i) => <Text key={i}>{item.label} · {item.ready ? 'Ready' : 'Blocked'} · {item.detail}</Text>)}
@@ -185,24 +300,12 @@ export default function Panel() {
       <Select label="Local concurrency limit" value={String(data.maxConcurrency)} disabled={pending || !data.settingsEditable}
         options={Array.from({ length: 30 }, (_, i) => ({ value: String(i + 1), label: String(i + 1) }))}
         onChange={value => request({ type: 'setConcurrency', maxConcurrency: Number(value) })} />
-      <Row wrap>{data.controls.map(type => {
-        if (type === 'emergencyStop') {
-          const projectId = data.repositoryId
-          return projectId && <Button key={type} disabled={stopPending}
-            onPress={() => request({ type, projectId })}>{stopPending ? 'Stopping...' : controlLabels[type]}</Button>
-        }
-        return <Button key={type} disabled={pending} onPress={() => request({ type })}>{controlLabels[type]}</Button>
-      })}</Row>
+      </Stack>}
+      {tab === 'issues' && <Stack gap="sm">
       {data.issueRepository && creationForm(data.issueRepository, pending)}
       {data.issueRepository && intakeForm(data.issueRepository, pending)}
-      {(Object.keys(labels) as TaskStage[]).map(stage => {
-        const tasks = data.tasks.filter(task => task.stage === stage)
-        return <Stack key={stage} gap="xs">
-          <Row justify="between"><Heading level={2}>{labels[stage]}</Heading><Badge>{tasks.length}</Badge></Row>
-          {tasks.map(task => taskCard(task, pending, data.issueRepository, data.canOpenWorkspace))}
-        </Stack>
-      })}
-      {!!data.omittedTasks && <Text muted>{data.omittedTasks} additional tasks omitted from this view.</Text>}
+      </Stack>}
+      {tab === 'activity' && <Stack gap="sm">
       {data.resources && <Card title="Local resources"><Stack gap="xs">
         <Text>Assigned agent roles · {data.resources.assigned} · Local concurrency limit · {data.maxConcurrency}</Text>
         <Text>Host memory used · {data.resources.memoryPercent === undefined ? 'Unknown' : data.resources.memoryPercent + '%'}</Text>
@@ -223,6 +326,8 @@ export default function Panel() {
       </Stack></Card>}
       <Card title="Team activity"><Stack gap="xs">{data.activity.length ? data.activity.map((item, i) => <Text key={i}>{item}</Text>) : <Text muted>No activity recorded.</Text>}</Stack></Card>
       <Card title="Audit log"><Stack gap="xs">{data.audit.length ? data.audit.map((item, i) => <Text key={i}>{item}</Text>) : <Text muted>No audit entries.</Text>}</Stack></Card>
+      </Stack>}
     </Stack>}
-  </Stack>
+    {!data && !pending && <Button onPress={() => request()}>Retry connection</Button>}
+  </Box>
 }

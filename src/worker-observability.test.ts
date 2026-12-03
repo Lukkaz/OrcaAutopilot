@@ -42,3 +42,15 @@ test('30 busy agents fit in the panel event budget with redacted, bounded histor
   assert.ok(size < 128*1024)
   console.log('30-agent dashboard simulation: ' + size + ' UTF-8 bytes')
 })
+
+test('dashboard counts the full observed pipeline before display limits', () => {
+  const view: DashboardSnapshot = {revision:1,repositories:[],repositoryId:'p',onboarded:true,mode:'assisted',
+    maxConcurrency:3,settingsEditable:false,status:'Idle',resources:{assigned:0},readiness:[],permissions:[],
+    controls:[],modes:[],audit:[],activity:[],tasks:Array.from({length:104},(_,i)=>({
+      id:String(i+1),issue:'#'+(i+1),title:'Task',stage:i===103?'active':'queue',state:i===103?'CLEANUP_PENDING':'QUEUED',
+      retries:0,validation:'',actions:[],dependencies:[],activity:[]
+    }))}
+  const result=boundDashboard(view)
+  assert.equal(result.tasks.length,100)
+  assert.deepEqual(result.totals,{queued:103,active:0,review:0,merged:1})
+})
