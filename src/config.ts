@@ -1,7 +1,7 @@
 import { Buffer } from 'node:buffer'
 import { TextDecoder } from 'node:util'
-import { githubRead } from './policy'
-import { parseWorkflowLabels, type WorkflowLabels } from './labels'
+import { githubRead } from './policy.ts'
+import { parseWorkflowLabels, type WorkflowLabels } from './labels.ts'
 import type { MergePolicy } from './merge'
 import type { RoleAgents, Role, Provider } from './metadata'
 
@@ -127,15 +127,15 @@ async function entry(read: typeof githubRead, repository: string, tree: string, 
 }
 
 /** The caller supplies the resolved default-branch commit, never a PR head. */
-export async function readConfig(repository: string, baseSha: string, read: typeof githubRead = githubRead): Promise<TeamConfig> {
+export async function readConfigRecord(repository: string, baseSha: string, read: typeof githubRead = githubRead) {
   if (!oid.test(baseSha)) invalid('base commit')
   const commit = object(await read(repository, 'git/commits/' + baseSha))
   const root = object(commit.tree).sha
   if (commit.sha !== baseSha || typeof root !== 'string' || !oid.test(root)) invalid('Git commit response')
   const dir = await entry(read, repository, root, '.autopilot', '040000', 'tree')
-  if (!dir) return parseConfig({})
+  if (!dir) return {exists:false, policy:parseConfig({})}
   const file = await entry(read, repository, dir, 'config.json', '100644', 'blob')
-  if (!file) return parseConfig({})
+  if (!file) return {exists:false, policy:parseConfig({})}
   const blob = object(await read(repository, 'git/blobs/' + file))
   if (blob.sha !== file || blob.encoding !== 'base64' || typeof blob.content !== 'string' ||
       typeof blob.size !== 'number' || !Number.isInteger(blob.size) || blob.size < 1 || blob.size > maxBytes) invalid('Git blob')
@@ -148,5 +148,8 @@ export async function readConfig(repository: string, baseSha: string, read: type
   } catch {
     invalid('UTF-8 JSON')
   }
-  return parseConfig(parsed)
+  return {exists:true, policy:parseConfig(parsed)}
+}
+export async function readConfig(repository: string, baseSha: string, read: typeof githubRead = githubRead): Promise<TeamConfig> {
+  return (await readConfigRecord(repository,baseSha,read)).policy
 }

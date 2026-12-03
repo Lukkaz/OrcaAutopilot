@@ -25,6 +25,20 @@ const stages: Record<PipelineTask['phase'],TaskStage> = {
   blocked:'blocked', cancelled:'blocked'
 }
 const ttl = 20 * 60_000
+export function stopTargets(t:PipelineTask, workspace:string, agents:{terminalId:string|null;state:string}[]) {
+  const targets = agents.flatMap(a => a.terminalId && t.terminals.includes(a.terminalId) && a.state !== 'done' ? [a.terminalId] : [])
+  const launch = t.nativeLaunches?.find(l => l.assignment === t.assignment?.id && l.workspace === workspace)
+  if (launch && !launch.closed && t.terminals.includes(launch.terminal) && !agents.some(a => a.terminalId === launch.terminal) &&
+      !t.completedTerminals?.some(e => e.id === launch.terminal)) targets.push(launch.terminal)
+  return targets
+}
+export function verifyApprovalTarget(task: PipelineTask, claim: Claim, requestedHead: string | undefined,
+  pr: Awaited<ReturnType<GitHub['findPr']>>) {
+  if (!requestedHead || !/^[a-f0-9]{40}$/.test(requestedHead) || task.head !== requestedHead ||
+      task.approvedHead !== requestedHead || !pr || pr.number !== claim.pr || pr.number !== task.pr ||
+      pr.headRefOid !== requestedHead || pr.state !== 'OPEN' || pr.isDraft !== false)
+    throw new Error('Review the current open PR and commit before approving')
+}
 export function publicationRecovery(expectedHead: string, recordedPr: number | undefined, remoteHead: string | undefined,
   found: {number:number;state:string;headRefOid:string} | null, priorHead?: string) {
   if (priorHead && remoteHead === priorHead && priorHead !== expectedHead) {
@@ -103,7 +117,10 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
     let claim = await get<Claim>(key)
     if (claim?.execution === id) {
       claim = await safeRead('Verify claim',() => gh.verify(claim!))
-      if (Date.now() + ttl / 2 >= claim.expiresAt || (t.pr && claim.pr !== t.pr)) await set(key,await gh.renew(claim,ttl,t.pr))
+      if (Date.now() + ttl / 2 >= claim.expiresAt || (t.pr && claim.pr !== t.pr)) {
+        await safeRead('Verify repository authority',() => authorized(c))
+        await set(key,await gh.renew(claim,ttl,t.pr))
+      }
       return
     }
     await safeRead('Verify repository authority',() => authorized(c))
@@ -148,7 +165,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
     const remote = await gh.readClaim(t.number)
     if (!expected || !remote || remote.repository !== repository.toLowerCase() || remote.issue !== t.number ||
         remote.execution !== c.id + '-' + t.number || remote.installation !== expected.installation ||
-        remote.generation !== expected.generation || remote.branch !== t.branch || remote.pr !== t.pr)
+        remote.developer !== expected.developer || remote.generation !== expected.generation || remote.branch !== t.branch || remote.pr !== t.pr)
       throw new Error('Cleanup claim identity changed')
     return remote
   }
@@ -222,6 +239,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
       await verifyDesignation(repository,t.number,t,ctx.policy.readyLabel)
       const remote = await githubRead<{object:{sha:string}}>(repository,'git/ref/heads/' + claim.branch)
       const head = remote.object.sha
+      if (!/^[a-f0-9]{40}$/.test(head) || head !== t.authoredHead) throw new Error('Published branch differs from the authored commit')
       const pr = await gh.createPr(claim,ctx.base,t.title,[
         'Closes #' + t.number, 'Execution: ' + claim.execution, 'Commit: ' + head,
         '## Requirements and acceptance criteria',(t.body ?? '').split(/\r?\n/).map(line => '    ' + line).join('\n'),
@@ -295,6 +313,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
         return
       }
       const policy = await readConfig(repository,sha)
+      if (!policy.requiredChecks.length) throw new Error('Configure required CI check names on the default branch before starting.')
       if (options.autonomous===true && !policy.guardedQueue) throw new Error('Autonomous merge requires guardedQueue in the trusted repository configuration')
       let installation = await get<string>('installation')
       if (!installation) { installation = randomUUID(); await set('installation',installation) }
@@ -344,8 +363,9 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
         return
       }
       if (action === 'approve') {
-        if (!expectedHead || expectedHead !== task.head) throw new Error('Review the current PR commit before approving')
-        await owned(task)
+        const pin = await authorized(run!.config)
+        const claim = await owned(task)
+        verifyApprovalTarget(task,claim,expectedHead,await gh.findPr(claim.branch,pin.base))
         await controller.action(number,'approve')
       } else if (action === 'queue') await controller.action(number,'resume')
       else if (action === 'retry' || action === 'cancel' || action === 'pause') await controller.action(number,action)
@@ -360,15 +380,22 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
           if (!workspaceId || t.cleanupJournal?.[workspaceId]?.confirmed || t.phase === 'complete') continue
           try {
             const live = await orca.host.call('agents.list',{workspaceId})
-            for (const a of live.agents) {
-              if (a.terminalId && t.terminals.includes(a.terminalId) && a.state !== 'done') {
-                await orca.host.call('terminal.close',{terminalId:a.terminalId})
+            for (const terminal of stopTargets(t,workspaceId,live.agents)) {
+              await execution.stopTerminal!(t,workspaceId,terminal)
+              const native = t.nativeLaunches?.find(l => l.terminal === terminal && l.workspace === workspaceId)
+              if (native) {
+                native.closed = true
+                await set('run',run)
               }
             }
           } catch { failures.push(workspaceId) }
         }
       }
       if (failures.length) throw new Error('Scheduler paused. Inspect agent sessions in ' + failures.length + ' workspaces.')
+      if (run.status === 'paused' && run.tasks.every(t => !t.pending && ['complete','cancelled'].includes(t.phase))) {
+        run.status = 'complete'
+        await set('run',run)
+      }
     },
     async tick() {
       const run = await controller.get()
@@ -409,6 +436,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
           const recovery = publicationRecovery(t.authoredHead!,t.pr,match.split(/\s+/)[0],pr,t.pr ? t.head : t.baseSha)
           if (recovery === 'hold') continue
           if (pr && recovery === 'adopt') {
+            await authorized(run.config)
             await set('claim.' + t.number,await gh.renew(claim,ttl,pr.number))
             Object.assign(t,{pr:pr.number,url:pr.url,head:pr.headRefOid,phase:'review'})
             delete t.pending

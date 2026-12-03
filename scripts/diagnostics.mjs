@@ -1,13 +1,18 @@
 import { spawnSync } from 'node:child_process'
-import { accessSync, constants, lstatSync, readFileSync } from 'node:fs'
+import { accessSync, constants, lstatSync, readFileSync, statSync } from 'node:fs'
 import { delimiter, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { orcaExecutable } from '../src/local-orca.ts'
 
 const pluginRoot = fileURLToPath(new URL('../', import.meta.url))
 const windows = process.platform === 'win32'
 
 function executable(name) {
   if (name === 'node') return process.execPath
+  if (name === 'orca') name = orcaExecutable()
+  if (isAbsolute(name)) {
+    try { return statSync(name).isFile() ? name : undefined } catch { return undefined }
+  }
   const extensions = windows ? ['.exe', '.cmd', '.bat', '.com'] : ['']
   for (const directory of (process.env.PATH ?? '').split(delimiter)) {
     if (!isAbsolute(directory)) continue

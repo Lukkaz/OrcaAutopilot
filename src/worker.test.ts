@@ -1,4 +1,5 @@
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import type { Station } from './protocol'
 import * as workerModule from './worker'
 import { githubOrigin, register } from './worker'
 
@@ -27,13 +28,17 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
   const previewIssue = async (repository:string,issueNumber:number,readyLabel:string) => ({
     repository, issueNumber, title:'Issue title', body:issueBody, digest, readyLabel, maintainer:'developer', alreadyDesignated:false
   })
+  const samples: (Station | undefined)[] = []
   const calls: string[] = []
   let tracking = false
   let completed = false
   let inspections = 0
+  let checks = ['tests']
+  let installed = ['codex']
   const worker = await mountWorker({ default(orca) {
     runtime = register(orca, {
-      ledger: async () => ({ claims: [], partial: false }), cliAgents: async () => [],
+      presence: async (_node,own) => { samples.push(own); return own ? [own] : [] },
+      ledger: async () => ({ claims: [], partial: false }), cliAgents: async () => installed,
       origin: async () => origin,
       prepare: previewIssue,
       designate: async (repo,n,label,expected) => {
@@ -47,7 +52,7 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
         calls.push('createIssue')
         return 14
       },
-      policy: async () => ({ readyLabel: 'team:ready', guardedQueue }),
+      policy: async () => ({ readyLabel: 'team:ready', requiredChecks:checks, preferredAgent:'codex', guardedQueue }),
       github: () => ({
         async inspect() {
           inspections++
@@ -86,6 +91,26 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
     await worker.request('dashboard.action', { type: 'finishOnboarding' })
     await runtime.discoverySettled()
     const onboarded = await worker.request('dashboard.get')
+    if (mode === 'observe') {
+      const repository = onboarded.issueRepository!
+      await runtime.poll()
+      assert.equal(samples.length,1)
+      assert.equal(samples[0],undefined)
+      await assert.rejects(worker.request('dashboard.action',{type:'setPresence',repository:{...repository,nodeId:'changed'},enabled:true}))
+      await worker.request('dashboard.action',{type:'setPresence',repository,enabled:true})
+      await runtime.poll()
+      await runtime.poll()
+      assert.equal(samples.length,2)
+      assert.equal(samples[1]?.assigned,0)
+      const station = samples[1]?.id
+      assert.ok(station)
+      await worker.request('dashboard.action',{type:'setPresence',repository,enabled:false})
+      await runtime.poll()
+      assert.equal(samples[2],undefined)
+      await worker.request('dashboard.action',{type:'setPresence',repository,enabled:true})
+      await runtime.poll()
+      assert.equal(samples[3]?.id,station)
+    }
     if (mode === 'observe') assert.deepEqual(onboarded.tasks, [])
     else assert.equal(onboarded.tasks[0].stage, 'queue')
     assert.equal(onboarded.maxConcurrency, 3)
@@ -120,6 +145,8 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
     await worker.request('dashboard.action', { type: 'setMode', mode })
     host.respond('project.list', {projects:['p','q'].map(id=>({id,name:id,kind:'git',hostId:'local',path:'fake'})),truncated:false})
     const oldTask = (await worker.request('dashboard.get')).tasks[0]?.id
+    checks = []
+    installed = []
     const other = await worker.request('dashboard.action', { type: 'selectRepository', repositoryId: 'q' })
     assert.equal(other.onboarded, false)
     assert.equal(other.maxConcurrency, 3)
@@ -127,6 +154,12 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
     await runtime.discoverySettled()
     await worker.request('dashboard.action', { type: 'finishOnboarding' })
     await runtime.discoverySettled()
+    const unconfigured = await worker.request('dashboard.get')
+    assert.equal(unconfigured.controls.includes('start'),false)
+    assert.ok(unconfigured.readiness.some(item => item.label === 'Required CI checks' && !item.ready))
+    assert.ok(unconfigured.readiness.some(item => item.label === 'Configured agents' && !item.ready))
+    checks = ['tests']
+    installed = ['codex']
     await worker.request('dashboard.action', { type: 'setConcurrency', maxConcurrency: 7 })
     if (oldTask) {
       tracking = true

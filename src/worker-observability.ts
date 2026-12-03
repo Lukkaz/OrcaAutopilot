@@ -1,8 +1,8 @@
 import { Buffer } from 'node:buffer'
 import { freemem, totalmem } from 'node:os'
-import { access, stat } from 'node:fs/promises'
-import { constants } from 'node:fs'
-import { delimiter, isAbsolute, join } from 'node:path'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { orcaExecutable } from './local-orca'
 import type { DashboardSnapshot, DashboardTask, Ownership } from './protocol'
 import { coordinationBranch, type GhRunner } from './github'
 
@@ -43,21 +43,11 @@ export async function readLedger(repository: string, gh: GhRunner) {
 }
 
 export async function availableAgents() {
-  const dirs = (process.env.PATH ?? '').split(delimiter).filter(isAbsolute)
-  const found: string[] = []
-  for (const name of ['codex','claude']) {
-    const files = process.platform === 'win32' ? [name+'.exe',name+'.cmd',name+'.bat'] : [name]
-    outer: for (const dir of dirs) for (const file of files) {
-      try {
-        const path = join(dir,file)
-        if (!(await stat(path)).isFile()) continue
-        await access(path,constants.X_OK)
-        found.push(name)
-        break outer
-      } catch { /* Missing or inaccessible on this PATH. */ }
-    }
-  }
-  return found
+  const {stdout} = await promisify(execFile)(orcaExecutable(), ['agent','installed','--environment','local','--json'],
+    {windowsHide:true,timeout:15_000,maxBuffer:256*1024})
+  const reply = JSON.parse(stdout)
+  if (reply.ok !== true || !Array.isArray(reply.result?.agents)) throw new Error('Orca agent inventory unavailable.')
+  return ['codex','claude'].filter(id => reply.result.agents.some((agent:{id:string}) => agent.id === id))
 }
 
 export function memory() {

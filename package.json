@@ -1,9 +1,10 @@
 {
   "name": "orca-autopilot",
+  "type": "module",
   "private": true,
   "scripts": {
     "validate": "node scripts/orca.mjs validate .",
-    "test": "node scripts/orca.mjs test . && node --test scripts/ci-template.test.mjs scripts/claims.test.mjs scripts/diagnostics.test.mjs scripts/labels.test.mjs scripts/task.test.mjs",
+    "test": "node scripts/orca.mjs test . && node --test scripts/ci-template.test.mjs scripts/claims.test.mjs scripts/diagnostics.test.mjs scripts/labels.test.mjs scripts/studio-qualification.test.mjs scripts/task.test.mjs",
     "check": "node scripts/orca.mjs check .",
     "typecheck": "node scripts/orca.mjs types . && tsc -p . --noEmit",
     "verify": "npm run validate && npm test && npm run check && npm run typecheck",

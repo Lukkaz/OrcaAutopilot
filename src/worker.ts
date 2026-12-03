@@ -1,7 +1,9 @@
 import { StopInterlock, stopScope } from './interlock'
-import { createHash } from 'node:crypto'
+import { inspectStudio } from './studio'
+import { presenceInterval, syncPresence } from './presence'
+import { createHash, randomUUID } from 'node:crypto'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
-import type { AutomationMode, NewIssue, TaskRepository, DashboardAction, DashboardSnapshot, DashboardTask } from './protocol'
+import type { AutomationMode, NewIssue, TaskRepository, DashboardAction, DashboardSnapshot, DashboardTask, Station } from './protocol'
 import { GitHub } from './github'
 import { availableAgents, boundDashboard, memory, readLedger } from './worker-observability'
 import type { RoleAgents } from './metadata'
@@ -72,9 +74,10 @@ async function projects(orca: OrcaWorkerApi) {
 }
 
 type Adapters = {
+  presence?: (nodeId: string, own?: Station) => Promise<Station[]>
   origin(path: string): Promise<string>
   github(repo: string): Pick<GitHub, 'inspect' | 'readyIssues'>
-  policy(repo: string, base: string): Promise<{ readyLabel: string; guardedQueue: boolean; preferredAgent?: string; roleAgents?: RoleAgents }>
+  policy(repo: string, base: string): Promise<{ readyLabel: string; guardedQueue: boolean; requiredChecks: string[]; preferredAgent: string; roleAgents?: RoleAgents }>
   ledger: (repo: string) => ReturnType<typeof readLedger>
   cliAgents: typeof availableAgents
   identity(repo: string): Promise<string>
@@ -94,7 +97,7 @@ function reportInspection(view: DashboardSnapshot, info: Awaited<ReturnType<GitH
   view.readiness.push(
     { label: 'Repository', ready: active, detail: active ? 'Default branch · ' + repo.defaultBranchRef!.name : 'Requires active repository with issues and default branch.' },
     { label: 'Issue label', ready: hasLabel, detail: hasLabel ? readyLabel : 'Required label unavailable · ' + readyLabel },
-    { label: 'Branch protection', ready: protection.available, detail: protection.available ? protection.value ? 'Enabled' : 'Disabled' : 'Unknown' },
+    { label: 'Branch protection', ready: protection.available && protection.value === true, detail: protection.available ? protection.value ? 'Enabled' : 'Disabled' : 'Unknown' },
     { label: 'Branch rules', ready: rules.available, detail: rules.available ? rules.value.map(r => r.type).join(', ') || 'None reported' : 'Unknown' },
     { label: 'Workflows', ready: workflows.available, detail: workflows.available ? workflows.value.map(w => w.name).join(', ') || 'None reported' : 'Unknown' },
     { label: 'Repository instructions', ready: instructions.available, detail: instructions.available ? instructions.value.join(', ') || 'None detected' : 'Unknown' }
@@ -102,6 +105,7 @@ function reportInspection(view: DashboardSnapshot, info: Awaited<ReturnType<GitH
   return write && active && hasLabel
 }
 const defaults: Adapters = {
+  presence: (id,own) => syncPresence(args=>command('gh',args),id,own),
   async origin(path: string) {
     return githubOrigin(await command('git', ['remote', 'get-url', 'origin'], path))
   },
@@ -109,7 +113,7 @@ const defaults: Adapters = {
   async policy(repo, base) {
     const head = await githubRead<{ sha: string }>(repo, 'commits/' + encodeURIComponent(base))
     const policy = await readConfig(repo, head.sha)
-    return { readyLabel: policy.readyLabel, guardedQueue: Boolean(policy.guardedQueue), preferredAgent: policy.agent, roleAgents: policy.roleAgents }
+    return { readyLabel: policy.readyLabel, guardedQueue: Boolean(policy.guardedQueue), requiredChecks: policy.requiredChecks, preferredAgent: policy.agent, roleAgents: policy.roleAgents }
   },
   async identity(repo) {
     const data = JSON.parse(await command('gh', ['api', '--hostname', 'github.com', 'repos/' + repo]))
@@ -148,6 +152,8 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
   const interlock = new StopInterlock(key=>orca.storage.get(key),async (key,value)=>{ await orca.storage.set(key,value) })
   let activeScope: {project:string;consent:string;status:Status} | undefined
   let tail = Promise.resolve()
+  const presenceKey = (s: State) => 'presence.v1.' + taskKey(s.project,s.consent,'consent')
+  let lastPresence: { key: string; next: number; failures: number; rows: Station[] } | undefined
   let pendingPoll = false
   let closed = false
   let lastRevision = 0
@@ -178,7 +184,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     const gh = adapters.github(repo)
     const info = await gh.inspect()
     if (info.repo.nameWithOwner.toLowerCase() !== repo || !info.viewer) throw new Error('GitHub identity could not be verified against origin.')
-    const { readyLabel, guardedQueue, preferredAgent, roleAgents } = await adapters.policy(repo, info.repo.defaultBranchRef?.name || 'HEAD')
+    const { readyLabel, guardedQueue, requiredChecks, preferredAgent, roleAgents } = await adapters.policy(repo, info.repo.defaultBranchRef?.name || 'HEAD')
     const tasks: DashboardTask[] = []
     if (onboarded) {
       for (const issue of await gh.readyIssues(readyLabel)) {
@@ -200,7 +206,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       onboarded ? adapters.ledger(repo).catch(() => undefined) : undefined,
       adapters.cliAgents().catch(() => undefined), adapters.identity(repo)
     ])
-    return { info, readyLabel, guardedQueue, preferredAgent, roleAgents, tasks, nodeId, ledger, cliAgents }
+    return { info, readyLabel, guardedQueue, requiredChecks, preferredAgent, roleAgents, tasks, nodeId, ledger, cliAgents }
   }
   type Discovery = {
     key: string; retryAt: number; failures: number; checkedAt?: number; error?: string
@@ -231,11 +237,21 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       if (view.onboarded && ['Running','Paused','Blocked'].includes(s.status)) view.controls.push('emergencyStop')
       if (view.onboarded && s.status === 'Running') view.controls.push('pause')
       const tracked = view.onboarded ? await adapters.engine(orca, s.project, repo).tasks() : []
+      let settingsUnlocked = s.status === 'Idle'
       if (view.onboarded) {
         view.ledger = { status: 'unknown', claims: [] }
         const prefix = 'engine.v1.' + s.project + '.' + repo.replace('/','.')
         const [savedRun, installation] = await Promise.all([orca.storage.get(prefix + '.run'), orca.storage.get(prefix + '.installation')])
+        const consentId = await orca.storage.get(presenceKey(s))
+        if (typeof consentId === 'string' && consentId) {
+          const key = presenceKey(s) + consentId
+          const last = lastPresence?.key === key ? lastPresence : undefined
+          view.presence = {target:{projectId:s.project,fullName:repo,nodeId:consentId},enabled:true,
+            status:last?.failures ? 'unavailable' : last?.rows.length ? 'reported' : 'waiting',rows:last?.rows ?? []}
+        }
         const run = savedRun as unknown as PipelineRun | null
+        if (s.status === 'Stopped') settingsUnlocked = !run || (run.status === 'complete' &&
+          run.config.repository === repo && run.config.projectId === s.project && run.tasks.every(t => !t.pending && ['complete','cancelled'].includes(t.phase)))
         if (typeof installation === 'string' && /^[a-f0-9-]{36}$/i.test(installation)) view.localInstallation = installation
         const assignments = new Map((run?.config?.repository === repo && run.config.projectId === s.project ? run.tasks : [])
           .filter(t => t.phase === 'working' || t.phase === 'reviewing').map(t => [String(t.number), t.assignment?.role]))
@@ -286,6 +302,13 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         view.activity.unshift(...events.map(c => '#' + c.issue + ' · ' + c.developer + ' · heartbeat ' + new Date(c.heartbeatAt).toISOString()))
       }
       const writable = reportInspection(view, result.info, result.readyLabel)
+      const roles = ['implementation','review','remediation'] as const
+      const providers = new Set(roles.map(role => result.roleAgents?.[role] ?? result.preferredAgent))
+      const missing = [...providers].filter(id => !result.cliAgents?.includes(id))
+      check('Configured agents', !missing.length, !result.cliAgents ? 'Orca agent inventory unavailable.' :
+        missing.length ? 'Enable in Orca Settings → Agents: ' + missing.join(', ') : 'Configured agents are available on this Orca host.')
+      check('Required CI checks', result.requiredChecks.length > 0, result.requiredChecks.join(', ') ||
+        'Add the exact CI job names to .autopilot/config.json before starting. Inspect studio readiness in Settings for setup details.')
       const required = ['storage:own', 'workspace:read', 'workspace:create', 'agent:read', 'agent:launch', 'terminal:send']
       const consented = required.every(cap => orca.grantedCapabilities.includes(cap))
       for (const cap of required) {
@@ -297,7 +320,11 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       if (view.onboarded && !entry.error && !entry.pending && !result.info.repo.isArchived && result.info.repo.hasIssuesEnabled) {
         view.issueRepository = { projectId: s.project, fullName: repo, nodeId: result.nodeId }
       }
-      view.settingsEditable = view.onboarded && s.status === 'Idle' && !entry.error && !entry.pending
+      if (!view.presence && view.issueRepository) {
+        const last = lastPresence?.key === presenceKey(s) + result.nodeId ? lastPresence : undefined
+        view.presence = {target:view.issueRepository,enabled:false,status:last?.failures ? 'unavailable' : 'waiting',rows:last?.rows ?? []}
+      }
+      view.settingsEditable = view.onboarded && settingsUnlocked && !entry.error && !entry.pending
       if (view.settingsEditable) view.modes = eligible ? ['observe', 'assisted', 'automatic'] : ['observe', 'assisted']
       const detail = s.mode === 'observe' ? 'Start prepares implementation branches and draft pull requests. A person reviews and merges on GitHub.'
         : s.mode === 'automatic' ? 'Start may publish branches and pull requests and request guarded merge queue admission.'
@@ -310,7 +337,8 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         return boundDashboard(view)
       }
       view.tasks.push(...result.tasks.filter(task => !tracked.some(t => t.id === task.id)).map(t => ({...t,id:taskKey(s.project,repo,t.id)})))
-      if ((s.mode !== 'automatic' || eligible) && !entry.error && !entry.pending && writable && consented && !['Running','Blocked'].includes(s.status)) view.controls.push('start')
+      const launchReady = !settingsUnlocked || (!missing.length && result.requiredChecks.length > 0)
+      if (launchReady && (s.mode !== 'automatic' || eligible) && !entry.error && !entry.pending && writable && consented && !['Running','Blocked'].includes(s.status)) view.controls.push('start')
 
     } catch (error) { check('Discovery', false, message(error)) }
     return boundDashboard(view)
@@ -329,9 +357,20 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         if (previous.project) remaining.push(previous)
         Object.assign(s, next, { revision, others: remaining })
       }
+    } else if (input.type === 'setPresence') {
+      const target = input.repository
+      if (typeof input.enabled !== 'boolean' || target?.projectId !== s.project || target.fullName !== s.consent) throw new Error('Presence repository changed.')
+      if (input.enabled) {
+        await assertTarget(s,target)
+        const key = 'engine.v1.' + s.project + '.' + s.consent.replace('/','.') + '.installation'
+        if (await orca.storage.get(key) === null) await orca.storage.set(key,randomUUID())
+      }
+      await orca.storage.set(presenceKey(s),input.enabled ? target.nodeId : null)
+      lastPresence = undefined
+      note = input.enabled ? 'Enabled repository presence sharing' : 'Stopped repository presence sharing'
     } else if (input.type === 'setMode' || input.type === 'setConcurrency') {
       const view = await snapshot(s)
-      if (!view.settingsEditable) throw new Error('Settings can change only for an onboarded, idle repository.')
+      if (!view.settingsEditable) throw new Error('Finish setup and stop the coordinator with all tasks settled before changing settings.')
       if (input.type === 'setMode') {
         if (!view.modes.includes(input.mode)) throw new Error('Mode unavailable under the current repository policy.')
         s.mode = input.mode
@@ -407,6 +446,13 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       throw new Error('Repository changed. Reopen the task in the selected repository.')
     }
   }
+
+  orca.panels.handle('dashboard.studioReadiness', async target => {
+    await assertTarget(await load(), target)
+    const report = await inspectStudio(target.fullName, target.nodeId)
+    await assertTarget(await load(), target)
+    return report
+  })
 
   const previews = new Map<string, { target: string; digest: string; label: string; maintainer: string; expires: number }>()
   async function designationScope(repository: TaskRepository, issueNumber: number) {
@@ -507,6 +553,44 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     if (state.status !== 'Running') throw new Error('Sync requires a running scheduler.')
     return reconcile(state)
   }))
+  async function heartbeat(s: State) {
+    if (!s.project || !s.consent || !adapters.presence) return
+    const consent = await orca.storage.get(presenceKey(s))
+    const target = cache?.key === JSON.stringify([s.project,s.consent,true]) ? cache.result?.nodeId : undefined
+    const sharing = typeof consent === 'string' && !!consent
+    const nodeId = sharing ? consent : target
+    if (!nodeId) return
+    const key = presenceKey(s) + nodeId
+    if (lastPresence?.key !== key) lastPresence = {key,next:0,failures:0,rows:[]}
+    const entry = lastPresence
+    if (Date.now() < entry.next) return
+    try {
+      if (await selected(s) !== s.consent || await adapters.identity(s.consent) !== nodeId) throw new Error('Repository changed')
+      let sample: Station | undefined
+      if (sharing) {
+        const prefix = 'engine.v1.' + s.project + '.' + s.consent.replace('/','.')
+        const id = await orca.storage.get(prefix + '.installation')
+        if (typeof id !== 'string') throw new Error('Workstation identity unavailable')
+        const run = await orca.storage.get(prefix + '.run') as unknown as PipelineRun | null
+        if (run && (run.config.projectId !== s.project || run.config.repository !== s.consent)) throw new Error('Run changed')
+        const assigned = run?.tasks.filter(t => {
+          if (!t.assignment) return false
+          const terminal = t.assignment.role === 'author' ? t.author : t.reviewer
+          return t.phase === 'working' || t.phase === 'reviewing' ||
+            (t.phase === 'blocked' && !t.completedTerminals?.some(e=>e.id === terminal))
+        }).length ?? 0
+        const capacity = run && ['Running','Paused','Blocked'].includes(s.status) ? run.config.concurrency ?? 1 : s.maxConcurrency
+        sample = {id,at:Date.now(),assigned,capacity}
+      }
+      entry.rows = await adapters.presence(nodeId,sample)
+      entry.failures = 0
+      entry.next = Date.now() + presenceInterval
+    } catch {
+      entry.failures++
+      entry.next = Date.now() + Math.min(30 * 60_000, 60_000 * 2 ** Math.min(5,entry.failures-1))
+    }
+    orca.panels.post('dashboard.changed',await snapshot(s,false))
+  }
   async function poll() {
     if (closed || pendingPoll) return
     pendingPoll = true
@@ -518,6 +602,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         if (state.project && state.consent && await interlock.restore(scope)) {
           await action({type:'emergencyStop'},scope)
         } else if (state.status === 'Running') await reconcile(state)
+        await heartbeat(state)
       })
     } finally { pendingPoll = false }
   }

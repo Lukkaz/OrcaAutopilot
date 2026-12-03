@@ -155,6 +155,37 @@ function taskCard(task: DashboardTask, pending: boolean, repo?: TaskRepository, 
 const expandedTask = atom<string | null>(null)
 const drawer = atom<'settings' | 'issues' | 'activity' | null>(null)
 const taskPage = atom(0)
+const studioReport = atom<{key:string; report:import('./studio').StudioReport} | null>(null)
+
+function studioReadiness(repo: TaskRepository, pending: boolean) {
+  const key = scope(repo)
+  const result = read(studioReport)
+  async function inspect() {
+    if (read(busy) || read(stopping)) return
+    set(busy,true)
+    set(error,'')
+    set(studioReport,null)
+    try { set(studioReport,{key,report:await plugin.request('dashboard.studioReadiness',repo)}) }
+    catch (cause) { set(error,cause instanceof Error ? cause.message : String(cause)) }
+    finally { set(busy,false) }
+  }
+  return <Card title="Supervised rollout"><Stack gap="sm">
+    <Button size="sm" disabled={pending} onPress={inspect}>Inspect studio readiness</Button>
+    {result?.key === key && <Stack gap="sm">
+      <Text muted>{result.report.repository} · {result.report.base} · {result.report.commit.slice(0,12)} · {result.report.viewer}</Text>
+      {result.report.findings.map(f => <Stack key={f.label} gap="xs">
+        <Row justify="between"><Text>{f.label}</Text><Badge tone={f.status === 'observed' ? 'success' : 'warning'}>{f.status}</Badge></Row>
+        <Text muted>{f.detail}</Text>
+      </Stack>)}
+      {result.report.proposedConfig && <Stack gap="xs">
+        <Text weight="semibold">Proposed .autopilot/config.json</Text>
+        <Text muted>Add your actual required CI job names and submit this file through a reviewed pull request.</Text>
+        <Code block>{result.report.proposedConfig}</Code>
+      </Stack>}
+      <Link href={'https://github.com/' + result.report.repository + '/labels'}>Manage {result.report.readyLabel} on GitHub</Link>
+    </Stack>}
+  </Stack></Card>
+}
 
 function glyph(src: string, size: number) {
   return <Box width={size} height={size} shrink={false}><Image src={src} size="full" fit="contain" alt=""/></Box>
@@ -168,6 +199,7 @@ function workstationRows(data: DashboardSnapshot) {
     remote.set(claim.installation, {developer: claim.developer, count: (row?.count ?? 0) + 1,
       expires: Math.max(row?.expires ?? 0, claim.expiresAt)})
   }
+  const leaseOnly = Array.from(remote).filter(([id]) => !data.presence?.rows.some(row => row.id === id))
   const assigned = data.resources?.assigned
   const percent = Math.min(100, Math.round(100 * (assigned ?? 0) / data.maxConcurrency))
   return <Stack gap="md">
@@ -181,7 +213,21 @@ function workstationRows(data: DashboardSnapshot) {
           <Box width={`${percent}%`} height={5} background="success" radius="full"/>}</Box>}
       </Box>
     </Row>
-    {Array.from(remote).slice(0,5).map(([id, row]) => <Row key={id} align="center" gap="sm">
+    {data.presence && <Stack gap="xs">
+      <Text muted size="xs">Share a random workstation ID, timestamp and agent slot counts, including idle time, through GitHub commits on autopilot/presence. Commits show your GitHub identity and stay in history.</Text>
+      <Button size="xs" disabled={read(busy) || read(stopping)} onPress={() => request({type:'setPresence',repository:data.presence!.target,enabled:!data.presence!.enabled})}>
+        {data.presence.enabled ? 'Stop sharing presence' : 'Share workstation presence'}</Button>
+      {data.presence.enabled && data.presence.status === 'waiting' && <Text muted>Waiting for first presence report</Text>}
+      {data.presence.status === 'unavailable' && <Text muted>Presence update unavailable. Retrying.</Text>}
+      {data.presence.rows.filter(row=>row.id !== data.localInstallation).map(row => {
+        const fresh = Date.now() - row.at < 30 * 60_000
+        return <Stack key={row.id} gap="xs"><Text weight="semibold">{'Workstation ' + row.id.slice(0,8)}</Text>
+          <Text muted>{fresh ? (row.assigned ? 'Active' : 'Idle') + ' at last report \u00b7 ' + row.assigned + ' of ' + row.capacity + ' agent slots assigned' : 'Offline or sharing stopped'}</Text>
+          {remote.has(row.id) && <Text muted>{remote.get(row.id)!.count} observed task claims</Text>}
+          <Text muted size="xs">{'Last report \u00b7 ' + new Date(row.at).toLocaleString()}</Text></Stack>
+      })}
+    </Stack>}
+    {leaseOnly.slice(0,5).map(([id, row]) => <Row key={id} align="center" gap="sm">
       {glyph('assets/workstation.png',19)}
       <Box grow minWidth={0} gap="xs">
         <Row justify="between" wrap><Text weight="semibold">{row.developer}</Text>
@@ -190,7 +236,7 @@ function workstationRows(data: DashboardSnapshot) {
         <Text muted>{'Workstation ' + id.slice(0,8) + ' \u00b7 ' + row.count + (row.count === 1 ? ' task claim' : ' task claims')}</Text>
       </Box>
     </Row>)}
-    {remote.size > 5 && <Text muted>{remote.size - 5} more workstations in Activity.</Text>}
+    {leaseOnly.length > 5 && <Text muted>{leaseOnly.length - 5} more workstations in Activity.</Text>}
     {data.onboarded && data.ledger?.status !== 'current' && <Text muted size="xs">{'Team ownership \u00b7 ' + (data.ledger?.status ?? 'unknown')}</Text>}
   </Stack>
 }
@@ -288,6 +334,7 @@ export default function Panel() {
         <IconButton icon="refresh" label="Refresh" variant="ghost" size="sm" disabled={pending} onPress={() => request()}/>
       </Row>
       {tab === 'settings' && <Stack gap="sm">
+      {data.issueRepository && studioReadiness(data.issueRepository,pending)}
       <Card title="Readiness and permissions"><Stack gap="xs">
         {!data.readiness.length && <Text>Readiness has not been reported.</Text>}
         {data.readiness.map((item, i) => <Text key={i}>{item.label} · {item.ready ? 'Ready' : 'Blocked'} · {item.detail}</Text>)}
@@ -309,7 +356,7 @@ export default function Panel() {
       {data.resources && <Card title="Local resources"><Stack gap="xs">
         <Text>Assigned agent roles · {data.resources.assigned} · Local concurrency limit · {data.maxConcurrency}</Text>
         <Text>Host memory used · {data.resources.memoryPercent === undefined ? 'Unknown' : data.resources.memoryPercent + '%'}</Text>
-        <Text>CLI agents on PATH · {data.resources.cliAgents?.join(', ') || (data.resources.cliAgents ? 'None found' : 'Unknown')}</Text>
+        <Text>Agents enabled in Orca · {data.resources.cliAgents?.join(', ') || (data.resources.cliAgents ? 'None found' : 'Unknown')}</Text>
         {data.resources.roleAgents && Object.entries(data.resources.roleAgents).map(([role,agent]) => <Text key={role}>{role} preference · {agent}</Text>)}
         <Text>Configured agent · {data.resources.preferredAgent || 'Unknown'}</Text>
       </Stack></Card>}

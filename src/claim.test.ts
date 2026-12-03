@@ -66,7 +66,7 @@ function owner(id: string): ClaimOwner {
 }
 test('two clients reading one head cannot both acquire an issue',async () => {
   const f = fixture()
-  const race = await Promise.allSettled(['a','b'].map(id => f.client().acquire(7,owner(id),60_000)))
+  const race = await Promise.allSettled(['alice','bob'].map(id => f.client().acquire(7,{...owner(id),developer:id},60_000)))
   assert.equal(race.filter(r=>r.status==='fulfilled').length,1)
   const rejected = race.find(r=>r.status==='rejected')
   assert.match(String(rejected?.reason),/expectedHeadOid conflict/)
@@ -110,6 +110,8 @@ test('expiry requires explicit recovery and old generations cannot renew or rele
   const original = await client.acquire(7,owner('a'),60_000)
   const renewed = await client.renew(original,90_000,12)
   assert.equal(renewed.pr,12)
+  await assert.rejects(client.renew(original,90_000,13),/already bound/)
+  assert.equal((await client.readClaim(7))?.pr,12)
   f.advance()
   await assert.rejects(client.renew(original,60_000))
   await assert.rejects(client.acquire(7,owner('b'),60_000))

@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { createExecution } from './execution'
-import { publicationRecovery } from './engine'
+import { publicationRecovery, verifyApprovalTarget } from './engine'
+import type { Claim, PullRequest } from './github'
 import { checkMergeConflict, PipelineController, type PipelineRun, type PipelineTask } from './pipeline'
 
 const head = '1'.repeat(40), next = '2'.repeat(40)
@@ -38,6 +39,16 @@ test('absent agent waits during launch grace and expiry requires reconciliation'
   await assert.rejects(poll(t,'author'),/unavailable/)
   t.assignment.deadline = now-1
   assert.match((await poll(t,'author')).detail!,/timed out/)
+})
+
+test('supervised approval binds the displayed head to the owned open ready PR',()=>{
+  const t=task('approval'), claim={pr:t.pr} as Claim
+  const pr:PullRequest={number:3,url:'pr',state:'OPEN',headRefOid:head,isDraft:false}
+  verifyApprovalTarget(t,claim,head,pr)
+  for (const changed of [null,{...pr,number:4},{...pr,isDraft:true},{...pr,state:'CLOSED' as const},{...pr,headRefOid:next}])
+    assert.throws(()=>verifyApprovalTarget(t,claim,head,changed))
+  assert.throws(()=>verifyApprovalTarget(t,{...claim,pr:4},head,pr))
+  assert.throws(()=>verifyApprovalTarget(t,claim,next,pr))
 })
 
 test('interrupted publication adopts only the exact open PR and immutable head',()=>{

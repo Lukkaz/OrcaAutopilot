@@ -41,6 +41,7 @@ export interface PipelineTask extends PipelineIssue {
   cleanupJournal?: Record<string,{path:string;common:string;branch:string;head:string;confirmed:boolean}>
   reviewWorkspaces?: {workspace: string; branch: string; head: string; terminal?: string}[]
   assignment?: {id: string; startHead: string; startedAt?: number; deadline: number; workspace: string; role: 'author' | 'reviewer'}
+  nativeLaunches?: {workspace:string;assignment:string;terminal:string;paneKey:string;operation:string;closed?:boolean}[]
   completedTerminals?: {id: string; stateStartedAt: number}[]
   authoredHead?: string
   baseSha?: string
@@ -72,6 +73,7 @@ export interface PipelineStore {
 export interface PipelineExecution {
   create(config: PipelineConfig, task: PipelineTask): Promise<{workspace: string; branch: string; localBranch?: string; baseSha?: string}>
   launch(config: PipelineConfig, task: PipelineTask, role: 'implement' | 'review' | 'remediate', checkpoint?:()=>Promise<void>): Promise<string>
+  stopTerminal?(task:PipelineTask,workspace:string,terminal:string):Promise<void>
   recoverReview?(config:PipelineConfig,task:PipelineTask):Promise<void>
   poll(task: PipelineTask, role: 'author' | 'reviewer'): Promise<{
     state: 'waiting' | 'done' | 'failed'; head?: string; approved?: boolean; detail?: string; findings?: ReviewFinding[]

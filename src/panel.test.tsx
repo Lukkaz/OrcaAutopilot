@@ -149,3 +149,23 @@ test('a maintainer reviews the full issue and digest before a separate ready con
   assert.ok(view.find({text:'Ready designation confirmed for #15'}))
   await view.unmount()
 })
+
+test('workstation reports show idle capacity, expire, and require explicit sharing', async () => {
+  const target = {projectId:'one',fullName:'team/repo',nodeId:'repo'}
+  const actions: DashboardAction[] = []
+  const data: DashboardSnapshot = {...fresh,onboarded:true,repositoryId:'one',presence:{
+    enabled:false,target,status:'waiting',rows:[
+      {id:'11111111-1111-4111-8111-111111111111',at:Date.now(),assigned:0,capacity:2},
+      {id:'22222222-2222-4222-8222-222222222222',at:Date.now()-31*60_000,assigned:2,capacity:3}
+    ]}}
+  const host = mockHost({requests:{'dashboard.get':()=>data,'dashboard.action':action=>{
+    actions.push(action)
+    return data
+  }}})
+  const view = await mount(panel,{host})
+  assert.deepEqual(actions,[])
+  assert.ok(view.find({text:/Idle at last report.*0 of 2 agent slots assigned/}))
+  assert.ok(view.find({text:'Offline or sharing stopped'}))
+  await view.press({text:'Share workstation presence'})
+  assert.deepEqual(actions,[{type:'setPresence',repository:target,enabled:true}])
+})

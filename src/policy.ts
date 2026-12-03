@@ -25,7 +25,7 @@ export async function command(program: 'git' | 'gh', args: string[], cwd?: strin
 
 export async function githubRead<T>(repository: string, path: string): Promise<T> {
   if (!/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repository)) throw new Error('Invalid repository')
-  return JSON.parse(await command('gh', ['api', '--hostname', 'github.com', 'repos/' + repository + '/' + path]))
+  return JSON.parse(await command('gh', ['api', '--hostname', 'github.com', 'repos/' + repository + (path ? '/' + path : '')]))
 }
 
 type Issue = { id: number; number: number; pull_request?: unknown; title: string; body: string | null; state: string; labels: {name: string}[] }

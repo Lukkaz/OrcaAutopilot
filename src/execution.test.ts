@@ -1,10 +1,11 @@
 import { assert, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { completion, createdBranch, createExecution, pushCommit } from './execution'
+import { completion, createdBranch, createExecution, nativeLaunchReceipt, pushCommit } from './execution'
+import { stopTargets } from './engine'
 import type { PipelineTask } from './pipeline'
 
 const oid = 'a'.repeat(40)
@@ -87,10 +88,6 @@ async function setup(temp: string) {
       workspaces.push({...author,id:'r',path:reviewPath,branch:reviewBranch})
       return {workspaceId:'r'}
     }
-    if (method === 'agent.launch') {
-      prompts.push(input.prompt)
-      return {terminalId:input.workspaceId === 'r' ? 'reader' : 'writer'}
-    }
     if (input.workspaceId === 'r' && !prompts.length && (method === 'agents.list' || method === 'terminal.list'))
       return method === 'agents.list' ? {agents:[]} : {terminals:state.foreign ? [{id:'unrelated'}] : [],truncated:false}
     if (method === 'agents.list') return {agents:input.workspaceId === 'r' ?
@@ -102,13 +99,16 @@ async function setup(temp: string) {
   const config = {id:'local',repository:'owner/repo',base:'main',projectId:'p',agent:'codex',maxRemediations:1}
   const task: PipelineTask = {number:1,title:'Example',dependsOn:[],phase:'review',attempts:0,activity:[],workspace:'w',
     branch,localBranch,head,approvedHead:head,author:'writer',terminals:['writer'],pr:2}
-  const orca = {host} as unknown as OrcaWorkerApi
+  const orca = {host,grantedCapabilities:['agent:launch','terminal:send']} as unknown as OrcaWorkerApi
   const execution = createExecution(orca, async id => {
     const i = workspaces.findIndex(w => w.id === id)
     if (i < 0) throw new Error('Fixture workspace missing')
     git(root,'worktree','remove',workspaces[i].path)
     workspaces.splice(i,1)
     removed.push(id)
+  },undefined,undefined,async (workspace,_agent,prompt) => {
+    prompts.push(prompt)
+    return {terminal:workspace.id === 'r' ? 'reader' : 'writer',paneKey:'pane',operation:'operation'}
   })
   async function launch() {
     task.reviewer = await execution.launch(config,task,'review')
@@ -120,6 +120,24 @@ async function setup(temp: string) {
   }
   return {task,config,state,execution,launch,writeReceipt,removed,workspaces,orca,prompts}
 }
+test('accepts only a submitted native terminal launch receipt bound to this project and path', () => {
+  const workspace = {id:'w',projectId:'project',path:'/a/b'}
+  const outcome = {kind:'terminal',handle:'term_7ca6e929-f3ed-48c9-9220-8ed841004ccc',paneKey:'tab:leaf'}
+  const receipt = {worktreeId:'project::/a/b',outcome,operationId:'launch-1',prompt:{delivery:'submit',outcome:'handed-to-terminal'}}
+  const parse = (delta:Record<string,unknown>) => nativeLaunchReceipt(JSON.stringify({ok:true,result:{...receipt,...delta}}),workspace)
+  assert.deepEqual(parse({}),{terminal:outcome.handle,paneKey:'tab:leaf',operation:'launch-1'})
+  for (const delta of [{worktreeId:'another::/a/b'},{worktreeId:'project::/another'},{outcome:{...outcome,kind:'chat'}},
+    {outcome:{...outcome,handle:'bogus'}},{prompt:{delivery:'draft',outcome:'handed-to-terminal'}},{operationId:''}])
+    assert.throws(() => parse(delta),/Unexpected native launch receipt/)
+})
+test('requires an agent launch grant and refuses to stop a native terminal in another workspace', () => localReview(async f => {
+  await f.launch()
+  assert.equal(f.task.nativeLaunches?.[0].assignment,f.task.assignment?.id)
+  await assert.rejects(() => f.execution.stopTerminal!(f.task,'w','reader'),/Cannot verify owned/)
+  Object.assign(f.orca,{grantedCapabilities:[]})
+  await assert.rejects(() => f.execution.launch(f.config,f.task,'implement'),/permission required/)
+  assert.equal(f.prompts.length,1)
+}))
 test('isolates review and accepts a waiting reviewer only with matching receipt and clean Git state', () => localReview(async f => {
   await f.launch()
   assert.notEqual(f.task.assignment!.workspace,f.task.workspace)
@@ -161,7 +179,7 @@ test('checkpoints the nonce before provisioning and recovers exactly one verifie
   assert.equal(f.task.reviewIntent?.launching,true)
   await assert.rejects(() => f.execution.recoverReview!(f.config,f.task),/uncertain/)
 }))
-test('all Orca launch prompts submit one physical line including the completion receipt', () => localReview(async f => {
+test('launch passes a short pointer to the full assignment in worktree metadata', () => localReview(async f => {
   f.task.title = 'Example\r\nsecond'
   f.task.body = 'example\ncontrol\u001b\u2028end'
   f.task.reason = 'review\r\nfindings'
@@ -171,8 +189,12 @@ test('all Orca launch prompts submit one physical line including the completion 
   assert.equal(f.prompts.length,3)
   for (const prompt of f.prompts) {
     assert.ok(!/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(prompt))
-    assert.match(prompt,/completion receipt/)
-    assert.match(prompt,/completed=true/)
+    const name = /autopilot-[a-f0-9-]{36}\.txt/.exec(prompt)![0]
+    assert.ok(prompt.length < 160)
+    const workspace = f.workspaces[prompt === f.prompts[2] ? 1 : 0]
+    const instructions = await readFile(join(git(workspace.path,'rev-parse','--absolute-git-dir'),name),'utf8')
+    assert.match(instructions,/completion receipt/)
+    assert.match(instructions,/completed=true/)
   }
 }))
 test('waiting author requires a completed matching receipt and committed descendant before publication', () => localReview(async f => {
@@ -210,6 +232,37 @@ test('publishes a prefixed local branch to the unprefixed claimed branch in a lo
   assert.equal(git(target,'for-each-ref','--format=%(refname)','refs/heads'),'refs/heads/' + f.task.branch)
   git(path,'config','url.https://example.test/unrelated.git.pushInsteadOf','https://github.com/owner/repo.git')
   await assert.rejects(() => isolated.publish!(f.config,f.task),/rewrites the push destination/)
+}))
+test('a working author outlives startup grace while an idle author without a receipt blocks', () => localReview(async f => {
+  await f.execution.launch(f.config,f.task,'implement')
+  f.task.assignment!.startedAt = Date.now() - 91_000
+  f.state.agent = 'working'
+  assert.equal((await f.execution.poll(f.task,'author')).state,'waiting')
+  f.state.agent = 'waiting'
+  await assert.rejects(() => f.execution.poll(f.task,'author'),/Inspect existing session writer/)
+  assert.equal(f.prompts.length,1)
+  assert.deepEqual(f.removed,[])
+}))
+test('stop covers a journaled launch before the host reports an agent', () => localReview(async f => {
+  await f.launch()
+  const foreign = {terminalId:'unrelated',state:'working'}
+  assert.deepEqual(stopTargets(f.task,'r',[foreign]),['reader'])
+  assert.deepEqual(stopTargets(f.task,'w',[foreign]),[])
+  assert.deepEqual(stopTargets(f.task,'r',[foreign,{terminalId:'reader',state:'done'}]),[])
+  assert.deepEqual(stopTargets(f.task,'r',[foreign,{terminalId:'reader',state:'working'}]),['reader'])
+  f.task.nativeLaunches![0].closed = true
+  assert.deepEqual(stopTargets(f.task,'r',[foreign]),[])
+  delete f.task.nativeLaunches![0].closed
+  f.task.completedTerminals = [{id:'reader',stateStartedAt:42}]
+  assert.deepEqual(stopTargets(f.task,'r',[foreign]),[])
+}))
+test('idle reviewer without a receipt requires inspection and resumes polling the same session', () => localReview(async f => {
+  await f.launch()
+  f.task.assignment!.startedAt = Date.now() - 91_000
+  await assert.rejects(() => f.execution.poll(f.task,'reviewer'),/Inspect existing session reader/)
+  await f.writeReceipt()
+  assert.equal((await f.execution.poll(f.task,'reviewer')).state,'done')
+  assert.equal(f.prompts.length,1)
 }))
 test('expires a persisted assignment without rerunning or terminating its agent', () => localReview(async f => {
   await f.launch()

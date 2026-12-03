@@ -1,5 +1,5 @@
 import type { MergeIntent } from './merge'
-import { parseWorkflowLabels, type WorkflowLabels } from './labels'
+import { parseWorkflowLabels, type WorkflowLabels } from './labels.ts'
 export type GhRunner = (args: string[]) => Promise<string>
 export const coordinationBranch = 'autopilot/coordination'
 
@@ -285,6 +285,7 @@ export class GitHub {
   async renew(expected: Claim, ttlMs: number, pr?: number) {
     if (pr !== undefined && !integer(pr)) throw new Error('Invalid PR number')
     const {claim, now, oid} = await this.owned(expected)
+    if (claim.pr !== undefined && pr !== undefined && pr !== claim.pr) throw new Error('Claim already bound to a different PR')
     return this.commit({...claim, heartbeatAt:now, expiresAt:this.expiry(now,ttlMs), pr:pr ?? claim.pr},oid)
   }
   async release(expected: Claim) {
@@ -330,7 +331,7 @@ export class GitHub {
     const pr=await checkIdentity()
     if (!pr.isDraft) return
     const evidence=await this.checks(number)
-    if (evidence.headRefOid!==approvedHead || evidence.state!=='OPEN' || !checksPassed(evidence,required))
+    if (evidence.number!==number || evidence.headRefOid!==approvedHead || evidence.state!=='OPEN' || !checksPassed(evidence,required))
       throw new Error('Reviewed head lacks successful checks')
     await this.verify(current)
     if (!(await checkIdentity()).isDraft) return

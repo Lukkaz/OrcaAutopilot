@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util'
-import { command } from './policy'
-import { readConfig, type TeamConfig } from './config'
+import { command } from './policy.ts'
+import { readConfig, type TeamConfig } from './config.ts'
 
 export interface Authority {
   repositoryId: string

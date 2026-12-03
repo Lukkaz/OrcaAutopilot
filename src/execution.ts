@@ -3,9 +3,10 @@ import type { PipelineExecution, PipelineTask, ReviewFinding } from './pipeline'
 import { checkPaths } from './policy'
 import { provider, metadata } from './metadata'
 import { execFile } from 'node:child_process'
-import { lstat, readFile } from 'node:fs/promises'
-import { env, platform } from 'node:process'
-import { join, resolve } from 'node:path'
+import { lstat, readFile, writeFile } from 'node:fs/promises'
+import { env } from 'node:process'
+import { orcaExecutable } from './local-orca'
+import { basename, join, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { devNull } from 'node:os'
 
@@ -84,16 +85,27 @@ async function removeOwned(id: string) {
   const cli = orcaExecutable()
   await run(cli, ['worktree', 'rm', '--environment', 'local', '--worktree', workspaceSelector(id), '--delete-branch', '--json'])
 }
-function orcaExecutable() {
-  if (env.ORCA_CLI_COMMAND) return env.ORCA_CLI_COMMAND
-  if (platform === 'win32' && env.LOCALAPPDATA) return join(env.LOCALAPPDATA,'Programs','orca','resources','bin','orca.exe')
-  return platform === 'linux' ? 'orca-ide' : 'orca'
-}
 function workspaceSelector(id:string) {
   if (id.startsWith('identity:wt2:local:')) return id
   if (id.includes('::')) return 'id:' + id
   throw new Error('Unsupported local Orca worktree identity')
 }
+type LaunchWorkspace = {id:string;projectId:string;path:string}
+export function nativeLaunchReceipt(raw:string, workspace:LaunchWorkspace) {
+  const {ok,result} = JSON.parse(raw)
+  const expected = workspace.projectId + '::' + workspace.path.replaceAll('\\','/')
+  if (!ok || result?.worktreeId?.replaceAll('\\','/') !== expected ||
+      result.outcome?.kind !== 'terminal' || !/^term_[0-9a-f-]{36}$/.test(result.outcome.handle) ||
+      !meaningful(result.outcome.paneKey,1024) || !meaningful(result.operationId,256) ||
+      result.prompt?.delivery !== 'submit' || result.prompt?.outcome !== 'handed-to-terminal')
+    throw new Error('Unexpected native launch receipt. Inspect the assigned worktree before recovery.')
+  return {terminal:result.outcome.handle as string,paneKey:result.outcome.paneKey as string,operation:result.operationId as string}
+}
+async function nativeLaunch(w:LaunchWorkspace, agent:string, prompt:string) {
+  return nativeLaunchReceipt(await run(orcaExecutable(),['agent','launch','--environment','local','--worktree',
+    workspaceSelector(w.id),'--agent',agent,'--surface','terminal','--prompt',prompt,'--json']),w)
+}
+
 export function pushCommit(path: string, destination: string, refspec: string) {
   return run('git',['push','--no-verify','--no-follow-tags','--recurse-submodules=no',destination,refspec],path)
 }
@@ -128,7 +140,7 @@ async function verifyHistory(path: string, base: string, tip: string, sensitiveP
   if (await run('git',['rev-parse',base + '^{tree}'],path) === await run('git',['rev-parse',tip + '^{tree}'],path))
     throw new Error('Implementation has no net changes')
 }
-export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwned, push = pushCommit, checkStop:()=>void = () => {}): PipelineExecution {
+export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwned, push = pushCommit, checkStop:()=>void = () => {}, launchAgent = nativeLaunch): PipelineExecution {
   const host = orca.host
   type NativePane = {handle:string; ptyId:string; tabId:string; leafId:string; incarnationId:string;
     recordedPaneKey?:string; lastOutputAt:number; agentIdentity?:string; worktreeId:string; title:string; orphaned:boolean}
@@ -299,14 +311,40 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
         '. Include assignment=' + JSON.stringify(id) + ', role=' + JSON.stringify(assignmentRole) +
         ', completed=true, head (full final Git SHA), and detail (summary and test evidence). Then finish the turn.'
       t.assignment = {id, role:assignmentRole, startHead, workspace:w.id, startedAt:Date.now(), deadline:Date.now() + (c.agentTimeoutMs ?? 2 * 60 * 60_000)}
-      const singleLine = prompt.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g,
-        ch => '\\u' + ch.charCodeAt(0).toString(16).padStart(4,'0'))
+      const assignmentFile = file.replace(/\.json$/, '.txt')
+      try {
+        await writeFile(assignmentFile,prompt,{flag:'wx',mode:0o600})
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+        const info = await lstat(assignmentFile)
+        if (!info.isFile() || info.size !== Buffer.byteLength(prompt) || await readFile(assignmentFile,'utf8') !== prompt)
+          throw new Error('Existing assignment file differs. Inspect the review workspace before retrying.')
+      }
+      const pointer = 'Read and follow ' + basename(assignmentFile) + ' in the directory printed by git rev-parse --absolute-git-dir.'
       const agent = provider(c,t,role === 'review' ? 'review' : role === 'remediate' ? 'remediation' : 'implementation')
       if (role === 'review') { t.reviewIntent!.launching = true; await checkpoint() }
       checkStop()
-      const {terminalId} = await host.call('agent.launch', {workspaceId: w.id, agent, prompt:singleLine})
+      if (!orca.grantedCapabilities.includes('agent:launch')) throw new Error('Agent launch permission required')
+      const launch = await launchAgent({id:w.id,projectId:c.projectId,path:w.path},agent,pointer)
+      const terminalId = launch.terminal
+      t.nativeLaunches ??= []
+      t.nativeLaunches.push({...launch,workspace:w.id,assignment:id})
+
       if (reviewWorkspace) reviewWorkspace.terminal = terminalId
       return terminalId
+    },
+    async stopTerminal(t,workspace,terminal) {
+      const receipt = t.nativeLaunches?.find(l => l.terminal === terminal)
+      if (!receipt) { await host.call('terminal.close',{terminalId:terminal}); return }
+      if (receipt.closed || !orca.grantedCapabilities.includes('terminal:send') || receipt.workspace !== workspace)
+        throw new Error('Cannot verify owned native terminal for stop')
+      const matchesPane = (p:NativePane) => p.recordedPaneKey === receipt.paneKey || p.tabId + ':' + p.leafId === receipt.paneKey
+      const panes = await nativePanes(workspace)
+      if (!panes.some(p => p.handle === terminal && !p.orphaned && matchesPane(p)))
+        throw new Error('Cannot verify owned native terminal for stop')
+      await run(orcaExecutable(),['terminal','close','--environment','local','--terminal',terminal,'--json'])
+      if ((await nativePanes(workspace)).some(p => p.handle === terminal || matchesPane(p)))
+        throw new Error('Native terminal closure is unconfirmed')
     },
     async poll(t, role) {
       const a = t.assignment
@@ -324,12 +362,18 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
       const agent = agents.find(a => a.terminalId === terminal)
       const starting = a.startedAt !== undefined && Date.now() - a.startedAt < 90_000
       if (!agent && starting) return {state:'waiting'}
-      if (!agent) throw new Error('Assigned agent is unavailable')
+      if (!agent) throw new Error('Assigned agent is unavailable. Inspect existing session ' + terminal +
+        ' in workspace ' + a.workspace + '. Retry to poll this same session after checking its status.')
       if (agent.state === 'working') return {state: 'waiting'}
       if (agent.state !== 'done' && agent.state !== 'waiting') throw new Error('Assigned agent needs attention')
       const file = await receipt(w.path,a.id)
       const info = await lstat(file).catch(error => {
-        if (error.code === 'ENOENT' && (starting || agent.state === 'waiting')) return null
+        if (error.code === 'ENOENT') {
+          if (starting) return null
+          throw new Error('No completion receipt for assignment ' + a.id + '. Inspect existing session ' + terminal +
+            ' in workspace ' + a.workspace + '. If the original prompt is visibly unsubmitted, submit it once there. ' +
+            'If delivery is uncertain, inspect turn history before taking action. Retry to poll this same session.')
+        }
         throw error
       })
       if (!info) return {state:'waiting'}

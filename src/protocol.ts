@@ -5,6 +5,7 @@ export type DashboardAction =
   | { type: 'selectRepository'; repositoryId: string }
   | { type: 'finishOnboarding' | 'start' | 'pause' }
   | { type:'emergencyStop'; projectId?:string }
+  | { type: 'setPresence'; enabled: boolean; repository: TaskRepository }
   | { type: 'setMode'; mode: AutomationMode }
   | { type: 'setConcurrency'; maxConcurrency: number }
   | { type: 'task'; taskId: string; action: Exclude<TaskAction, 'approve'> }
@@ -35,7 +36,10 @@ export interface DashboardTask {
   actions: TaskAction[]
 }
 
+export type Station = { id: string; at: number; assigned: number; capacity: number }
+
 export interface DashboardSnapshot {
+  presence?: { target: TaskRepository; enabled: boolean; status: 'waiting' | 'reported' | 'unavailable'; rows: Station[] }
   ledger?: { status: 'current' | 'stale' | 'unknown' | 'partial'; observedAt?: number; claims: Ownership[] }
   resources?: { memoryPercent?: number; cliAgents?: string[]; assigned: number; preferredAgent?: string; roleAgents?: Partial<Record<'implementation' | 'review' | 'remediation', 'codex' | 'claude'>> }
   localInstallation?: string
@@ -63,6 +67,7 @@ export interface DashboardSnapshot {
 
 declare module 'orca' {
   interface PluginRequests {
+    'dashboard.studioReadiness': { input: TaskRepository; output: import('./studio').StudioReport }
     'dashboard.get': { output: DashboardSnapshot }
     'dashboard.previewIssue': { input: IssueSelection; output: IssuePreview }
     'dashboard.confirmReady': { input: IssueSelection & { digest: string }; output: { issueNumber: number } }
