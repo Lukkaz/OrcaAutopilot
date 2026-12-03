@@ -26,6 +26,11 @@ function fixture() {
       if (fields.oid !== oid()) throw new Error('expectedHeadOid conflict')
       const files = new Map(versions.get(oid()))
       files.set(fields.path,atob(fields.content))
+      if (fields.stagePath) {
+        assert.match(fields.query,/expectedHeadOid:\$oid/)
+        assert.match(fields.query,/additions:\[\{path:\$path,contents:\$content\},\{path:\$stagePath,contents:\$stageContent\}\]/)
+        files.set(fields.stagePath,atob(fields.stageContent))
+      }
       generation++
       versions.set(oid(),files)
       if (lostResponse) throw new Error('connection lost after send')
@@ -58,7 +63,7 @@ function fixture() {
     }
     return JSON.stringify({data:{repository:{ref:{target:{oid:oid()}}}}})
   }
-  return {gh,client:()=>new GitHub('team/repo',gh), advance:()=>{now+=120_000}, lose:()=>{lostResponse=true},
+  return {gh,file:(path:string)=>versions.get(oid())!.get(path),client:()=>new GitHub('team/repo',gh), advance:()=>{now+=120_000}, lose:()=>{lostResponse=true},
     truncate:()=>{truncated=true}, seed:(path:string,text:string)=>{versions.get(oid())!.set(path,text)}}
 }
 function owner(id: string): ClaimOwner {
@@ -197,4 +202,19 @@ test('recovers draft creation and ready delivery without duplicate PR mutations'
   await gh.readyForReview(claim,'main',head,['ci'])
   await gh.readyForReview(claim,'main',head,['ci'])
   assert.equal(readies,1)
+})
+
+test('a stage and its heartbeat share one fenced commit and keep the strict claim schema',async()=>{
+  const f=fixture(), client=f.client()
+  const claim=await client.acquire(4,owner('one'),60000)
+  const stage={state:'REVIEWING',role:'reviewer',provider:'claude',attempts:1,head:'f'.repeat(40)} as const
+  const renewed=await client.renew(claim,60000,3,stage)
+  assert.deepEqual(JSON.parse(f.file('progress/4.json')!),{...stage,version:1,issue:4,generation:claim.generation,
+    execution:claim.execution,at:renewed.heartbeatAt})
+  assert.deepEqual(await client.readClaim(4),renewed)
+  const sidecar=f.file('progress/4.json')
+  await client.release(renewed)
+  await client.acquire(4,owner('two'),60000)
+  await assert.rejects(client.renew(renewed,60000,3,stage),/ownership/)
+  assert.equal(f.file('progress/4.json'),sidecar)
 })

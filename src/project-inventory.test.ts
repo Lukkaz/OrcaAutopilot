@@ -26,10 +26,12 @@ test('counts all native agents by exact project across folders, hosts and hidden
     await Promise.resolve()
     active--
     const states = [...Array(40).fill('working'), 'blocked', 'waiting', 'done']
-    return {agents: states.map(state => ({state, title: 'private terminal', task: null}))}
+    return {agents: states.map(state => ({state, title: 'C:/private/terminal', task: null}))}
   })
   const inventory = await readProjectInventory(host)
   assert.equal(inventory.partial, false)
+  assert.equal(inventory.nativeSessions?.length, 160)
+  assert.equal(inventory.nativeSessionsPartial, true)
   assert.equal(inventory.projects.length, 75)
   assert.equal(new Set(ids).size, 76)
   assert.ok(peak > 1 && peak <= 8)
@@ -59,12 +61,15 @@ test('workspace failure or truncation preserves projects and reports unknown tot
   for (const fails of [false,true]) {
     const result = await readProjectInventory(mock(async method => {
       if (method === 'project.list') return {projects, truncated:false}
+      if (method === 'agents.list') return {agents:[{state:'working',agent:'codex'}]}
       assert.equal(method,'workspace.list')
       if (fails) throw new Error('Unavailable')
       return {workspaces, truncated:true}
     }))
     assert.equal(result.partial,true)
     assert.equal(result.directoryPartial,false)
+    assert.equal(result.nativeSessions?.length, fails ? 0 : 76)
+    assert.equal(result.nativeSessionsPartial,true)
     assert.equal(result.projects.length,75)
     assert.ok(result.projects.every(p=>p.partial && p.workspaces === null && p.working === null && p.waiting === null))
   }
@@ -72,7 +77,7 @@ test('workspace failure or truncation preserves projects and reports unknown tot
 
 test('incomplete agent and project inventories are distinguishable from empty ones', async () => {
   const missing = await readProjectInventory(mock(async () => {throw new Error('Unavailable')}))
-  assert.deepEqual(missing,{projects:[], partial:true, directoryPartial:true})
+  assert.deepEqual(missing,{projects:[], partial:true, directoryPartial:true, nativeSessions:[], nativeSessionsPartial:true})
   const truncated = await readProjectInventory(mock(async method => {
     if (method === 'project.list') return {projects, truncated:false}
     if (method === 'workspace.list') return {workspaces:[workspaces[0]], truncated:false}
@@ -109,4 +114,20 @@ test('standalone folder workspaces do not make an otherwise complete inventory p
     assert.equal(inventory.partial,true)
     assert.equal(inventory.directoryPartial,row.projectId === 'unknown')
   }
+})
+
+
+test('native session rows expose only display metadata and deduplicate workspace listings and terminal IDs', async () => {
+  const workspace = {...workspaces[0], name:'Feature'}
+  const agent = {terminalId:'t', agent:'codex', state:'working', sessionId:'private', title:'private', task:{title:'Build\u0001v2 token=private'}}
+  const inventory = await readProjectInventory(mock(async method => {
+    if (method === 'project.list') return {projects, truncated:false}
+    if (method === 'workspace.list') return {workspaces:[workspace, workspace], truncated:false}
+    return {agents:[agent, agent]}
+  }))
+  assert.deepEqual(inventory.nativeSessions, [{workspaceId:'w0', workspaceName:'Feature', projectId:'p0',
+    title:'Build v2 [redacted]', local:null, provider:'codex', state:'working', terminalId:'t'}])
+  assert.equal(inventory.nativeSessionsPartial,false)
+  assert.equal(inventory.projects[0].working,1)
+  assert.equal(inventory.projects[0].workspaces,1)
 })

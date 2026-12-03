@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.4
+
+- Restored the connected development team and live task pipeline to the default **All** dashboard. The project selector still lists Orca projects. The full directory opens on demand.
+- Added a read-only overview of connected repositories. It joins issue ownership with GitHub pull requests, head check results and merge outcomes. Native Orca sessions carry their own source and status.
+
 ## 0.1.3
 
 - Added **All** to the Team dashboard. It lists the projects Orca exposes and shows observed workspace and agent counts, including sessions started outside Autopilot.

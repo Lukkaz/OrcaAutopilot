@@ -10,6 +10,7 @@ export default defineCheck({
     ], truncated:false},
     'workspace.list': {workspaces:[{id:'tools-main',projectId:'tools',name:'main',kind:'worktree',
       branch:'main',path:'/projects/tools',hostId:'local'}],truncated:false},
-    'agents.list': {agents:[]}
+    'agents.list': {agents:[{terminalId:'terminal-tools',title:'Documentation',agent:'codex',state:'working',
+      stateStartedAt:10,task:{title:'Update contributor guide'}}]}
   }}
 })

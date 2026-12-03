@@ -1,5 +1,9 @@
 # Panel API
 
+The default All view combines `dashboard.inventory` with `dashboard.overview`. Inventory provides native sessions visible to Orca. Overview reads each connected repository's local journal, validated ready issues, shared task claims, workstation reports and claimed pull requests. It verifies the checkout origin before reading the repository. Rows show observed or partial data and expose links and project navigation. Task mutations still require a project-scoped request.
+
+For an active task, the owner can commit a bounded stage report under `progress/<issue>.json` alongside a claim renewal. Readers match its issue, execution, generation and heartbeat. A PR observation binds its number and source branch to the claim, and its checks to the current head SHA. The overview treats these reports as display evidence. The scheduler verifies its own gates before any action.
+
 The panel calls `dashboard.get` without an argument for read-only discovery. Every field in `DashboardSnapshot` in `src/protocol.ts` is required unless marked optional. Empty collections represent no observed entries. Record unavailable discovery and its cause in readiness.
 
 `dashboard.inventory` lists Orca project IDs and names across Git repositories, folders and hosts. It joins workspaces by project ID and counts native agents reported as working or waiting (including blocked). A missing count is null. The panel opens in All and receives fresh results via `dashboard.inventoryChanged`. Inventory selection works while a coordinator runs. Scheduling and task actions belong to the selected coordinator's project.

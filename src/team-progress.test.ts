@@ -1,0 +1,69 @@
+import { assert, test } from 'orca/testing'
+import { projectIssue, readTeamProgress } from './team-progress'
+import type { ProgressClaim } from './worker-observability'
+
+const oid = '1'.repeat(40)
+const issue = {number:3,title:'Unblock team sign-in'}
+const claim:ProgressClaim = {issue:3,pr:8,state:'active',developer:'alice',branch:'issue-run',
+  heartbeatAt:10000,expiresAt:Date.now()+600000}
+const pull = {number:8,isCrossRepository:false,headRefName:'issue-run',headRefOid:oid,
+  state:'OPEN',reviewDecision:null,mergeable:'UNKNOWN',commits:{nodes:[{commit:{oid,statusCheckRollup:{state:'PENDING'}}}]}}
+
+test('shared pipeline binds CI and merge evidence to the claim branch and exact PR head',()=>{
+  const render = (diff:Partial<typeof pull>)=>projectIssue('team/repo',claim,issue,{...pull,...diff})
+  assert.equal(render({}).state,'CI pending')
+  const failed = render({commits:{nodes:[{commit:{oid,statusCheckRollup:{state:'FAILURE'}}}]}})
+  assert.equal(failed.state,'CI failed')
+  assert.equal(failed.pr,'https://github.com/team/repo/pull/8')
+  assert.equal(render({commits:{nodes:[{commit:{oid:'2'.repeat(40),statusCheckRollup:{state:'SUCCESS'}}}]}}).state,'PR open')
+  for (const bad of [{number:7},{headRefName:'other'},{isCrossRepository:true}]) {
+    const row = render({...bad,state:'MERGED'})
+    assert.equal(row.stage,'blocked')
+    assert.equal(row.pr,undefined)
+  }
+  assert.equal(render({state:'CLOSED'}).stage,'blocked')
+  assert.equal(render({mergeable:'CONFLICTING'}).state,'Merge conflict')
+  assert.equal(projectIssue('team/repo',{...claim,state:'released'},issue,{...pull,state:'MERGED'}).state,'MERGED')
+  assert.equal(projectIssue('team/repo',{...claim,expiresAt:20000},issue,pull).state,'Lease expired')
+})
+
+test('team pipeline resolves a released issue against actual GitHub PR state in a bounded batch',async()=>{
+  const repos = [
+    {object:{__typename:'Tree',entries:[{name:'3.json',type:'blob',oid}]}},
+    {c0:{oid,isTruncated:false,byteSize:350,text:JSON.stringify({...claim,state:'released',repository:'team/repo',installation:'station',execution:'abc'})}},
+    {nameWithOwner:'Team/Repo',i0:issue,p0:{...pull,state:'MERGED'}}
+  ]
+  const result = await readTeamProgress('team/repo',async args=>{
+    assert.ok(args.some(a=>a.startsWith('query=query(')))
+    return JSON.stringify({data:{repository:repos.shift()}})
+  })
+  assert.equal(repos.length,0)
+  assert.equal(result.partial,false)
+  assert.equal(result.tasks[0].stage,'complete')
+  assert.deepEqual(result.tasks[0].actions,[])
+})
+
+test('peer role and progress require the same live generation, heartbeat and PR head',async()=>{
+  const heartbeatAt=Date.now()
+  const record={...claim,heartbeatAt,expiresAt:heartbeatAt+600000,generation:2,execution:'run2',installation:'other',repository:'team/repo'}
+  const sample={version:1,issue:3,generation:2,execution:'run2',at:heartbeatAt,head:oid,state:'REVIEWING',attempts:1,role:'reviewer',provider:'claude'}
+  async function observeStage(delta:object) {
+    const results=[
+      {object:{__typename:'Tree',entries:[{name:'3.json',type:'blob',oid}]}},
+      {c0:{oid,isTruncated:false,byteSize:400,text:JSON.stringify(record)}},
+      {nameWithOwner:'Team/Repo',i0:issue,p0:pull,s0:{isTruncated:false,byteSize:300,text:JSON.stringify({...sample,...delta})}}
+    ]
+    return (await readTeamProgress('team/repo',async()=>JSON.stringify({data:{repository:results.shift()}}))).tasks[0]
+  }
+  const ok=await observeStage({})
+  assert.equal(ok.state,'REVIEWING')
+  assert.equal(ok.role,'reviewer')
+  assert.equal(ok.agent,'claude')
+  assert.equal(ok.retries,1)
+  assert.ok(ok.validation.includes('Checks pending'))
+  for(const delta of [{generation:1},{execution:'old'},{at:heartbeatAt-1},{head:'d'.repeat(40)},{state:'MERGED'}]) {
+    const row=await observeStage(delta)
+    assert.equal(row.state,'CI pending')
+    assert.equal(row.stage,'ci')
+  }
+})

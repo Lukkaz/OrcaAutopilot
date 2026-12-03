@@ -36,6 +36,18 @@ export interface DashboardTask {
 }
 
 export type Station = { id: string; at: number; assigned: number }
+export type SourceStatus = 'current' | 'partial' | 'unavailable'
+export interface OverviewProject {
+  policy?: {branchProtection:'enabled'|'disabled'|'unknown'; mode:AutomationMode; base:string}
+  localInstallation?: string
+  projectId: string
+  repository: string
+  tasks: DashboardTask[]
+  claims: Ownership[]
+  stations: Station[]
+  sources: Record<'tasks' | 'claims' | 'stations', SourceStatus>
+}
+export interface Overview { observedAt: number; partial: boolean; projects: OverviewProject[] }
 export type { ProjectInventory } from './project-inventory'
 
 export interface DashboardSnapshot {
@@ -66,6 +78,7 @@ export interface DashboardSnapshot {
 
 declare module 'orca' {
   interface PluginRequests {
+    'dashboard.overview': { output: Overview }
     'dashboard.inventory': { output: import('./project-inventory').ProjectInventory }
     'dashboard.studioReadiness': { input: TaskRepository; output: import('./studio').StudioReport }
     'dashboard.get': { output: DashboardSnapshot }
