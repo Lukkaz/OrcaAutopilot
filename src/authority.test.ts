@@ -34,6 +34,12 @@ test('validates node identity even for unchanged SHA and caches equivalent polic
   assert.equal(reads,1)
   await assert.rejects(validateAuthority('team/repo',pin,{...live,sha:moved},unexpected,async()=>parseConfig({agent:'claude'})),/policy changed/)
 })
+test('retired concurrency settings migrate without masking a change to trusted policy',async()=>{
+  const legacy={...pin,policy:{...pin.policy,maxConcurrency:1,providerCaps:{codex:1}}}
+  const revised=await validateAuthority('team/repo',legacy,{...live,sha:moved},unexpected,async()=>pin.policy)
+  assert.deepEqual(revised.policy,pin.policy)
+  await assert.rejects(validateAuthority('team/repo',legacy,{...live,sha:moved},unexpected,async()=>parseConfig({requiredChecks:['new-ci']})),/policy changed/)
+})
 test('legacy authority requires corroborating claim and preserves original policy SHA',async()=>{
   const legacy={viewer:pin.viewer,base:pin.base,sha,policy:pin.policy}
   await assert.rejects(validateAuthority('team/repo',legacy,live,async()=>false,unexpected),/unconfirmed/)

@@ -1,5 +1,11 @@
 # Implementation status
 
+## All projects and agent visibility in 0.1.3
+
+The native All view reads Orca's project and workspace directories and current agent states. A live panel request returned all eight configured projects on the Windows qualification host, including its folder project. Browsing inventory works without GitHub onboarding. Simulated runs covered 48 active Codex authors followed by 48 independent reviewers.
+
+Two live clients raced for disposable issue 23. One acquired it. Independent executions also held issues 24 and 25 while the first claim remained active. After generation-two handoff, GitHub-backed verification rejected the original owner's renewal and release. All three issues closed and their claims were released. [Fixture issue](https://github.com/Lukkaz/orcaautopilot-live-20261203/issues/23) · [Final coordination commit](https://github.com/Lukkaz/orcaautopilot-live-20261203/commit/a46fcab65ac7997e1d9a845313face45906c05cd)
+
 ## Studio pilot on 0.1.2
 
 On Windows with Orca 1.4.287 a frozen candidate handled issue 21 from designation through cleanup. Both Codex sessions completed unattended at head `8ddf18f1e23aea15e50d07ecd33e9cd0a7f1a895`. The operator merged that exact head after independent review and three passing Actions jobs. GitHub closed the issue. Autopilot removed both worktrees and released generation one. The recorded candidate fingerprint identifies the tested snapshot. Subsequent onboarding and readiness changes received separate package and panel verification. [Frozen run](STUDIO-FROZEN.md) · [PR 22](https://github.com/Lukkaz/orcaautopilot-live-20261203/pull/22)

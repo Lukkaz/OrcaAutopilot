@@ -73,6 +73,7 @@ export function claims(args,run=gh) {
   if(values['confirm-fenced']!==claim.execution) throw new Error('Explicit confirmation of the stopped and fenced execution is required.')
   if(action==='release-expired' && serverTime<claim.expiresAt) throw new Error('Lease has not expired on GitHub.')
   const released={...claim,state:'released'}
+  delete released.maxConcurrency
   try {
     const result=data(graph(releaseMutation,{repo:repository,branch,oid:head,path,
       content:Buffer.from(JSON.stringify(released)).toString('base64'),message:'Operator '+action+' for issue #'+issue+' generation '+claim.generation}))

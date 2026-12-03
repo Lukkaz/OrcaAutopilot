@@ -57,7 +57,7 @@ export async function inspectStudio(repository: string, expectedId?: string, dep
     branch.protected && checked ? 'All configured check names occur in the visible default-branch rules.' :
       'Compare configured check names with the PR jobs and effective default-branch rules.')
   // Propose a starter only for a verified absent file. The maintainer supplies the actual CI jobs.
-  const starter = {schemaVersion:1, readyLabel:config.readyLabel, requiredChecks:[], maxConcurrency:1, agent:config.agent}
+  const starter = {schemaVersion:1, readyLabel:config.readyLabel, requiredChecks:[], agent:config.agent}
   return {repository,base:pin.base,commit:pin.sha,viewer:pin.viewer,findings,readyLabel:config.readyLabel,
     ...(!exists ? {proposedConfig:JSON.stringify(starter,null,2)} : {})}
 }

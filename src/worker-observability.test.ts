@@ -25,9 +25,9 @@ test('reads 30 remote ownership records at immutable blob IDs in three requests'
 
 test('30 busy agents fit in the panel event budget with redacted, bounded histories', () => {
   const secret = 'ghp_thisMustNeverReachThePanel'
-  const long = secret + ' ' + '科'.repeat(2048)
+  const long = secret + ' ' + 'ç§‘'.repeat(2048)
   const view: DashboardSnapshot = {revision:3, repositories:[],repositoryId:'project',onboarded:true,
-    mode:'assisted',maxConcurrency:30,settingsEditable:false,status:'Running',controls:[],modes:[],
+    mode:'assisted',settingsEditable:false,status:'Running',controls:[],modes:[],
     audit:Array(50).fill(long),activity:Array(100).fill(long),permissions:[],readiness:[],
     tasks:Array.from({length:30},(_,i)=>({id:String(i+1),issue:'#'+(i+1),role:'author',stage:'active',title:long,
       state:'working',agent:'codex', workspace:'workspace-'+i,validation:long,activity:Array(100).fill(long),
@@ -45,7 +45,7 @@ test('30 busy agents fit in the panel event budget with redacted, bounded histor
 
 test('dashboard counts the full observed pipeline before display limits', () => {
   const view: DashboardSnapshot = {revision:1,repositories:[],repositoryId:'p',onboarded:true,mode:'assisted',
-    maxConcurrency:3,settingsEditable:false,status:'Idle',resources:{assigned:0},readiness:[],permissions:[],
+    settingsEditable:false,status:'Idle',resources:{assigned:0},readiness:[],permissions:[],
     controls:[],modes:[],audit:[],activity:[],tasks:Array.from({length:104},(_,i)=>({
       id:String(i+1),issue:'#'+(i+1),title:'Task',stage:i===103?'active':'queue',state:i===103?'CLEANUP_PENDING':'QUEUED',
       retries:0,validation:'',actions:[],dependencies:[],activity:[]

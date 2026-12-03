@@ -3,6 +3,13 @@ import { parseWorkflowLabels, type WorkflowLabels } from './labels.ts'
 export type GhRunner = (args: string[]) => Promise<string>
 export const coordinationBranch = 'autopilot/coordination'
 
+export interface AcquisitionAttempt { head:string; generation:number }
+export function acquisitionExcluded(attempt:AcquisitionAttempt, head:string, claim:Claim|null, execution:string) {
+  // A different head closes the original CAS. The next generation can only have one winner.
+  return head !== attempt.head && (!claim || claim.generation < attempt.generation ||
+    (claim.generation === attempt.generation && claim.execution !== execution))
+}
+
 export interface ClaimOwner {
   installation: string
   developer: string
@@ -173,7 +180,7 @@ export class GitHub {
     if (repo.ref) return
     await this.gh(this.api('repos/' + this.repository + '/git/refs', '-X','POST','-f','ref=refs/heads/' + coordinationBranch,'-f','sha=' + repo.defaultBranchRef.target.oid))
   }
-  private async snapshot(issue: number) {
+  async claimSnapshot(issue: number) {
     if (!integer(issue)) throw new Error('Invalid issue number')
     const {owner, name} = this.variables()
     const tip = JSON.parse(await this.graphql(lookup, this.variables()))
@@ -190,8 +197,9 @@ export class GitHub {
     const claim = repo.object===null ? null : parseClaim(repo.object,this.repository,issue)
     return { oid: oid as string, now, claim }
   }
-  async readClaim(issue: number) { return (await this.snapshot(issue)).claim }
+  async readClaim(issue: number) { return (await this.claimSnapshot(issue)).claim }
   private async commit(claim: Claim, oid: string) {
+    delete claim.maxConcurrency
     const record=JSON.stringify(claim)
     if (!integer(claim.generation) || new TextEncoder().encode(record).length>16384) throw new Error('Invalid or oversized claim write')
     const response = JSON.parse(await this.graphql(write, {repo:this.repository, branch:coordinationBranch, oid, path:ledgerPath(claim.issue),
@@ -203,7 +211,7 @@ export class GitHub {
     if (!integer(ttlMs) || ttlMs < 1000 || !Number.isSafeInteger(now + ttlMs)) throw new Error('Invalid lease duration')
     return now + ttlMs
   }
-  // Scan existing issue files, including records written before repository admission limits.
+  // Older writers publish their admission policy on active leases. Respect it until upgrade or release.
   // Trees, blobs and the mutation precondition all refer to the same immutable snapshot.
   private async activeIssues(head: string) {
     const {owner,name} = this.variables()
@@ -212,13 +220,13 @@ export class GitHub {
     const repo=result.data?.repository
     if (result.errors || !repo || !('object' in repo)) throw new Error('Incomplete claim directory lookup')
     const active=new Set<number>()
-    let activeLimit=30
-    if (repo.object===null) return {active,activeLimit,total:0}
+    let legacyLimit: number | undefined
+    if (repo.object===null) return {active,legacyLimit}
     if (repo.object.__typename!=='Tree' || !oidPattern.test(repo.object.oid)) throw new Error('Invalid claim directory')
     const tree = await this.json<{sha:string;truncated:boolean;tree:{path:string;mode:string;type:string;sha:string;size:number}[]}>(
       this.api('repos/'+this.repository+'/git/trees/'+repo.object.oid))
-    if (tree.sha!==repo.object.oid || tree.truncated!==false || !Array.isArray(tree.tree) || tree.tree.length>1024)
-      throw new Error('Incomplete or oversized claim directory')
+    if (tree.sha!==repo.object.oid || tree.truncated!==false || !Array.isArray(tree.tree))
+      throw new Error('Incomplete claim directory')
     const issues=new Set<number>()
     const entries=tree.tree.map(entry=>{
       const issue=Number(/^([1-9]\d*)\.json$/.exec(entry.path)?.[1])
@@ -238,28 +246,38 @@ export class GitHub {
         const claim=parseClaim(blob,this.repository,entry.issue)
         if (claim.state==='active') {
           active.add(entry.issue)
-          activeLimit=Math.min(activeLimit,claim.maxConcurrency ?? 30)
+          if (claim.maxConcurrency !== undefined) legacyLimit=Math.min(legacyLimit ?? claim.maxConcurrency,claim.maxConcurrency)
         }
       }
     }
-    return {active,activeLimit,total:entries.length}
+    return {active,legacyLimit}
   }
-  async acquire(issue: number, owner: ClaimOwner, ttlMs: number, recovered?: Claim, maxConcurrency=1) {
+  async acquire(issue: number, owner: ClaimOwner, ttlMs: number, recovered?: Claim,
+    beforeCommit?:(attempt:AcquisitionAttempt)=>Promise<void>) {
     if (!validOwner(owner)) throw new Error('Invalid claim identity')
-    if (!integer(maxConcurrency) || maxConcurrency>30) throw new Error('Invalid repository concurrency limit')
-    const {claim, oid, now} = await this.snapshot(issue)
+    const {claim, oid, now} = await this.claimSnapshot(issue)
     if (claim && (claim.execution === owner.execution || claim.branch === owner.branch)) throw new Error('Use a new execution and branch for each acquisition')
     if (claim?.state === 'active' && (claim.expiresAt > now || !recovered || !sameOwner(claim,recovered) || claim.expiresAt !== recovered.expiresAt))
       throw new Error('Claim held or recovery requires confirmed prior execution shutdown')
-    const {active,activeLimit,total}=await this.activeIssues(oid)
-    if (!claim && total>=1024) throw new Error('Claim directory capacity reached')
+    const {active,legacyLimit}=await this.activeIssues(oid)
     if (active.has(issue)!==(claim?.state==='active')) throw new Error('Inconsistent claim snapshot')
-    if (!active.has(issue) && active.size>=Math.min(maxConcurrency,activeLimit)) throw new Error('Repository concurrency limit reached')
-    return this.commit({...owner, repository:this.repository.toLowerCase(), issue, maxConcurrency, generation:(claim?.generation ?? 0)+1,
-      claimedAt:now, heartbeatAt:now, expiresAt:this.expiry(now,ttlMs), state:'active'},oid)
+    if (!active.has(issue) && legacyLimit !== undefined && active.size>=legacyLimit) throw new Error('Waiting for older client claim policy')
+    const generation = (claim?.generation ?? 0)+1
+    const attempt = {head:oid,generation}
+    const proposed:Claim = {...owner,repository:this.repository.toLowerCase(),issue,generation,
+      claimedAt:now,heartbeatAt:now,expiresAt:this.expiry(now,ttlMs),state:'active'}
+    await beforeCommit?.(attempt)
+    try {
+      return await this.commit(proposed,oid)
+    } catch (error) {
+      const after = await this.claimSnapshot(issue)
+      if (acquisitionExcluded(attempt,after.oid,after.claim,owner.execution))
+        throw new Error('Coordination head changed before acquisition')
+      throw error
+    }
   }
   private async owned(expected: Claim, allowExpired = false) {
-    const snapshot = await this.snapshot(expected.issue)
+    const snapshot = await this.claimSnapshot(expected.issue)
     const claim = snapshot.claim
     if (!claim || claim.state !== 'active' || !sameOwner(expected,claim) || (!allowExpired && claim.expiresAt <= snapshot.now + 1000))
       throw new Error('Current ownership could not be verified')

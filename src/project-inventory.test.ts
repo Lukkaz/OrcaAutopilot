@@ -1,0 +1,112 @@
+import { assert, test } from 'orca/testing'
+import type { OrcaWorkerApi } from 'orca/worker'
+import { readProjectInventory } from './project-inventory'
+
+function mock(call: (method: string, input?: {workspaceId: string}) => Promise<unknown>) {
+  return {host: {call}} as unknown as OrcaWorkerApi
+}
+const projects = Array.from({length: 75}, (_, i) => ({
+  id: 'p' + i, name: 'Studio', kind: i % 2 ? 'folder' : 'git', hostId: i % 3 ? 'ssh:private' : 'local',
+  hidden: i === 74, path: '/private/project'
+}))
+const workspaces = Array.from({length: 76}, (_, i) => ({
+  id: 'w' + i, projectId: 'p' + Math.min(i,74), project: 'Studio', path: '/private/worktree'
+}))
+
+test('counts all native agents by exact project across folders, hosts and hidden projects', async () => {
+  let active = 0
+  let peak = 0
+  const ids: string[] = []
+  const host = mock(async (method, input) => {
+    if (method === 'project.list') return {projects, truncated: false}
+    if (method === 'workspace.list') return {workspaces, truncated: false}
+    assert.equal(method, 'agents.list')
+    ids.push(input!.workspaceId)
+    peak = Math.max(peak, ++active)
+    await Promise.resolve()
+    active--
+    const states = [...Array(40).fill('working'), 'blocked', 'waiting', 'done']
+    return {agents: states.map(state => ({state, title: 'private terminal', task: null}))}
+  })
+  const inventory = await readProjectInventory(host)
+  assert.equal(inventory.partial, false)
+  assert.equal(inventory.projects.length, 75)
+  assert.equal(new Set(ids).size, 76)
+  assert.ok(peak > 1 && peak <= 8)
+  assert.deepEqual(inventory.projects[74], {id:'p74', name:'Studio', kind:'git', local:false, hidden:true,
+    workspaces:2, working:80, waiting:4, partial:false})
+  assert.equal(inventory.projects[1].kind, 'folder')
+  assert.equal(inventory.projects[0].local, true)
+  assert.ok(!JSON.stringify(inventory).includes('private'))
+})
+
+test('one failed workspace makes only its project agent counts unknown', async () => {
+  const result = await readProjectInventory(mock(async (method, input) => {
+    if (method === 'project.list') return {projects, truncated:true}
+    if (method === 'workspace.list') return {workspaces:workspaces.slice(73), truncated:false}
+    if (input!.workspaceId === 'w74') throw new Error('Workspace disappeared')
+    return {agents:[{state:'working'}]}
+  }))
+  assert.equal(result.partial, true)
+  assert.equal(result.directoryPartial,true)
+  assert.equal(result.projects.length,75)
+  assert.deepEqual(result.projects.slice(73).map(p=>[p.workspaces,p.working,p.waiting,p.partial]),
+    [[1,1,0,false],[2,null,null,true]])
+  assert.equal(result.projects[0].workspaces,0)
+})
+
+test('workspace failure or truncation preserves projects and reports unknown totals', async () => {
+  for (const fails of [false,true]) {
+    const result = await readProjectInventory(mock(async method => {
+      if (method === 'project.list') return {projects, truncated:false}
+      assert.equal(method,'workspace.list')
+      if (fails) throw new Error('Unavailable')
+      return {workspaces, truncated:true}
+    }))
+    assert.equal(result.partial,true)
+    assert.equal(result.directoryPartial,false)
+    assert.equal(result.projects.length,75)
+    assert.ok(result.projects.every(p=>p.partial && p.workspaces === null && p.working === null && p.waiting === null))
+  }
+})
+
+test('incomplete agent and project inventories are distinguishable from empty ones', async () => {
+  const missing = await readProjectInventory(mock(async () => {throw new Error('Unavailable')}))
+  assert.deepEqual(missing,{projects:[], partial:true, directoryPartial:true})
+  const truncated = await readProjectInventory(mock(async method => {
+    if (method === 'project.list') return {projects, truncated:false}
+    if (method === 'workspace.list') return {workspaces:[workspaces[0]], truncated:false}
+    return {agents:[], truncated:true}
+  }))
+  assert.equal(truncated.projects[0].working,null)
+  assert.equal(truncated.projects[0].workspaces,1)
+  assert.equal(truncated.partial,true)
+  assert.equal(truncated.directoryPartial,false)
+})
+
+test('standalone folder workspaces do not make an otherwise complete inventory partial', async () => {
+  const standalone = {id:'folder:group',kind:'folder',projectId:null,project:null,hostId:'ssh:remote'}
+  const mapped = {id:'worktree:folder-project',kind:'folder',projectId:'p1',project:'Studio'}
+  const lookup = async (extra: object[]) => readProjectInventory(mock(async (method,input) => {
+    if (method === 'project.list') return {projects, truncated:false}
+    if (method === 'workspace.list') return {workspaces:[standalone,mapped,...extra],truncated:false}
+    assert.equal(input?.workspaceId,mapped.id)
+    return {agents:[{state:'working'}]}
+  }))
+  const result = await lookup([])
+  assert.equal(result.partial,false)
+  assert.equal(result.projects[1].workspaces,1)
+  assert.equal(result.projects[1].working,1)
+  const ambiguous = [
+    {...standalone,kind:'worktree'},
+    {...standalone,id:'worktree:orphaned-folder-project'},
+    {...standalone,project:'Studio'},
+    {...standalone,projectId:'unknown'},
+    {...standalone,projectId:undefined}
+  ]
+  for (const row of ambiguous) {
+    const inventory = await lookup([row])
+    assert.equal(inventory.partial,true)
+    assert.equal(inventory.directoryPartial,row.projectId === 'unknown')
+  }
+})

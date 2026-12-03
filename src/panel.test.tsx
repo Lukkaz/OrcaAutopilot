@@ -1,17 +1,19 @@
 import { assert, mockHost, mount, test } from 'orca/testing'
-import type { DashboardAction, DashboardSnapshot } from './protocol'
+import type { DashboardAction, DashboardSnapshot, ProjectInventory } from './protocol'
 import * as panel from './panel'
 
+const local = {id:'one', name:'Example', kind:'git' as const, local:true, hidden:false, workspaces:3, working:2, waiting:1, partial:false}
+const inventory: ProjectInventory = { projects:[local], partial:false }
 const fresh: DashboardSnapshot = {
-  revision: 1, repositories: [{ id: 'one', name: 'Example' }], repositoryId: null,
-  onboarded: false, mode: 'observe', settingsEditable: false, maxConcurrency: 3, status: 'Paused', readiness: [], permissions: [],
+  revision: 1, repositories: [{ id: 'one', name: 'Example' }], repositoryId: 'one',
+  onboarded: false, mode: 'observe', settingsEditable: false, status: 'Idle', readiness: [], permissions: [],
   modes: [], controls: [], tasks: [], activity: [], audit: []
 }
 
 test('discovery is read-only and onboarding is explicit', async () => {
   const actions: DashboardAction[] = []
   const host = mockHost({ requests: {
-    'dashboard.get': () => fresh,
+    'dashboard.inventory':()=>inventory, 'dashboard.get': () => ({...fresh,repositoryId:null}),
     'dashboard.action': action => {
       actions.push(action)
       return { ...fresh, revision: 2, repositoryId: 'one', controls: ['finishOnboarding'] }
@@ -20,7 +22,7 @@ test('discovery is read-only and onboarding is explicit', async () => {
   const view = await mount(panel, { host })
   assert.deepEqual(actions, [])
   assert.equal(view.find({ text: 'Start' }), null)
-  await view.select({ label: 'Orca repository' }, 'one')
+  await view.select({ label: 'Orca project' }, 'project:one')
   await view.press({ text: 'Finish setup' })
   assert.deepEqual(actions, [{ type: 'selectRepository', repositoryId: 'one' }, { type: 'finishOnboarding' }])
   await view.post('dashboard.changed', fresh)
@@ -36,13 +38,14 @@ test('shows reported task actions and worker failures', async () => {
     dependencies: [], retries: 1, validation: 'Failed', activity: [], actions: ['retry']
   }] }
   const host = mockHost({ requests: {
-    'dashboard.get': () => data,
+    'dashboard.inventory':()=>inventory, 'dashboard.get': () => data,
     'dashboard.action': action => {
       assert.deepEqual(action, { type: 'task', taskId: 'task', action: 'retry' })
       throw new Error('Repository unavailable')
     }
   } })
   const view = await mount(panel, { host })
+  await view.select({label:'Orca project'},'project:one')
   assert.equal(view.find({ text: 'Approve' }), null)
   await view.press({ label: 'Inspect #3' })
   await view.press({ text: 'Retry' })
@@ -51,24 +54,24 @@ test('shows reported task actions and worker failures', async () => {
   await view.unmount()
 })
 
-test('sends supported mode and local concurrency choices to the worker', async () => {
+test('sends a supported mode change for the selected project', async () => {
   const actions: DashboardAction[] = []
   const data: DashboardSnapshot = { ...fresh, mode: 'assisted', modes: ['observe','assisted','automatic'],
     status: 'Idle', onboarded: true, settingsEditable: true }
   const host = mockHost({ requests: {
-    'dashboard.get': () => data,
+    'dashboard.inventory':()=>inventory, 'dashboard.get': () => data,
     'dashboard.action': action => { actions.push(action); return data }
   } })
   const view = await mount(panel, { host })
+  await view.select({label:'Orca project'},'project:one')
   await view.press({text:'Settings'})
   await view.select({ label: 'Automation mode' }, 'automatic')
-  await view.select({ label: 'Local concurrency limit' }, '30')
-  assert.deepEqual(actions, [{ type: 'setMode', mode: 'automatic' }, { type: 'setConcurrency', maxConcurrency: 30 }])
+  assert.deepEqual(actions, [{ type: 'setMode', mode: 'automatic' }])
   await view.unmount()
 })
 
 test('issue creation requires submission and opens links only in the observed repository', async () => {
-  const repository = { projectId: 'p', fullName: 'example/repo', nodeId: 'repo-node' }
+  const repository = { projectId:'one', fullName:'example/repo', nodeId: 'repo-node' }
   const data: DashboardSnapshot = { ...fresh, issueRepository: repository, canOpenWorkspace: true, tasks: [{
     id: '2', issue: '#2', title: 'Work', state: 'Review', stage: 'review', workspace: 'workspace',
     pr: 'https://github.com/another/repo/pull/22', validation: 'Pending', dependencies: [], retries: 0,
@@ -76,10 +79,11 @@ test('issue creation requires submission and opens links only in the observed re
   }] }
   const submissions: unknown[] = []
   const host = mockHost({ requests: {
-    'dashboard.get': () => data,
+    'dashboard.inventory':()=>inventory, 'dashboard.get': () => data,
     'dashboard.createIssue': input => { submissions.push(input); return { number: 31 } }
   } })
   const view = await mount(panel, { host })
+  await view.select({label:'Orca project'},'project:one')
   await view.press({label:'Inspect #2'})
   assert.ok(view.find({ text: 'Open issue' }))
   assert.ok(view.find({ text: 'Open workspace' }))
@@ -105,10 +109,11 @@ test('emergency stop reaches the viewed project while a manual sync is still pen
   const stopResult = new Promise<DashboardSnapshot>(resolve => { finishStop = resolve })
   const actions: DashboardAction[] = []
   const view = await mount(panel, { host: mockHost({ requests: {
-    'dashboard.get': () => running,
+    'dashboard.inventory':()=>inventory, 'dashboard.get': () => running,
     'dashboard.tick': () => { tickStarted(); return tickResult },
     'dashboard.action': action => { actions.push(action); stopStarted(); return stopResult }
   } }) })
+  await view.select({label:'Orca project'},'project:one')
   const tick = view.press({ text: 'Sync now' })
   await syncing
   const stop = view.press({ text: 'Emergency stop' })
@@ -123,13 +128,13 @@ test('emergency stop reaches the viewed project while a manual sync is still pen
 })
 
 test('a maintainer reviews the full issue and digest before a separate ready confirmation', async () => {
-  const repository = {projectId:'p',fullName:'example/repo',nodeId:'node'}
+  const repository = {projectId:'one',fullName:'example/repo',nodeId:'node'}
   const selection = {repository,issueNumber:15}
   const digest = 'd'.repeat(64)
   const body = '<script>literal issue text</script>\n\n## Checks\n- Preserve whitespace'
   const writes: unknown[] = []
   const view = await mount(panel,{host:mockHost({requests:{
-    'dashboard.get':()=>({...fresh,issueRepository:repository}),
+    'dashboard.inventory':()=>inventory, 'dashboard.get':()=>({...fresh,issueRepository:repository}),
     'dashboard.previewIssue': input => {
       assert.deepEqual(input,selection)
       return {issueNumber:15,title:'Review me',body,digest,readyLabel:'team:ready',maintainer:'dev',alreadyDesignated:false}
@@ -137,6 +142,7 @@ test('a maintainer reviews the full issue and digest before a separate ready con
     'dashboard.confirmReady':input=>{writes.push(input);return {issueNumber:15}}
   }})})
   assert.equal(view.find({text:'Confirm ready designation'}),null)
+  await view.select({label:'Orca project'},'project:one')
   await view.press({text:'Tasks'})
   await view.type({label:'Open issue number'},'15')
   await view.press({text:'Preview issue'})
@@ -150,22 +156,101 @@ test('a maintainer reviews the full issue and digest before a separate ready con
   await view.unmount()
 })
 
-test('workstation reports show idle capacity, expire, and require explicit sharing', async () => {
+test('workstation reports show assigned agents, expire, and require explicit sharing', async () => {
   const target = {projectId:'one',fullName:'team/repo',nodeId:'repo'}
   const actions: DashboardAction[] = []
   const data: DashboardSnapshot = {...fresh,onboarded:true,repositoryId:'one',presence:{
     enabled:false,target,status:'waiting',rows:[
-      {id:'11111111-1111-4111-8111-111111111111',at:Date.now(),assigned:0,capacity:2},
-      {id:'22222222-2222-4222-8222-222222222222',at:Date.now()-31*60_000,assigned:2,capacity:3}
+      {id:'11111111-1111-4111-8111-111111111111',at:Date.now(),assigned:0},
+      {id:'22222222-2222-4222-8222-222222222222',at:Date.now()-31*60_000,assigned:2}
     ]}}
-  const host = mockHost({requests:{'dashboard.get':()=>data,'dashboard.action':action=>{
+  const host = mockHost({requests:{'dashboard.inventory':()=>inventory, 'dashboard.get':()=>data,'dashboard.action':action=>{
     actions.push(action)
     return data
   }}})
   const view = await mount(panel,{host})
   assert.deepEqual(actions,[])
-  assert.ok(view.find({text:/Idle at last report.*0 of 2 agent slots assigned/}))
+  await view.select({label:'Orca project'},'project:one')
+  assert.ok(view.find({text:/Idle at last report.*0 agents assigned/}))
   assert.ok(view.find({text:'Offline or sharing stopped'}))
   await view.press({text:'Share workstation presence'})
   assert.deepEqual(actions,[{type:'setPresence',repository:target,enabled:true}])
+})
+test('All starts read-only, pages every project and updates partial counts from inventory events',async()=>{
+  const projects: ProjectInventory['projects'] = Array.from({length:10},(_,i)=>({
+    ...local,id:'p'+i,name:'Project '+i,workspaces:0,working:0,waiting:0
+  }))
+  const data:ProjectInventory={projects,partial:false}
+  const actions:DashboardAction[]=[]
+  const view=await mount(panel,{host:mockHost({requests:{
+    'dashboard.inventory':()=>data,'dashboard.get':()=>fresh,
+    'dashboard.action':a=>{actions.push(a);return fresh}
+  }})})
+  assert.ok(view.find({text:'Project inventory'}))
+  assert.equal(view.find({text:'Settings'}),null)
+  assert.ok(view.find({text:'0'}))
+  await view.press({text:'Next projects'})
+  assert.ok(view.find({text:'Project 9'}))
+  await view.post('dashboard.inventoryChanged',{partial:true,projects:[{...local,working:null,partial:true}]})
+  assert.ok(view.find({text:'Unknown'}))
+  assert.ok(view.find({text:/Partial inventory/}))
+  await view.post('dashboard.inventoryChanged',{partial:false,projects:[]})
+  assert.ok(view.find({text:'No Orca projects found.'}))
+  assert.deepEqual(actions,[])
+  await view.unmount()
+})
+
+test('locked coordinator leaves other projects inspectable and All targets emergency stop explicitly', async()=>{
+  const secondary = {...local,id:'two',name:'Other repository',workspaces:7}
+  const remote = {...local,id:'remote',name:'Remote folder',kind:'folder' as const,local:false,hidden:true}
+  const actions:DashboardAction[]=[]
+  const running:DashboardSnapshot={...fresh,status:'Running',controls:['emergencyStop'],repositoryId:'one'}
+  const view=await mount(panel,{host:mockHost({requests:{
+    'dashboard.inventory':()=>({partial:false,projects:[local,secondary,remote]}),'dashboard.get':()=>running,
+    'dashboard.action':action=>{actions.push(action);return {...running,revision:2,status:'Stopped',controls:[]}}
+  }})})
+  await view.select({label:'Orca project'},'project:two')
+  assert.ok(view.find({text:'Read-only project view.'}))
+  assert.ok(view.find({text:'7'}))
+  assert.equal(view.find({text:'Settings'}),null)
+  await view.select({label:'Orca project'},'project:remote')
+  assert.ok(view.find({text:/Folder.*Remote.*Hidden/}))
+  await view.select({label:'Orca project'},'all')
+  assert.deepEqual(actions,[])
+  await view.press({text:/Emergency stop.*Example/})
+  assert.deepEqual(actions,[{type:'emergencyStop',projectId:'one'}])
+  await view.unmount()
+})
+
+test('failed inventory can refresh without selecting a project',async()=>{
+  let calls=0
+  const view=await mount(panel,{host:mockHost({requests:{
+    'dashboard.get':()=>fresh,'dashboard.inventory':()=>{if (!calls++) throw new Error('Read failed');return inventory}
+  }})})
+  assert.ok(view.find({text:/Read failed/}))
+  await view.press({label:'Refresh'})
+  assert.ok(view.find({text:'Example'}))
+  assert.equal(view.find({text:'Settings'}),null)
+  await view.unmount()
+})
+
+test('All remains selectable during a project switch and hides late coordinator responses',async()=>{
+  const requested: DashboardAction[]=[]
+  let started!:()=>void, finish!:(data:DashboardSnapshot)=>void
+  const selectionStarted=new Promise<void>(resolve=>{started=resolve})
+  const result=new Promise<DashboardSnapshot>(resolve=>{finish=resolve})
+  const view=await mount(panel,{host:mockHost({requests:{
+    'dashboard.inventory':()=>({projects:[local,{...local,id:'two',name:'Second'}],partial:false}),
+    'dashboard.get':()=>fresh,
+    'dashboard.action':action=>{requested.push(action);started();return result}
+  }})})
+  const choosing=view.select({label:'Orca project'},'project:two')
+  await selectionStarted
+  const all=view.select({label:'Orca project'},'all')
+  finish({...fresh,repositoryId:'two',revision:3,controls:['start']})
+  await Promise.all([choosing,all])
+  assert.ok(view.find({text:'Project inventory'}))
+  assert.equal(view.find({text:'Start'}),null)
+  assert.deepEqual(requested,[{type:'selectRepository',repositoryId:'two'}])
+  await view.unmount()
 })

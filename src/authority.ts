@@ -37,9 +37,12 @@ export async function validateAuthority(repository: string, pin: AuthorityPin, l
       (pin.repositoryId !== undefined && pin.repositoryId !== live.repositoryId) ||
       (pin.viewerId !== undefined && pin.viewerId !== live.viewerId)) throw new Error('Repository or viewer identity changed. Pause for reconciliation.')
   if ((!pin.repositoryId || !pin.viewerId) && !await reconcileLegacy()) throw new Error('Existing run identity is unconfirmed. Pause for claim reconciliation.')
-  if (!mergedCleanup && live.sha !== (pin.verifiedPolicySha ?? pin.sha) && !isDeepStrictEqual(await load(repository,live.sha),pin.policy)) {
+  const policy = {...pin.policy} as TeamConfig & {maxConcurrency?:unknown;providerCaps?:unknown}
+  delete policy.maxConcurrency
+  delete policy.providerCaps
+  if (!mergedCleanup && live.sha !== (pin.verifiedPolicySha ?? pin.sha) && !isDeepStrictEqual(await load(repository,live.sha),policy)) {
     throw new Error('Trusted default-branch policy changed. Pause for reconciliation.')
   }
-  return {...pin,repositoryId:live.repositoryId,viewerId:live.viewerId,
+  return {...pin,policy,repositoryId:live.repositoryId,viewerId:live.viewerId,
     verifiedPolicySha:mergedCleanup ? pin.verifiedPolicySha ?? pin.sha : live.sha}
 }

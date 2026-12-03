@@ -5,9 +5,9 @@ import { ciEvidence, pollWithCI } from './ci'
 import { reconcileWorkflowLabels, labelPlan } from './labels'
 import type { OrcaWorkerApi, JsonValue } from 'orca/worker'
 import { randomUUID } from 'node:crypto'
-import { availableParallelism, freemem } from 'node:os'
+import { freemem } from 'node:os'
 import { metadata, provider } from './metadata'
-import { GitHub, checksPassed, type Claim } from './github'
+import { GitHub, acquisitionExcluded, checksPassed, type AcquisitionAttempt, type Claim } from './github'
 import { createExecution } from './execution'
 import { RetryableRead, safeRead, checkMergeConflict, PipelineController, type PipelineRun, type PipelineTask, type PipelineConfig } from './pipeline'
 import { githubRead, command, verifyDesignation } from './policy'
@@ -107,7 +107,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
       return false
     },readConfig,mergedCleanup)
     if (!isDeepStrictEqual(verified,ctx)) await set('context',verified)
-    return ctx
+    return {...ctx,...verified}
   }
   async function heartbeat(c: PipelineConfig, t: PipelineTask) {
     const ctx = await context(c)
@@ -117,21 +117,27 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
     let claim = await get<Claim>(key)
     if (claim?.execution === id) {
       claim = await safeRead('Verify claim',() => gh.verify(claim!))
-      if (Date.now() + ttl / 2 >= claim.expiresAt || (t.pr && claim.pr !== t.pr)) {
+      if (claim.maxConcurrency !== undefined || Date.now() + ttl / 2 >= claim.expiresAt || (t.pr && claim.pr !== t.pr)) {
         await safeRead('Verify repository authority',() => authorized(c))
         await set(key,await gh.renew(claim,ttl,t.pr))
       }
       return
     }
     await safeRead('Verify repository authority',() => authorized(c))
-    const remote = await safeRead('Read claim',() => gh.readClaim(t.number))
+    const snapshot = await safeRead('Read claim',() => gh.claimSnapshot(t.number))
+    const remote = snapshot.claim
     if (remote?.execution === id && remote.installation === ctx.installation && remote.developer === ctx.viewer && remote.branch === t.branch) {
       claim = await safeRead('Reconcile own claim',() => gh.verify(remote))
       await set(key,claim)
       await set(mark,false)
       return
     }
-    if (await get<boolean>(mark)) throw new RetryableRead('Reconcile acquisition','Prior request outcome unknown; waiting for matching ownership evidence')
+    const pending = await get<boolean | AcquisitionAttempt>(mark)
+    if (pending) {
+      if (pending === true || !acquisitionExcluded(pending,snapshot.oid,remote,id))
+        throw new RetryableRead('Reconcile acquisition','Prior request outcome unknown; waiting for matching ownership evidence')
+      await set(mark,false)
+    }
     if (remote?.state === 'active') throw new RetryableRead('Wait for ownership','Another execution owns this issue; expiry requires owner reconciliation',true)
     if (remote?.state === 'released' && remote.pr && t.phase === 'queued' && !t.workspace && !t.terminals.length && !t.pending) {
       const result = await safeRead('Verify external completion',() => externalCompletion(repository,t.number,remote,ctx.base,
@@ -140,17 +146,15 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
       if (result) return result
     }
     await safeRead('Verify ready designation',() => verifyDesignation(repository,t.number,t,ctx.policy.readyLabel))
-    await set(mark,true)
     try {
-      claim = await gh.acquire(t.number,{ execution:id, installation:ctx.installation, developer:ctx.viewer, branch:t.branch! },ttl,undefined,ctx.policy.maxConcurrency)
+      claim = await gh.acquire(t.number,{ execution:id, installation:ctx.installation, developer:ctx.viewer, branch:t.branch! },ttl,undefined,attempt => set(mark,attempt))
     } catch (error) {
       const msg = error instanceof Error ? error.message : ''
-      if (msg === 'Repository concurrency limit reached' || msg === 'Claim held or recovery requires confirmed prior execution shutdown') {
+      if (msg === 'Waiting for older client claim policy' || msg === 'Coordination head changed before acquisition' || msg === 'Claim held or recovery requires confirmed prior execution shutdown') {
         await set(mark,false)
-        throw new RetryableRead('Wait for claim capacity',msg,true)
+        throw new RetryableRead('Acquire issue #' + t.number,msg,true)
       }
       if (/rate limit|HTTP 429/i.test(msg)) {
-        await set(mark,false)
         throw new RetryableRead('Acquire claim','GitHub rate limit')
       }
       // An uncertain CAS may have committed. Only subsequent reads may recover it.
@@ -293,9 +297,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
     }
   },undefined,checkpoint)
   return {
-    async start(options: {autonomous?: boolean; supervised?: boolean; maxConcurrency?: number} = {}) {
-      const localCap = options.maxConcurrency ?? 3
-      if (!Number.isInteger(localCap) || localCap<1 || localCap>30) throw new Error('Local concurrency must be 1 through 30')
+    async start(options: {autonomous?: boolean; supervised?: boolean} = {}) {
       const previous = await controller.get()
       const live = await readAuthority(repository)
       const {base,sha} = live
@@ -305,9 +307,8 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
         const policy = ctx.policy
         if (
             previous.config.assisted !== (options.autonomous !== true) ||
-            Boolean(ctx.supervised) !== (options.supervised === true && !!policy.guardedQueue) ||
-            (previous.config.concurrency ?? 1) > Math.min(localCap,policy.maxConcurrency)) {
-          throw new Error('Paused run requires its original identity, policy, mode and sufficient concurrency')
+            Boolean(ctx.supervised) !== (options.supervised === true && !!policy.guardedQueue)) {
+          throw new Error('Paused run requires its original identity, policy and mode')
         }
         await controller.resume()
         return
@@ -321,8 +322,8 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
       await gh.initializeCoordination()
       await set('context',{runId:id,installation,...live,supervised:options.supervised === true && !!policy.guardedQueue,policy})
       const run: PipelineRun = {config:{id,repository,projectId,base,sensitivePaths:policy.sensitivePaths,agent:policy.agent,
-        roleAgents:policy.roleAgents,providerCaps:policy.providerCaps,
-        concurrency:Math.min(policy.maxConcurrency,localCap),maxRemediations:policy.maxRemediations,assisted:options.autonomous!==true},
+        roleAgents:policy.roleAgents,
+        maxRemediations:policy.maxRemediations,assisted:options.autonomous!==true},
         status:'running',tasks:previous?.tasks ?? []}
       await set('run',run)
       await set('intake.clock',nextScan(0,null,false))
@@ -479,8 +480,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
         }
       }
       if (!run || run.status==='paused') return
-      if (run.status==='running' && freemem() >= 512 * 1024 * 1024) await controller.tick(Math.min(availableParallelism(), Math.floor(freemem() / 1024 ** 3)))
-      else if(run.status==='running') await controller.tick(0,true)
+      if (run.status==='running') await controller.tick(freemem() < 512 * 1024 * 1024)
       try {
         const ctx=await context(run.config), labels=ctx.policy.workflowLabels
         if(!labels) return

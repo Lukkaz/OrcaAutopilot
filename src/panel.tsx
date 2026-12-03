@@ -2,8 +2,30 @@ import {
   atom, Badge, Box, Button, Card, Code, Grid, Heading, IconButton, Image, Input, Textarea, Link, plugin, read, Row, Select, Separator, set,
   Spinner, Stack, Text, type PanelContext, type Tone
 } from 'orca'
-import type { IssuePreview, TaskRepository, AutomationMode, DashboardAction, DashboardSnapshot, DashboardTask } from './protocol'
+import type { ProjectInventory, IssuePreview, TaskRepository, AutomationMode, DashboardAction, DashboardSnapshot, DashboardTask } from './protocol'
 
+const inventory = atom<ProjectInventory | null>(null)
+const inventoryError = atom('')
+const inventoryLoading = atom(false)
+const selectedProject = atom<string | null>(null)
+const projectPage = atom(0)
+let inventoryVersion = 0
+function inventoryUpdate(value: ProjectInventory) {
+  inventoryVersion++
+  set(inventory,value)
+  set(inventoryError,'')
+}
+async function refreshInventory() {
+  if (read(inventoryLoading)) return
+  const version = inventoryVersion
+  set(inventoryLoading,true)
+  try {
+    const value = await plugin.request('dashboard.inventory')
+    if (version === inventoryVersion) inventoryUpdate(value)
+  } catch (cause) {
+    if (version === inventoryVersion) set(inventoryError,cause instanceof Error ? cause.message : String(cause))
+  } finally { set(inventoryLoading,false) }
+}
 const snapshot = atom<DashboardSnapshot | null>(null)
 const error = atom('')
 const busy = atom(false)
@@ -17,9 +39,13 @@ function githubLink(repo: TaskRepository, kind: 'issues' | 'pull', number: strin
   if (!/^[a-z0-9-]+\/[a-z0-9_.-]+$/i.test(repo.fullName) || !/^[1-9]\d*$/.test(number) || !Number.isSafeInteger(Number(number))) return undefined
   return 'https://github.com/' + repo.fullName + '/' + kind + '/' + number
 }
+function sameTarget(repository: TaskRepository) {
+  const target = read(snapshot)?.issueRepository
+  return read(selectedProject) === repository.projectId && !!target && scope(target) === scope(repository)
+}
 async function issueSubmit(repository: TaskRepository) {
   const current = read(draft)
-  if (!current?.title.trim() || current.key !== scope(repository) || read(busy)) return
+  if (!sameTarget(repository) || !current?.title.trim() || current.key !== scope(repository) || read(busy)) return
   set(busy, true)
   set(error, '')
   try {
@@ -30,6 +56,7 @@ async function issueSubmit(repository: TaskRepository) {
   finally { set(busy, false) }
 }
 async function openWorkspace(repository: TaskRepository, taskId: string) {
+  if (!sameTarget(repository)) return
   try { await plugin.request('dashboard.openWorkspace', { repository, taskId }) }
   catch (cause) { set(error, cause instanceof Error ? cause.message : String(cause)) }
 }
@@ -54,7 +81,7 @@ function intakeForm(repo: TaskRepository, pending: boolean) {
   const form = current?.key === key ? current : {key, number:''}
   const preview = form.preview
   async function submit(confirm: boolean) {
-    if (read(busy) || read(stopping)) return
+    if (!sameTarget(repo) || read(busy) || read(stopping)) return
     const issueNumber = Number(form.number)
     if (!/^[1-9]\d*$/.test(form.number) || !Number.isSafeInteger(issueNumber)) return
     set(busy,true)
@@ -98,8 +125,11 @@ function receive(next: DashboardSnapshot) {
   if (!current || next.revision >= current.revision) set(snapshot, next)
 }
 
-async function request(action?: DashboardAction | 'tick') {
+async function request(action?: DashboardAction | 'tick', expectedProject?: string | null) {
   const isStop = typeof action === 'object' && action.type === 'emergencyStop'
+  if (isStop && action.projectId !== read(snapshot)?.repositoryId) return
+  if (action && !isStop && !(typeof action === 'object' && action.type === 'selectRepository') &&
+      (!expectedProject || expectedProject !== read(selectedProject) || expectedProject !== read(snapshot)?.repositoryId)) return
   const pending = isStop ? stopping : busy
   if (read(pending) || (!isStop && read(stopping))) return
   set(pending, true)
@@ -116,11 +146,13 @@ async function request(action?: DashboardAction | 'tick') {
 }
 
 export function setup(ctx: PanelContext) {
-  ctx.subscriptions.push(plugin.on('dashboard.changed', receive))
+  set(selectedProject,null)
+  ctx.subscriptions.push(plugin.on('dashboard.changed', receive), plugin.on('dashboard.inventoryChanged',inventoryUpdate))
+  void refreshInventory()
   void request()
 }
 
-function taskCard(task: DashboardTask, pending: boolean, repo?: TaskRepository, canOpenWorkspace?: boolean) {
+function taskCard(project: string | null, task: DashboardTask, pending: boolean, repo?: TaskRepository, canOpenWorkspace?: boolean) {
   const issueLink = repo && githubLink(repo, 'issues', task.issue.replace(/^#/, ''))
   const prNumber = task.pr?.match(/^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/([1-9]\d*)$/i)
   const prLink = repo && prNumber?.[1].toLowerCase() === repo.fullName.toLowerCase() && githubLink(repo, 'pull', prNumber[2])
@@ -143,8 +175,8 @@ function taskCard(task: DashboardTask, pending: boolean, repo?: TaskRepository, 
       <Row wrap>{task.actions.map(action => <Button key={action} disabled={pending || (action === 'approve' && (!repo || !task.head))}
         onPress={() => {
           if (action === 'approve') {
-            if (repo && task.head) return request({ type: 'task', action, taskId: task.id, expectedHead: task.head, repository: repo })
-          } else return request({ type: 'task', action, taskId: task.id })
+            if (repo && task.head) return request({ type: 'task', action, taskId: task.id, expectedHead: task.head, repository: repo },project)
+          } else return request({ type: 'task', action, taskId: task.id },project)
         }}>
         {action === 'queue' ? 'Resume' : action[0].toUpperCase() + action.slice(1)}
       </Button>)}</Row>
@@ -161,7 +193,7 @@ function studioReadiness(repo: TaskRepository, pending: boolean) {
   const key = scope(repo)
   const result = read(studioReport)
   async function inspect() {
-    if (read(busy) || read(stopping)) return
+    if (!sameTarget(repo) || read(busy) || read(stopping)) return
     set(busy,true)
     set(error,'')
     set(studioReport,null)
@@ -201,28 +233,25 @@ function workstationRows(data: DashboardSnapshot) {
   }
   const leaseOnly = Array.from(remote).filter(([id]) => !data.presence?.rows.some(row => row.id === id))
   const assigned = data.resources?.assigned
-  const percent = Math.min(100, Math.round(100 * (assigned ?? 0) / data.maxConcurrency))
   return <Stack gap="md">
     <Heading level={2}>Connected development team</Heading>
     <Row align="center" gap="sm">
       {glyph('assets/workstation.png',19)}
       <Box grow minWidth={0} gap="xs">
         <Row justify="between"><Text weight="semibold">This workstation</Text><Badge tone="success">Connected</Badge></Row>
-        <Text muted>{assigned === undefined ? data.maxConcurrency + ' agent slots configured' : assigned + ' of ' + data.maxConcurrency + ' agent slots assigned'}</Text>
-        {assigned !== undefined && <Box background="card" height={5} radius="full">{percent > 0 &&
-          <Box width={`${percent}%`} height={5} background="success" radius="full"/>}</Box>}
+        <Text muted>{assigned === undefined ? 'Assigned agents unknown' : assigned + ' agents assigned'}</Text>
       </Box>
     </Row>
     {data.presence && <Stack gap="xs">
-      <Text muted size="xs">Share a random workstation ID, timestamp and agent slot counts, including idle time, through GitHub commits on autopilot/presence. Commits show your GitHub identity and stay in history.</Text>
-      <Button size="xs" disabled={read(busy) || read(stopping)} onPress={() => request({type:'setPresence',repository:data.presence!.target,enabled:!data.presence!.enabled})}>
+      <Text muted size="xs">Share a random workstation ID, timestamp and agent activity, including idle time, through GitHub commits on autopilot/presence. Commits show your GitHub identity and stay in history.</Text>
+      <Button size="xs" disabled={read(busy) || read(stopping)} onPress={() => request({type:'setPresence',repository:data.presence!.target,enabled:!data.presence!.enabled},data.repositoryId)}>
         {data.presence.enabled ? 'Stop sharing presence' : 'Share workstation presence'}</Button>
       {data.presence.enabled && data.presence.status === 'waiting' && <Text muted>Waiting for first presence report</Text>}
       {data.presence.status === 'unavailable' && <Text muted>Presence update unavailable. Retrying.</Text>}
       {data.presence.rows.filter(row=>row.id !== data.localInstallation).map(row => {
         const fresh = Date.now() - row.at < 30 * 60_000
         return <Stack key={row.id} gap="xs"><Text weight="semibold">{'Workstation ' + row.id.slice(0,8)}</Text>
-          <Text muted>{fresh ? (row.assigned ? 'Active' : 'Idle') + ' at last report \u00b7 ' + row.assigned + ' of ' + row.capacity + ' agent slots assigned' : 'Offline or sharing stopped'}</Text>
+          <Text muted>{fresh ? (row.assigned ? 'Active' : 'Idle') + ' at last report \u00b7 ' + row.assigned + ' agents assigned' : 'Offline or sharing stopped'}</Text>
           {remote.has(row.id) && <Text muted>{remote.get(row.id)!.count} observed task claims</Text>}
           <Text muted size="xs">{'Last report \u00b7 ' + new Date(row.at).toLocaleString()}</Text></Stack>
       })}
@@ -260,7 +289,7 @@ function pipeline(data: DashboardSnapshot, pending: boolean) {
         <IconButton icon={selected === task.id ? 'collapse' : 'expand'} label={'Inspect ' + task.issue} tooltip={task.title}
           variant="ghost" size="xs" onPress={() => set(expandedTask,selected === task.id ? null : task.id)}/>
       </Row>
-      {selected === task.id && taskCard(task,pending,data.issueRepository,data.canOpenWorkspace)}
+      {selected === task.id && taskCard(data.repositoryId,task,pending,data.issueRepository,data.canOpenWorkspace)}
     </Stack>)}
     {pages > 1 && <Row gap="sm" align="center">
       <Button variant="ghost" size="xs" disabled={page === 0} onPress={() => set(taskPage,page - 1)}>Previous</Button>
@@ -277,8 +306,74 @@ function policyRow(icon: string, label: string, value: string, tone: Tone) {
   </Row>
 }
 
+type Project = ProjectInventory['projects'][number]
+function canSelect(p: Project, coordinator: DashboardSnapshot | null) {
+  return p.local && !p.hidden && p.kind === 'git' && !!coordinator && !['Running','Paused','Blocked'].includes(coordinator.status)
+}
+async function selectProject(id: string | null) {
+  set(selectedProject,id)
+  set(expandedTask,null)
+  set(drawer,null)
+  set(taskPage,0)
+  set(projectPage,0)
+  set(error,'')
+  if (!id) return
+  const project = read(inventory)?.projects.find(p=>p.id===id)
+  const coordinator = read(snapshot)
+  if (project && coordinator?.repositoryId !== id && canSelect(project,coordinator))
+    await request({type:'selectRepository',repositoryId:id})
+}
+const counts = [['Workspaces','workspaces'],['Working agents','working'],['Waiting agents','waiting']] as const
+function projectDetails(p: Project) {
+  return <Stack gap="xs">
+    <Text muted>{[p.kind === 'git' ? 'Git repository' : 'Folder',p.local ? 'Local' : 'Remote',p.hidden ? 'Hidden' : ''].filter(Boolean).join(' \u00b7 ')}</Text>
+    {counts.map(([label,key])=><Row key={key} justify="between"><Text>{label}</Text><Text>{p[key] ?? 'Unknown'}</Text></Row>)}
+    {p.partial && <Text muted>Partial project inventory</Text>}
+  </Stack>
+}
+function inventoryOverview(value: ProjectInventory) {
+  const pages = Math.max(1,Math.ceil(value.projects.length/8))
+  const page = Math.min(read(projectPage),pages-1)
+  const metrics = [['Projects',value.directoryPartial ? (value.projects.length ? value.projects.length+'+' : 'Unknown') : String(value.projects.length)]]
+  for (const [label,key] of counts) {
+    const known = value.projects.flatMap(p=>p[key] === null ? [] : [p[key]!])
+    const incomplete = value.directoryPartial || known.length !== value.projects.length ||
+      (value.partial && !value.projects.some(p=>p.partial))
+    const total = known.reduce((a,b)=>a+b,0)
+    metrics.push([label,incomplete ? total ? total+'+' : 'Unknown' : String(total)])
+  }
+  return <Stack gap="md">
+    <Grid columns={2} gap="sm">{metrics.map(([label,count]) => <Stack key={label} gap="none">
+      <Text size="xs" muted>{label}</Text><Heading>{count}</Heading></Stack>)}</Grid>
+    {value.partial && <Text muted>Partial inventory. Some projects or counts may be missing.</Text>}
+    {!value.projects.length && !value.partial && <Text muted>No Orca projects found.</Text>}
+    {value.projects.slice(page*8,(page+1)*8).map(p=><Stack key={p.id} gap="none">
+      <Row justify="between"><Button size="sm" variant="ghost" onPress={()=>selectProject(p.id)}>{p.name}</Button>
+        <Text size="xs" muted>{[p.kind==='git'?'Git':'Folder',p.local?'Local':'Remote',p.hidden?'Hidden':''].filter(Boolean).join(' / ')}</Text></Row>
+      <Text size="xs" muted>{'Workspaces '+(p.workspaces ?? 'unknown')+'  |  Working '+(p.working ?? 'unknown')+
+        '  |  Waiting '+(p.waiting ?? 'unknown')+(p.partial?'  |  Partial':'')}</Text>
+    </Stack>)}
+    {pages > 1 && <Row justify="between"><Button disabled={!page} onPress={()=>set(projectPage,page-1)}>Previous projects</Button>
+      <Text>{page+1} / {pages}</Text><Button disabled={page+1>=pages} onPress={()=>set(projectPage,page+1)}>Next projects</Button></Row>}
+  </Stack>
+}
+
+function projectOptions(projects: Project[]) {
+  const names = new Set<string>(), duplicates = new Set<string>()
+  for (const p of projects) {
+    if (names.has(p.name)) duplicates.add(p.name)
+    names.add(p.name)
+  }
+  return [{value:'all',label:'All'}, ...projects.map(p => ({value:'project:'+p.id,
+    label:duplicates.has(p.name) || p.name==='All' ? p.name+' ('+(p.local?'local':'remote')+', '+p.kind+', '+p.id+')' : p.name}))]
+}
+
 export default function Panel() {
-  const data = read(snapshot)
+  const coordinator = read(snapshot)
+  const all = read(inventory)
+  const selected = read(selectedProject)
+  const project = all?.projects.find(item=>item.id===selected)
+  const data = project && coordinator?.repositoryId === project.id && project.local && !project.hidden && project.kind === 'git' ? coordinator : null
   const stopPending = read(stopping)
   const pending = read(busy) || stopPending
   const failure = read(error)
@@ -292,15 +387,27 @@ export default function Panel() {
     <Row justify="between" align="center">
       <Row gap="sm" align="center">{glyph('assets/autopilot.png',27)}
         <Stack gap="none"><Heading>Autopilot</Heading><Text muted>Team dashboard</Text></Stack></Row>
-      <Badge tone={data?.status === 'Running' ? 'success' : data?.status === 'Blocked' ? 'warning' : 'neutral'}>{data?.status ?? 'Connecting'}</Badge>
+      <Badge tone={data?.status === 'Running' ? 'success' : data?.status === 'Blocked' ? 'warning' : 'neutral'}>{data?.status ?? (selected ? 'Project' : 'All projects')}</Badge>
     </Row>
     {failure && <Card title="Request failed"><Text>{failure}</Text></Card>}
-    {!data && pending && <Spinner label="Loading dashboard" />}
+    <Select label="Orca project" value={selected ? 'project:' + selected : 'all'}
+      options={projectOptions(all?.projects ?? [])}
+      onChange={value => selectProject(value === 'all' ? null : value.slice(8))}/>
+    <Row justify="between" align="center"><Heading level={2}>{selected ? project?.name ?? 'Project unavailable' : 'Project inventory'}</Heading>
+      <IconButton icon="refresh" label="Refresh" variant="ghost" size="sm" disabled={read(inventoryLoading)}
+        onPress={async () => { await Promise.all([refreshInventory(),request()]) }}/></Row>
+    {read(inventoryError) && <Card title="Inventory unavailable"><Text>{read(inventoryError)}</Text></Card>}
+    {!all && read(inventoryLoading) && <Spinner label="Loading project inventory"/>}
+    {all && !selected && inventoryOverview(all)}
+    {project && projectDetails(project)}
+    {selected && !project && all && <Text muted>The current inventory does not include this project.</Text>}
+    {project && !data && <Text muted>{canSelect(project,coordinator) ? 'Connecting to project workflow.' : 'Read-only project view.'}</Text>}
+    {project && !data && canSelect(project,coordinator) && !pending &&
+      <Button onPress={() => selectProject(project.id)}>Connect project workflow</Button>}
+    {!data && coordinator?.repositoryId && coordinator.controls.includes('emergencyStop') &&
+      <Button disabled={stopPending} onPress={() => request({type:'emergencyStop',projectId:coordinator.repositoryId!})}>
+        {'Emergency stop \u00b7 ' + (all?.projects.find(p=>p.id===coordinator.repositoryId)?.name ?? coordinator.repositoryId)}</Button>}
     {data && <Stack gap="lg">
-      <Select label="Orca repository" labelHidden placeholder="Organization / Project" value={data.repositoryId ?? ''}
-        disabled={pending || !data.repositories.length}
-        options={data.repositories.map(repo => ({ value: repo.id, label: repo.id === data.repositoryId ? data.issueRepository?.fullName ?? repo.name : repo.name }))}
-        onChange={repositoryId => {set(expandedTask,null); set(taskPage,0); return request({ type: 'selectRepository', repositoryId })}} />
       <Grid columns={4} gap="sm">{metrics.map(([name,value]) => <Stack key={name} gap="xs">
         <Text muted>{name}</Text><Heading>{value === undefined ? '\u2014' : String(value)}</Heading>
       </Stack>)}</Grid>
@@ -323,15 +430,15 @@ export default function Panel() {
           return projectId && <Button key={type} disabled={stopPending}
             onPress={() => request({ type, projectId })}>{stopPending ? 'Stopping...' : controlLabels[type]}</Button>
         }
-        return <Button key={type} disabled={pending} onPress={() => request({ type })}>{controlLabels[type]}</Button>
+        return <Button key={type} disabled={pending} onPress={() => request({ type },data.repositoryId)}>{controlLabels[type]}</Button>
       })}</Row>}
 
       <Row wrap gap="xs">
         <Button variant="ghost" size="sm" icon="settings" onPress={() => set(drawer,tab === 'settings' ? null : 'settings')}>Settings</Button>
         {data.issueRepository && <Button variant="ghost" size="sm" icon="add" onPress={() => set(drawer,tab === 'issues' ? null : 'issues')}>Tasks</Button>}
         <Button variant="ghost" size="sm" icon="activity" onPress={() => set(drawer,tab === 'activity' ? null : 'activity')}>Activity</Button>
-        {data.status === 'Running' && <Button size="sm" disabled={pending} onPress={() => request('tick')}>Sync now</Button>}
-        <IconButton icon="refresh" label="Refresh" variant="ghost" size="sm" disabled={pending} onPress={() => request()}/>
+        {data.status === 'Running' && <Button size="sm" disabled={pending} onPress={() => request('tick',data.repositoryId)}>Sync now</Button>}
+
       </Row>
       {tab === 'settings' && <Stack gap="sm">
       {data.issueRepository && studioReadiness(data.issueRepository,pending)}
@@ -343,10 +450,7 @@ export default function Panel() {
       </Stack></Card>
       <Select label="Automation mode" value={data.mode} disabled={pending || !data.modes.length}
         options={(Object.keys(modeLabels) as AutomationMode[]).map(mode => ({ value: mode, label: modeLabels[mode], disabled: !data.modes.includes(mode) }))}
-        onChange={value => { const mode = data.modes.find(item => item === value); if (mode) return request({ type: 'setMode', mode }) }} />
-      <Select label="Local concurrency limit" value={String(data.maxConcurrency)} disabled={pending || !data.settingsEditable}
-        options={Array.from({ length: 30 }, (_, i) => ({ value: String(i + 1), label: String(i + 1) }))}
-        onChange={value => request({ type: 'setConcurrency', maxConcurrency: Number(value) })} />
+        onChange={value => { const mode = data.modes.find(item => item === value); if (mode) return request({ type: 'setMode', mode },data.repositoryId) }} />
       </Stack>}
       {tab === 'issues' && <Stack gap="sm">
       {data.issueRepository && creationForm(data.issueRepository, pending)}
@@ -354,7 +458,7 @@ export default function Panel() {
       </Stack>}
       {tab === 'activity' && <Stack gap="sm">
       {data.resources && <Card title="Local resources"><Stack gap="xs">
-        <Text>Assigned agent roles · {data.resources.assigned} · Local concurrency limit · {data.maxConcurrency}</Text>
+        <Text>Assigned agent roles {data.resources.assigned}</Text>
         <Text>Host memory used · {data.resources.memoryPercent === undefined ? 'Unknown' : data.resources.memoryPercent + '%'}</Text>
         <Text>Agents enabled in Orca · {data.resources.cliAgents?.join(', ') || (data.resources.cliAgents ? 'None found' : 'Unknown')}</Text>
         {data.resources.roleAgents && Object.entries(data.resources.roleAgents).map(([role,agent]) => <Text key={role}>{role} preference · {agent}</Text>)}
@@ -375,6 +479,6 @@ export default function Panel() {
       <Card title="Audit log"><Stack gap="xs">{data.audit.length ? data.audit.map((item, i) => <Text key={i}>{item}</Text>) : <Text muted>No audit entries.</Text>}</Stack></Card>
       </Stack>}
     </Stack>}
-    {!data && !pending && <Button onPress={() => request()}>Retry connection</Button>}
+
   </Box>
 }

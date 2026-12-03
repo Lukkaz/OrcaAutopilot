@@ -22,7 +22,7 @@ async function gh(args) {
 const client = new GitHub(repo, gh)
 export function title(run, slot) {
   assert.match(run, uuid)
-  assert.ok(['race', 'second', 'overflow'].includes(slot))
+  assert.ok(['race', 'second', 'third', 'overflow'].includes(slot))
   return '[disposable studio qualification ' + run + '] ' + slot
 }
 
@@ -81,14 +81,13 @@ async function actor([action, run, slot, number, state, at]) {
       execution, branch: 'studio/' + execution }
     await writeFile(file, JSON.stringify(owner), { flag: 'wx' })
     try {
-      const claim = await adapter.acquire(issue, owner, ttl, undefined, 2)
+      const claim = await adapter.acquire(issue, owner, ttl)
       await writeFile(file + '.claim', JSON.stringify(claim), { flag: 'wx' })
       return { pid: process.pid, oid, claim }
     } catch (err) {
       const remote = await adapter.readClaim(issue)
       if (remote?.execution === execution) throw err
-      if (err.message === 'Repository concurrency limit reached') return { capacity: true }
-      if (oid && remote?.state === 'active' && (err.stderr || '').includes('expected ' + oid)) return { pid: process.pid, oid, rejected: true, reason: err.stderr.trim() }
+      if (oid && remote?.state === 'active' && err.message === 'Coordination head changed before acquisition') return { pid: process.pid, oid, rejected: true, reason: err.message }
       throw err
     }
   }
@@ -116,7 +115,7 @@ async function local() {
     return JSON.parse((await exec(process.execPath, args, { cwd: state[index], windowsHide: true })).stdout)
   }
   try {
-    for (const slot of ['race','second','overflow']) issues.set(slot, await prepare(run, slot))
+    for (const slot of ['race','second','third']) issues.set(slot, await prepare(run, slot))
     const at = Date.now() + 20000
     const results = await Promise.allSettled([child('acquire','race',0,at),child('acquire','race',1,at)])
     const race = results.map(result => { if (result.status === 'rejected') throw result.reason; return result.value })
@@ -124,13 +123,13 @@ async function local() {
     const winner = race.findIndex(r => r.claim)
     assert.ok(winner >= 0 && race[1-winner].rejected && race[winner].oid === race[1-winner].oid && race[0].pid !== race[1].pid)
     assert.ok((await child('acquire','second',2)).claim)
-    assert.ok((await child('acquire','overflow',3)).capacity)
+    assert.ok((await child('acquire','third',3)).claim)
     assert.equal((await child('release','race',winner)).state, 'released')
     const handoff = (await child('handoff','race',2)).claim
     assert.equal(handoff.generation, race[winner].claim.generation + 1)
     assert.ok((await child('stale','race',winner)).staleRejected)
     assert.deepEqual(await client.verify(handoff), handoff)
-    console.log(JSON.stringify({ handoff, capacityRejected: true, staleRenewAndReleaseRejected: true }))
+    console.log(JSON.stringify({ handoff, thirdIssueAdmitted: true, staleRenewAndReleaseRejected: true }))
   } finally {
     const errors = []
     for (const [slot, issue] of issues) {

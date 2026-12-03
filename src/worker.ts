@@ -1,5 +1,6 @@
 import { StopInterlock, stopScope } from './interlock'
 import { inspectStudio } from './studio'
+import { readProjectInventory, type ProjectInventory } from './project-inventory'
 import { presenceInterval, syncPresence } from './presence'
 import { createHash, randomUUID } from 'node:crypto'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
@@ -16,7 +17,7 @@ import { command, dependencies, githubRead, verifyDesignation } from './policy'
 const KEY = 'dashboard.v1'
 
 type Status = 'Idle' | 'Running' | 'Paused' | 'Stopped' | 'Blocked'
-type Profile = { project: string; consent: string; status: Status; audit: string[]; mode: AutomationMode; maxConcurrency: number }
+type Profile = { project: string; consent: string; status: Status; audit: string[]; mode: AutomationMode }
 type State = Profile & { revision: number; others: Profile[] }
 
 export function githubOrigin(raw: string): string {
@@ -27,7 +28,7 @@ export function githubOrigin(raw: string): string {
 }
 
 function freshProfile(project: string): Profile {
-  return { project, consent: '', status: 'Idle', audit: [], mode: 'assisted', maxConcurrency: 3 }
+  return { project, consent: '', status: 'Idle', audit: [], mode: 'assisted' }
 }
 
 function parseProfile(raw: JsonValue, legacy = false): Profile {
@@ -35,20 +36,19 @@ function parseProfile(raw: JsonValue, legacy = false): Profile {
       typeof raw.consent !== 'string' || !['Idle','Running','Paused','Stopped','Blocked'].includes(String(raw.status)) ||
       !Array.isArray(raw.audit) || !raw.audit.every(entry => typeof entry === 'string')) throw new Error('Stored dashboard state requires recovery.')
   const mode = legacy && raw.mode === undefined ? 'assisted' : raw.mode
-  const maxConcurrency = legacy && raw.maxConcurrency === undefined ? 3 : raw.maxConcurrency
-  if (!['observe', 'assisted', 'automatic'].includes(String(mode)) || !validConcurrency(maxConcurrency)) throw new Error('Stored scheduler settings require recovery.')
-  return { project:raw.project, consent:raw.consent, status:raw.status as Status, audit:raw.audit as string[], mode:mode as AutomationMode, maxConcurrency }
+  if (!['observe', 'assisted', 'automatic'].includes(String(mode))) throw new Error('Stored scheduler settings require recovery.')
+  return { project:raw.project, consent:raw.consent, status:raw.status as Status, audit:raw.audit as string[], mode:mode as AutomationMode }
 }
 
 function storedState(s: State) {
   const { revision, others, ...selected } = s
-  return { schemaVersion: 2, revision, selected: s.project, profiles: s.project ? [...others, selected] : others }
+  return { schemaVersion: 3, revision, selected: s.project, profiles: s.project ? [...others, selected] : others }
 }
 
 function decode(raw: JsonValue): State {
   if (raw === null) return { ...freshProfile(''), revision: 0, others: [] }
   if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid dashboard storage.')
-  if (('schemaVersion' in raw && raw.schemaVersion !== 2) || 'version' in raw) throw new Error('Unsupported dashboard storage version.')
+  if (('schemaVersion' in raw && raw.schemaVersion !== 2 && raw.schemaVersion !== 3) || 'version' in raw) throw new Error('Unsupported dashboard storage version.')
   if (typeof raw.revision !== 'number' || !Number.isSafeInteger(raw.revision) || raw.revision < 0) throw new Error('Invalid dashboard revision.')
   if (!('schemaVersion' in raw)) return { ...parseProfile(raw, true), revision: raw.revision, others: [] }
   if (typeof raw.selected !== 'string' || !Array.isArray(raw.profiles)) throw new Error('Invalid dashboard project directory.')
@@ -62,10 +62,6 @@ function decode(raw: JsonValue): State {
 
 function taskKey(project: string, repository: string, id: string) {
   return createHash('sha256').update(JSON.stringify([project,repository,id])).digest('hex')
-}
-
-function validConcurrency(value: unknown): value is number {
-  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 30
 }
 
 async function projects(orca: OrcaWorkerApi) {
@@ -144,7 +140,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     initialization ??= (async () => {
       const raw = await orca.storage.get(KEY)
       const state = decode(raw)
-      if (raw !== null && typeof raw === 'object' && !('schemaVersion' in raw)) await orca.storage.set(KEY, storedState(state))
+      if (raw !== null && typeof raw === 'object' && (!('schemaVersion' in raw) || raw.schemaVersion === 2)) await orca.storage.set(KEY, storedState(state))
     })().catch(error => { initialization = undefined; throw error })
     await initialization
     return decode(await orca.storage.get(KEY))
@@ -218,7 +214,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     lastRevision = Math.max(Date.now(), s.revision, lastRevision + 1)
     const view: DashboardSnapshot = {
       revision: lastRevision, repositories: [], repositoryId: s.project || null, onboarded: false,
-      mode: s.mode, maxConcurrency: s.maxConcurrency, settingsEditable: false, status: s.status, readiness: [], permissions: [], controls: [], modes: [],
+      mode: s.mode, settingsEditable: false, status: s.status, readiness: [], permissions: [], controls: [], modes: [],
       tasks: [], activity: [], audit: s.audit
     }
     view.canOpenWorkspace = orca.grantedCapabilities.includes('workspace:write')
@@ -368,16 +364,11 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       await orca.storage.set(presenceKey(s),input.enabled ? target.nodeId : null)
       lastPresence = undefined
       note = input.enabled ? 'Enabled repository presence sharing' : 'Stopped repository presence sharing'
-    } else if (input.type === 'setMode' || input.type === 'setConcurrency') {
+    } else if (input.type === 'setMode') {
       const view = await snapshot(s)
       if (!view.settingsEditable) throw new Error('Finish setup and stop the coordinator with all tasks settled before changing settings.')
-      if (input.type === 'setMode') {
-        if (!view.modes.includes(input.mode)) throw new Error('Mode unavailable under the current repository policy.')
-        s.mode = input.mode
-      } else {
-        if (!validConcurrency(input.maxConcurrency)) throw new Error('Local concurrency must be an integer from 1 to 30.')
-        s.maxConcurrency = input.maxConcurrency
-      }
+      if (!view.modes.includes(input.mode)) throw new Error('Mode unavailable under the current repository policy.')
+      s.mode = input.mode
     } else if (input.type === 'task') {
       const engine = await bound(s)
       const task = (await engine.tasks()).find(t => taskKey(s.project,s.consent,t.id) === input.taskId)
@@ -421,7 +412,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         const engine = await bound(s)
         s.status = 'Blocked'
         await save(s, 'Starting scheduler')
-        const options = { autonomous: s.mode === 'automatic', supervised: s.mode === 'assisted' && view.guardedQueueEligible === true, maxConcurrency: s.maxConcurrency }
+        const options = { autonomous: s.mode === 'automatic', supervised: s.mode === 'assisted' && view.guardedQueueEligible === true }
         try { await engine.start(options) }
         catch (error) {
           await save(s, 'Start requires recovery · ' + message(error))
@@ -523,6 +514,31 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     if (!workspaces.some(w => w.id === task.workspace && w.projectId === state.project)) throw new Error('Task workspace no longer belongs to this project.')
     return orca.host.call('workspace.open', { workspaceId: task.workspace })
   }))
+  let inventoryRequested = false
+  let readingInventory: Promise<ProjectInventory> | undefined
+  let lastInventory: ProjectInventory | undefined
+  function inventory() {
+    readingInventory ??= readProjectInventory(orca).then(result => {
+      lastInventory = result
+      return result
+    }).finally(() => { readingInventory = undefined })
+    return readingInventory
+  }
+  orca.panels.handle('dashboard.inventory', () => {
+    inventoryRequested = true
+    return inventory()
+  })
+  async function postInventory() {
+    if (!inventoryRequested || closed) return
+    let next: ProjectInventory
+    try { next = await inventory() }
+    catch {
+      next = {partial:true,directoryPartial:true,projects:(lastInventory?.projects ?? []).map(project => ({
+        ...project, partial:true, workspaces:null, working:null, waiting:null
+      }))}
+    }
+    if (!closed) orca.panels.post('dashboard.inventoryChanged',next)
+  }
   orca.panels.handle('dashboard.get', async () => snapshot(await load()))
   orca.panels.handle('dashboard.action', async input => {
     if (input.type !== 'emergencyStop') return serial(() => action(input))
@@ -579,8 +595,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
           return t.phase === 'working' || t.phase === 'reviewing' ||
             (t.phase === 'blocked' && !t.completedTerminals?.some(e=>e.id === terminal))
         }).length ?? 0
-        const capacity = run && ['Running','Paused','Blocked'].includes(s.status) ? run.config.concurrency ?? 1 : s.maxConcurrency
-        sample = {id,at:Date.now(),assigned,capacity}
+        sample = {id,at:Date.now(),assigned}
       }
       entry.rows = await adapters.presence(nodeId,sample)
       entry.failures = 0
@@ -606,7 +621,10 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       })
     } finally { pendingPoll = false }
   }
-  const timer = setInterval(() => { void poll().catch(error => orca.log(message(error))) }, 30_000)
+  const timer = setInterval(() => {
+    void poll().catch(error => orca.log(message(error)))
+    void postInventory().catch(error => orca.log(message(error)))
+  }, 30_000)
   return { poll, async discoverySettled() { await cache?.pending; await tail }, async close() { closed = true; clearInterval(timer); await tail } }
 }
 

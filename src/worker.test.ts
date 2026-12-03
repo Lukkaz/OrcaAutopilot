@@ -72,7 +72,7 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
       }),
       verify: async () => { calls.push('verify') },
       engine: () => ({
-        start: async options => { assert.deepEqual(options, { autonomous: mode === 'automatic', supervised: mode === 'assisted' && guardedQueue, maxConcurrency: 2 }); calls.push('start') }, tick: async () => { calls.push('tick') },
+        start: async options => { assert.deepEqual(options, { autonomous: mode === 'automatic', supervised: mode === 'assisted' && guardedQueue }); calls.push('start') }, tick: async () => { calls.push('tick') },
         pause: async () => { calls.push('pause') }, stop: async () => { calls.push('stop') },
         action: async (number, action, head) => { if (action === 'approve') assert.equal(head, 'b'.repeat(40)); calls.push(action + number) },
         tasks: async () => tracking ? [{ id: '1', issue: '#1', title: 'Example issue', workspace: 'ws', state: 'Queued',
@@ -113,11 +113,8 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
     }
     if (mode === 'observe') assert.deepEqual(onboarded.tasks, [])
     else assert.equal(onboarded.tasks[0].stage, 'queue')
-    assert.equal(onboarded.maxConcurrency, 3)
     assert.deepEqual(onboarded.modes, guardedQueue ? ['observe', 'assisted', 'automatic'] : ['observe', 'assisted'])
     if (!guardedQueue) await assert.rejects(worker.request('dashboard.action', { type: 'setMode', mode: 'automatic' }))
-    await assert.rejects(worker.request('dashboard.action', { type: 'setConcurrency', maxConcurrency: 31 }))
-    await worker.request('dashboard.action', { type: 'setConcurrency', maxConcurrency: 2 })
     const manual = await worker.request('dashboard.action', { type: 'setMode', mode: 'observe' })
     assert.equal(manual.controls.includes('start'), true)
     const selection = { repository: manual.issueRepository!, issueNumber: 14 }
@@ -149,7 +146,6 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
     installed = []
     const other = await worker.request('dashboard.action', { type: 'selectRepository', repositoryId: 'q' })
     assert.equal(other.onboarded, false)
-    assert.equal(other.maxConcurrency, 3)
     assert.equal(other.mode, 'assisted')
     await runtime.discoverySettled()
     await worker.request('dashboard.action', { type: 'finishOnboarding' })
@@ -160,7 +156,6 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
     assert.ok(unconfigured.readiness.some(item => item.label === 'Configured agents' && !item.ready))
     checks = ['tests']
     installed = ['codex']
-    await worker.request('dashboard.action', { type: 'setConcurrency', maxConcurrency: 7 })
     if (oldTask) {
       tracking = true
       await assert.rejects(worker.request('dashboard.action', { type:'task', taskId:oldTask, action:'pause' }))
@@ -168,7 +163,6 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
     }
     const restored = await worker.request('dashboard.action', { type: 'selectRepository', repositoryId: 'p' })
     assert.equal(restored.onboarded, true)
-    assert.equal(restored.maxConcurrency, 2)
     assert.equal(restored.mode, mode)
     await runtime.discoverySettled()
     await Promise.all([
@@ -188,7 +182,6 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
     await assert.rejects(worker.request('dashboard.openWorkspace', { repository: active.issueRepository!, taskId: active.tasks[0].id }))
     assert.equal(host.callsOf('workspace.open').length, 1)
     assert.equal(active.settingsEditable, false)
-    await assert.rejects(worker.request('dashboard.action', { type: 'setConcurrency', maxConcurrency: 1 }))
     assert.ok(active.tasks[0].actions.includes('pause'))
     await worker.request('dashboard.action', { type: 'task', taskId: active.tasks[0].id, action: 'pause' })
     assert.ok(calls.includes('pause1'))
@@ -220,7 +213,6 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
     assert.equal(stopped.status, 'Stopped')
     assert.equal(calls.filter(c=>c==='stop').length, 1)
     const otherRestored = await worker.request('dashboard.action', {type:'selectRepository',repositoryId:'q'})
-    assert.equal(otherRestored.maxConcurrency, 7)
     assert.equal(otherRestored.status, 'Idle')
     assert.deepEqual(worker.refusals, [])
   } finally { await worker.deactivate() }
@@ -234,15 +226,15 @@ test('migrates a running legacy profile once while retaining emergency stop owne
     const [a,b] = await Promise.all([worker.request('dashboard.get'),worker.request('dashboard.get')])
     assert.equal(a.status,'Running')
     assert.equal(b.repositoryId,'legacy')
-    assert.deepEqual(host.data().storage['dashboard.v1'],{schemaVersion:2,revision:19,selected:'legacy',
-      profiles:[{project:'legacy',consent:'team/repo',status:'Running',audit:['original audit'],mode:'assisted',maxConcurrency:3}]})
+    assert.deepEqual(host.data().storage['dashboard.v1'],{schemaVersion:3,revision:19,selected:'legacy',
+      profiles:[{project:'legacy',consent:'team/repo',status:'Running',audit:['original audit'],mode:'assisted'}]})
     await assert.rejects(worker.request('dashboard.action',{type:'selectRepository',repositoryId:'other'}),/Stop the current run/)
   } finally { await worker.deactivate() }
 })
 
 test('rejects unknown versions and inconsistent coordinator ownership without modifying storage', async () => {
   const base={project:'a',consent:'team/repo',mode:'assisted',status:'Running',maxConcurrency:3,audit:[]}
-  for (const raw of [{schemaVersion:3,revision:1,selected:'a',profiles:[base]},
+  for (const raw of [{schemaVersion:4,revision:1,selected:'a',profiles:[base]},
     {schemaVersion:2,revision:1,selected:'a',profiles:[base,{...base,project:'b',status:'Paused'}]}]) {
     const host=mockHost({storage:{'dashboard.v1':raw}})
     const worker=await mountWorker(workerModule,{host})
@@ -252,4 +244,23 @@ test('rejects unknown versions and inconsistent coordinator ownership without mo
       assert.deepEqual(host.data().storage['dashboard.v1'],raw)
     } finally { await worker.deactivate() }
   }
+})
+
+test('inventory inspection leaves a running v2 coordinator intact and its upgrade removes only the old slot setting',async()=>{
+  const profile={project:'a',consent:'team/repo',mode:'assisted',status:'Running',maxConcurrency:17,audit:['started']}
+  const before={schemaVersion:2,revision:41,selected:'a',profiles:[profile]}
+  const host=mockHost({storage:{'dashboard.v1':before},results:{
+    'project.list':{projects:[{id:'other',kind:'folder',hostId:'local',name:'Folder',path:'unused'}],truncated:false},
+    'workspace.list':{workspaces:[],truncated:false}
+  }})
+  const worker=await mountWorker(workerModule,{host})
+  try {
+    const seen=await worker.request('dashboard.inventory')
+    assert.equal(seen.projects[0].name,'Folder')
+    assert.deepEqual(host.data().storage['dashboard.v1'],before)
+    const state=await worker.request('dashboard.get')
+    assert.equal(state.status,'Running')
+    const {maxConcurrency,...retained}=profile
+    assert.deepEqual(host.data().storage['dashboard.v1'],{...before,schemaVersion:3,profiles:[retained]})
+  } finally { await worker.deactivate() }
 })

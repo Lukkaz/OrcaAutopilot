@@ -31,7 +31,7 @@ function reader(responses: Record<string, unknown>) {
 
 test('loads only pinned commit, trees and blob', async () => {
   const result = await readConfig(repo, base, reader(fixture()))
-  assert.equal(result.maxConcurrency, 30)
+  assert.ok(!('maxConcurrency' in result))
   assert.equal(result.agent, 'claude')
   await assert.rejects(readConfig(repo, 'main', reader({})), /base commit/)
 })
@@ -39,7 +39,7 @@ test('loads only pinned commit, trees and blob', async () => {
 test('defaults only after a complete tree establishes absence', async () => {
   for (const [path, sha] of [[tree, root], [sub, dir]]) {
     const result = await readConfig(repo, base, reader({ ...fixture(), [path]: { sha, truncated: false, tree: [] } }))
-    assert.deepEqual(result, { readyLabel: 'ai:ready', requiredChecks: [], sensitivePaths: [], maxConcurrency: 3, maxRemediations: 3, agent: 'codex' })
+    assert.deepEqual(result, { readyLabel: 'ai:ready', requiredChecks: [], sensitivePaths: [], maxRemediations: 3, agent: 'codex' })
   }
   await assert.rejects(readConfig(repo, base, reader({})), /GitHub request failed/)
 })
@@ -59,12 +59,13 @@ test('fails closed on ambiguous trees, links and broken blobs', async () => {
 
 test('rejects unknown schema, overrides, malformed lists and unsafe bounds', () => {
   for (const value of [null, [], { schemaVersion: 2 }, { allowUnreviewed: true }, { readyLabel: '' },
-    { maxConcurrency: 0 }, { maxConcurrency: 31 }, { maxRemediations: -1 }, { maxRemediations: 4 },
+    { maxRemediations: -1 }, { maxRemediations: 4 },
     { maxRemediations: null }, { agent: 'shell' }, { requiredChecks: ['ci', 'ci'] },
     { requiredChecks: [''] }, { sensitivePaths: ['../outside'] }, { sensitivePaths: ['!security'] }]) {
     assert.throws(() => parseConfig(value), /Invalid/)
   }
   assert.equal(parseConfig({ maxRemediations: 0 }).maxRemediations, 0)
+  assert.deepEqual(parseConfig({maxConcurrency:150, providerCaps:{codex:80}}),parseConfig({}))
 })
 
 test('guarded queue policy pins all checks and requires explicitly named reviewers',()=>{

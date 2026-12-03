@@ -9,7 +9,7 @@ node scripts/studio-qualification.mjs local
 
 The live command uses only `Lukkaz/orcaautopilot-live-20261203`. It creates three unlabeled issues identified by a fresh run UUID. Each contender runs the production TypeScript GitHub adapter in a child Node process with a private temporary working directory and a unique execution and branch. The script delays both outbound commit requests until the same time, after the adapter has chosen its expected head. It requires two different process IDs, matching expected heads, one confirmed acquisition and one rejection from GitHub for the expected head.
 
-With the winner still active, a separate execution takes the second issue at repository capacity two. The third issue must be refused at admission. The original winner then releases its claim, a fresh execution takes generation two, and the previous execution attempts renewal and release using its saved generation-one receipt. Both operations must fail ownership verification, and the new owner must still verify. Cleanup rechecks the fixture title, matches the saved ownership fields before releasing, and checks that each issue is inactive before closing it. State directories are printed to stderr and retained for recovery after interruption. An unrelated active lease can consume capacity and cause qualification to fail.
+With the winner still active, separate executions acquire the second and third issues. The original winner then releases its claim, a fresh execution takes generation two, and the previous execution attempts renewal and release using its saved generation-one receipt. Both operations must fail ownership verification, and the new owner must still verify. Cleanup rechecks the fixture title, matches the saved ownership fields before releasing, and checks that each issue is inactive before closing it. State directories are printed to stderr and retained for recovery after interruption.
 
 ## Two operators on separate machines
 
@@ -42,7 +42,7 @@ node scripts/studio-qualification.mjs close RUN race ISSUE
 
 On interruption, wait for the actors to exit. Each operator uses `release` with their persisted state for every attempted acquisition. For local runs use the printed slots and directories, substituting `second` or `overflow` for `race` as appropriate. The issue creator can then use `close` for each fixture. Claims are released through the adapter's ownership check and branch compare-and-swap. The script never force-updates the branch.
 
-## Observed local run
+## Historical 0.1.2 runs
 
 On December 3, 2026, Windows host Apex, Node v26.12.1, GitHub CLI 2.103.3 and GitHub login Lukkaz ran `node scripts/studio-qualification.mjs local` from the working checkout based on `892ba6b77724eab46d6167e6112c795b6e760ca4`. The test used one physical host and one GitHub identity. Physical cross-host execution and distinct operator credentials remain unverified.
 

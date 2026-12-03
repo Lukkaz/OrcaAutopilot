@@ -4,13 +4,32 @@ import type { Station } from './protocol'
 
 export const presenceInterval = 10 * 60_000
 const branch = 'refs/heads/autopilot/presence'
-const path = '.orca-autopilot-presence-v1.json'
+const path = '.orca-autopilot-presence-v2.json'
+const legacyPath = '.orca-autopilot-presence-v1.json'
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/
 function validStation(row: Station, now: number) {
-  return row && typeof row.id === 'string' && uuid.test(row.id) && Number.isInteger(row.assigned) && row.assigned >= 0 && row.assigned <= 30 &&
-    Number.isInteger(row.capacity) && row.capacity > 0 && row.capacity <= 30 &&
+  return row && typeof row.id === 'string' && uuid.test(row.id) && Number.isSafeInteger(row.assigned) && row.assigned >= 0 &&
     Number.isSafeInteger(row.at) && row.at > 0 && row.at <= now + 60_000 &&
-    Object.keys(row).every(k => ['id','assigned','capacity','at'].includes(k))
+    Object.keys(row).every(k => ['id','assigned','at'].includes(k))
+}
+
+type PresenceBlob = { __typename:string; isTruncated:boolean; byteSize:number; text:string } | null
+function samples(blob: PresenceBlob, legacy: boolean): Station[] {
+  if (blob === null) return []
+  if (blob?.__typename !== 'Blob' || blob.isTruncated !== false || blob.byteSize > 8192) throw new Error('Presence file unreadable')
+  const rows = JSON.parse(blob.text)
+  if (!Array.isArray(rows) || rows.length > 32) throw new Error('Invalid presence file')
+  const result = rows.map(row => {
+    if (legacy && row && typeof row === 'object') {
+      const {capacity,...sample} = row
+      if (!Number.isSafeInteger(capacity) || capacity < 1 || capacity > 30) throw new Error('Invalid legacy workstation')
+      row = sample
+    }
+    if (!validStation(row,Date.now())) throw new Error('Invalid presence file')
+    return row as Station
+  })
+  if (new Set(result.map(s=>s.id)).size !== result.length) throw new Error('Duplicate workstation identity')
+  return result
 }
 
 export async function syncPresence(gh: GhRunner, repositoryId: string, own?: Station) {
@@ -31,23 +50,26 @@ export async function syncPresence(gh: GhRunner, repositoryId: string, own?: Sta
     ref = data.createRef.ref
   }
   if (!ref?.id || !/^[a-f0-9]{40}$/.test(ref.target?.oid)) throw new Error('Presence branch unreadable')
-  const result = await query('query($repo:ID!,$expr:String!){node(id:$repo){... on Repository{object(expression:$expr){__typename ... on Blob{text isTruncated byteSize}}}}}', {repo:repositoryId,expr:ref.target.oid+':'+path})
-  const blob = result.node.object
-  let rows: Station[] = []
-  if (blob !== null) {
-    if (blob?.__typename !== 'Blob' || blob.isTruncated !== false || blob.byteSize > 8192) throw new Error('Presence file unreadable')
-    rows = JSON.parse(blob.text)
-    if (!Array.isArray(rows) || rows.length > 32 || !rows.every(row => validStation(row, Date.now())) ||
-      new Set(rows.map(row=>row.id)).size !== rows.length) throw new Error('Invalid presence file')
+  const fields = '{__typename ... on Blob{text isTruncated byteSize}}'
+  const result = await query('query($repo:ID!,$expr:String!,$legacy:String!){node(id:$repo){... on Repository{object(expression:$expr)'+fields+' legacy:object(expression:$legacy)'+fields+'}}}',
+    {repo:repositoryId,expr:ref.target.oid+':'+path,legacy:ref.target.oid+':'+legacyPath})
+  const older = samples(result.node.legacy,true)
+  let rows = samples(result.node.object,false)
+  function visible() {
+    const stations = new Map(older.map(s => [s.id,s]))
+    for (const row of rows) {
+      if ((stations.get(row.id)?.at ?? 0) <= row.at) stations.set(row.id,row)
+    }
+    return [...stations.values()]
   }
-  if (!own) return rows
+  if (!own) return visible()
   const previous = rows.find(row=>row.id === own.id)
-  if (previous && own.at - previous.at < presenceInterval) return rows
+  if (previous && own.at - previous.at < presenceInterval) return visible()
   rows = rows.filter(row => row.id !== own.id && own.at - row.at < 7 * 86400_000)
   if (rows.length >= 32) throw new Error('Presence file full')
   rows.push(own)
   const written = await query('mutation($ref:ID!,$oid:GitObjectID!,$content:Base64String!,$path:String!){createCommitOnBranch(input:{branch:{id:$ref},expectedHeadOid:$oid,message:{headline:"Update workstation presence [skip ci]"},fileChanges:{additions:[{path:$path,contents:$content}]}}){commit{oid}}}',
     {ref:ref.id,oid:ref.target.oid,path,content:Buffer.from(JSON.stringify(rows)).toString('base64')})
   if (!written.createCommitOnBranch?.commit?.oid) throw new Error('Presence update unconfirmed')
-  return rows
+  return visible()
 }

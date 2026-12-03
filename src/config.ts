@@ -3,19 +3,17 @@ import { TextDecoder } from 'node:util'
 import { githubRead } from './policy.ts'
 import { parseWorkflowLabels, type WorkflowLabels } from './labels.ts'
 import type { MergePolicy } from './merge'
-import type { RoleAgents, Role, Provider } from './metadata'
+import type { RoleAgents, Role } from './metadata'
 
 type GuardedQueue = Pick<MergePolicy,'checks'|'humanReviewers'>
 
 export interface TeamConfig {
   workflowLabels?: WorkflowLabels
   roleAgents?: RoleAgents
-  providerCaps?: Partial<Record<Provider,number>>
   guardedQueue?: GuardedQueue
   readyLabel: string
   requiredChecks: string[]
   sensitivePaths: string[]
-  maxConcurrency: number
   maxRemediations: number
   agent: 'codex' | 'claude'
 }
@@ -88,24 +86,17 @@ export function parseConfig(input: unknown): TeamConfig {
   const readyLabel = name(data.readyLabel === undefined ? 'ai:ready' : data.readyLabel, 'readyLabel', 50)
   const queue = data.guardedQueue === undefined ? undefined : queueConfig(data.guardedQueue,requiredChecks)
   const roleAgents: RoleAgents = {}
-  const providerCaps: Partial<Record<Provider,number>> = {}
   for (const [role,value] of Object.entries(data.roleAgents === undefined ? {} : object(data.roleAgents))) {
     if (!['implementation','review','remediation'].includes(role) || (value !== 'codex' && value !== 'claude')) invalid('roleAgents')
     roleAgents[role as Role] = value
   }
-  for (const [key,value] of Object.entries(data.providerCaps === undefined ? {} : object(data.providerCaps))) {
-    if (key !== 'codex' && key !== 'claude') invalid('providerCaps')
-    providerCaps[key] = integer(value,1,30,'providerCaps')
-  }
   return {
     ...(data.roleAgents !== undefined ? {roleAgents} : {}),
-    ...(data.providerCaps !== undefined ? {providerCaps} : {}),
     ...(queue ? {guardedQueue:queue} : {}),
     readyLabel,
     ...(data.workflowLabels===undefined ? {} : {workflowLabels:parseWorkflowLabels(data.workflowLabels,readyLabel)}),
     requiredChecks: queue ? queue.checks.map(c=>c.name) : requiredChecks,
     sensitivePaths,
-    maxConcurrency: integer(data.maxConcurrency === undefined ? 3 : data.maxConcurrency, 1, 30, 'maxConcurrency'),
     maxRemediations: integer(data.maxRemediations === undefined ? 3 : data.maxRemediations, 0, 3, 'maxRemediations'),
     agent
   }

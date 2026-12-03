@@ -18,6 +18,5 @@ test('role policy bounds issue preferences and priority ties use issue number', 
 test('rejects unsafe or ambiguous scoping and unsupported provider settings', () => {
   for (const line of ['Allowed paths: ../outside','Allowed paths: src/**','Allowed paths: src,',
     'Risk: high\nRisk: low','Agent preference: shell','Priority: 1']) assert.throws(()=>metadata(line))
-  for (const policy of [{roleAgents:{review:'shell'}},{roleAgents:{unknown:'codex'}},
-    {providerCaps:{codex:0}},{providerCaps:{claude:31}},{providerCaps:{unknown:3}}]) assert.throws(()=>parseConfig(policy))
+  for (const policy of [{roleAgents:{review:'shell'}},{roleAgents:{unknown:'codex'}}]) assert.throws(()=>parseConfig(policy))
 })

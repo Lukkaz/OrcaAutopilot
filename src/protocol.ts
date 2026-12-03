@@ -7,7 +7,6 @@ export type DashboardAction =
   | { type:'emergencyStop'; projectId?:string }
   | { type: 'setPresence'; enabled: boolean; repository: TaskRepository }
   | { type: 'setMode'; mode: AutomationMode }
-  | { type: 'setConcurrency'; maxConcurrency: number }
   | { type: 'task'; taskId: string; action: Exclude<TaskAction, 'approve'> }
   | { type: 'task'; taskId: string; action: 'approve'; expectedHead: string; repository: TaskRepository }
 
@@ -36,7 +35,8 @@ export interface DashboardTask {
   actions: TaskAction[]
 }
 
-export type Station = { id: string; at: number; assigned: number; capacity: number }
+export type Station = { id: string; at: number; assigned: number }
+export type { ProjectInventory } from './project-inventory'
 
 export interface DashboardSnapshot {
   presence?: { target: TaskRepository; enabled: boolean; status: 'waiting' | 'reported' | 'unavailable'; rows: Station[] }
@@ -53,7 +53,6 @@ export interface DashboardSnapshot {
   repositoryId: string | null
   onboarded: boolean
   mode: AutomationMode
-  maxConcurrency: number
   settingsEditable: boolean
   status: string
   readiness: { label: string; ready: boolean; detail: string }[]
@@ -67,6 +66,7 @@ export interface DashboardSnapshot {
 
 declare module 'orca' {
   interface PluginRequests {
+    'dashboard.inventory': { output: import('./project-inventory').ProjectInventory }
     'dashboard.studioReadiness': { input: TaskRepository; output: import('./studio').StudioReport }
     'dashboard.get': { output: DashboardSnapshot }
     'dashboard.previewIssue': { input: IssueSelection; output: IssuePreview }
@@ -77,6 +77,7 @@ declare module 'orca' {
     'dashboard.action': { input: DashboardAction; output: DashboardSnapshot }
   }
   interface PluginPanelEvents {
+    'dashboard.inventoryChanged': import('./project-inventory').ProjectInventory
     'dashboard.changed': DashboardSnapshot
   }
 }

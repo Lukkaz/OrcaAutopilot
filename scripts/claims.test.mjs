@@ -41,6 +41,13 @@ test('idle handoff releases exactly the explicitly fenced snapshot',()=>{
   assert.deepEqual(f.release().claim,{...prior,state:'released'})
   assert.equal(f.state.writes,1)
 })
+test('inspection reads old claim policy and release drops it while retaining ownership identity',()=>{
+  const f=fixture()
+  f.state.claim.maxConcurrency=1
+  assert.equal(f.inspect().claim.maxConcurrency,1)
+  assert.ok(!('maxConcurrency' in f.release().claim))
+  assert.equal(f.inspect().claim.execution,'run-3')
+})
 test('expiry never substitutes for fencing confirmation or matching ownership',()=>{
   for(const flag of ['--confirm-fenced','--execution','--generation','--expires','--head','--heartbeat']){
     const f=fixture()

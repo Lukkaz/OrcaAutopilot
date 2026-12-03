@@ -36,7 +36,7 @@ test('absent shared config offers a conservative preview and an unreadable label
       if (path.startsWith('labels/')) throw new Error('unavailable')
       return adapter.read<T>(repo,path)
     }})
-  assert.equal(parseConfig(JSON.parse(report.proposedConfig!)).maxConcurrency,1)
+  assert.ok(!('maxConcurrency' in JSON.parse(report.proposedConfig!)))
   assert.equal(report.findings.find(f=>f.label==='Plugin CI policy')?.status,'missing')
   assert.equal(report.findings.find(f=>f.label==='Issue intake')?.status,'unknown')
   const missing = await inspectStudio('acme/repo','repo1',{...adapter,read:async<T>(repo:string,path:string)=>{

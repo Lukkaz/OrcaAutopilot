@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.3
+
+- Added **All** to the Team dashboard. It lists the projects Orca exposes and shows observed workspace and agent counts, including sessions started outside Autopilot.
+- Removed configurable agent quotas and slot meters. The scheduler still verifies ownership, checks dependencies and defers work under memory pressure.
+
 ## 0.1.2
 
 - Added repository-scoped workstation presence and native agent inventory. Studio readiness checks display the current account, branch, ready label, CI configuration and visible GitHub rules.

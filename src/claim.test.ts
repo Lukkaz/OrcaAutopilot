@@ -1,5 +1,5 @@
 import { assert, test } from 'orca/testing'
-import { GitHub, type ClaimOwner } from './github'
+import { GitHub, acquisitionExcluded, type ClaimOwner } from './github'
 import { createHash } from 'node:crypto'
 
 function fixture() {
@@ -69,20 +69,35 @@ test('two clients reading one head cannot both acquire an issue',async () => {
   const race = await Promise.allSettled(['alice','bob'].map(id => f.client().acquire(7,{...owner(id),developer:id},60_000)))
   assert.equal(race.filter(r=>r.status==='fulfilled').length,1)
   const rejected = race.find(r=>r.status==='rejected')
-  assert.match(String(rejected?.reason),/expectedHeadOid conflict/)
+  assert.match(String(rejected?.reason),/Coordination head changed before acquisition/)
 })
-test('different issues share atomic repository capacity and expired active records retain slots',async()=>{
+test('more than 30 independent active claims use exact-head CAS and can retry unrelated contention',async()=>{
   const f=fixture(), client=f.client()
-  const acquire=(issue:number)=>client.acquire(issue,owner(String(issue)),60000,undefined,2)
-  const first=await acquire(1)
-  const race=await Promise.allSettled([acquire(2),acquire(3)])
+  const acquire=(issue:number)=>client.acquire(issue,owner(String(issue)),60000)
+  const race=await Promise.allSettled([acquire(1),acquire(2)])
   assert.equal(race.filter(r=>r.status==='fulfilled').length,1)
-  const last=race[0].status==='fulfilled'?3:2
-  f.advance()
-  await assert.rejects(acquire(last),/concurrency limit/)
-  const recovered=await client.acquire(1,owner('new'),60000,first,2)
-  await client.release(recovered)
-  assert.equal((await acquire(last)).issue,last)
+  assert.match(String(race.find(r=>r.status==='rejected')?.reason),/Coordination head changed/)
+  await acquire(race[0].status==='fulfilled'?2:1)
+  for(let issue=3;issue<=48;issue++) assert.equal((await acquire(issue)).issue,issue)
+  assert.ok(!('maxConcurrency' in (await client.readClaim(48))!))
+})
+test('historical ledger length does not limit new issue admission',async()=>{
+  const f=fixture(), client=f.client()
+  const original=await client.acquire(1,owner('first'),60000)
+  for(let issue=2;issue<=1025;issue++)
+    f.seed('claims/'+issue+'.json',JSON.stringify({...original,issue,state:'released'}))
+  assert.equal((await client.acquire(1026,owner('next'),60000)).issue,1026)
+})
+test('records the exact CAS before sending and never retries an unresolved generation',async()=>{
+  const f=fixture(), client=f.client()
+  const attempt={head:'',generation:0}
+  const original=await client.acquire(1,owner('first'),60000,undefined,async a=>{Object.assign(attempt,a)})
+  assert.equal(attempt.generation,1)
+  assert.match(attempt.head,/^[0-9a-f]{40}$/)
+  assert.equal(acquisitionExcluded(attempt,attempt.head,null,'first'),false)
+  assert.equal(acquisitionExcluded(attempt,'moved',original,'first'),false)
+  assert.equal(acquisitionExcluded(attempt,'moved',{...original,execution:'other'},'first'),true)
+  assert.equal(acquisitionExcluded(attempt,'moved',{...original,execution:'other',generation:2},'first'),false)
 })
 test('acquisition rejects incomplete, malformed, foreign or oversized legacy claims',async()=>{
   for (const kind of ['truncated','foreign','unknown','oversize','malformed']){
@@ -93,17 +108,19 @@ test('acquisition rejects incomplete, malformed, foreign or oversized legacy cla
     if(kind==='foreign') f.seed('claims/1.json',JSON.stringify({...original,repository:'other/repo'}))
     if(kind==='oversize') f.seed('claims/1.json','x'.repeat(16385))
     if(kind==='malformed') f.seed('claims/1.json','{')
-    await assert.rejects(client.acquire(2,owner('new'),60000,undefined,30))
+    await assert.rejects(client.acquire(2,owner('new'),60000))
     assert.equal(await client.readClaim(2),null)
   }
 })
-test('honors a stricter active run and counts records without a stored policy',async()=>{
+test('active legacy quotas survive until an upgraded owner renews or releases its exact claim',async()=>{
   const f=fixture(), client=f.client()
-  const claim=await client.acquire(1,owner('old'),60000,undefined,1)
-  await assert.rejects(client.acquire(2,owner('new'),60000,undefined,30),/concurrency limit/)
-  f.seed('claims/1.json',JSON.stringify({...claim,maxConcurrency:undefined}))
-  await assert.rejects(client.acquire(2,owner('new'),60000,undefined,1),/concurrency limit/)
-  assert.equal((await client.acquire(2,owner('new'),60000,undefined,2)).issue,2)
+  const claim=await client.acquire(1,owner('old'),60000)
+  f.seed('claims/1.json',JSON.stringify({...claim,maxConcurrency:1}))
+  await assert.rejects(client.acquire(2,owner('new'),60000),/older client/)
+  const renewed=await client.renew(claim,60000)
+  assert.equal(renewed.generation,claim.generation)
+  assert.ok(!('maxConcurrency' in renewed))
+  assert.equal((await client.acquire(2,owner('new'),60000)).issue,2)
 })
 test('expiry requires explicit recovery and old generations cannot renew or release',async () => {
   const f = fixture(), client = f.client()

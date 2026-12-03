@@ -1,9 +1,8 @@
 import { observe, workflowState, type WorkflowState } from './workflow'
-import { metadata, provider, taskOrder, type RoleAgents, type IssueMetadata, type Provider } from './metadata'
+import { metadata, taskOrder, type RoleAgents, type IssueMetadata, type Provider } from './metadata'
 
 export interface PipelineConfig {
   roleAgents?: RoleAgents
-  providerCaps?: Partial<Record<Provider,number>>
   id: string
   repository: string
   projectId: string
@@ -11,7 +10,6 @@ export interface PipelineConfig {
   base: string
   agent: string
   maxRemediations: number
-  concurrency?: number
   assisted?: boolean
   sensitivePaths?: string[]
   agentTimeoutMs?: number
@@ -62,7 +60,7 @@ export interface PipelineTask extends PipelineIssue {
   ciFailures?: string[]
 }
 export interface PipelineRun {
-  config: PipelineConfig
+  config: PipelineConfig & {concurrency?:number;providerCaps?:Partial<Record<Provider,number>>}
   status: 'running' | 'paused' | 'complete' | 'blocked'
   tasks: PipelineTask[]
 }
@@ -113,18 +111,11 @@ export function checkMergeConflict(state: string, mergeState: string) {
   if (state === 'OPEN' && mergeState === 'DIRTY') throw new MergeConflict('Merge conflict. Pause and reconcile the PR branch with its base manually, preserving linear history. Retry to inspect the resolved head and obtain fresh review.')
 }
 const settled = (phase: Phase) => ['complete', 'cancelled', 'blocked'].includes(phase)
-function occupiesSlot(t: PipelineTask) {
-  if (t.phase !== 'blocked') return !settled(t.phase) && t.phase !== 'queued'
-  const terminal = t.assignment?.role === 'author' ? t.author : t.reviewer
-  return !!(t.pending || (t.assignment && !t.completedTerminals?.some(e => e.id === terminal)))
-}
-
 function validate(config: PipelineConfig, issues: PipelineIssue[]) {
   if (!/^[a-zA-Z0-9-]{1,100}$/.test(config.id) || !config.projectId || !config.agent || !config.base ||
       !/^[\w.-]+\/[\w.-]+$/.test(config.repository) ||
       !Number.isSafeInteger(config.maxRemediations) || config.maxRemediations < 0 ||
-      (config.agentTimeoutMs !== undefined && (!Number.isSafeInteger(config.agentTimeoutMs) || config.agentTimeoutMs < 1)) ||
-      !Number.isSafeInteger(config.concurrency ?? 1) || (config.concurrency ?? 1) < 1)
+      (config.agentTimeoutMs !== undefined && (!Number.isSafeInteger(config.agentTimeoutMs) || config.agentTimeoutMs < 1)))
     throw new Error('Invalid pipeline configuration')
   const deps = new Map(issues.map(i => [i.number, i.dependsOn]))
   if (!issues.length || deps.size !== issues.length || issues.some(i =>
@@ -187,7 +178,19 @@ export class PipelineController {
     this.tail = result.catch(() => undefined)
     return result
   }
-  get() { return this.serialized(() => this.store.load()) }
+  private async loadRun() {
+    const run = await this.store.load()
+    if (run?.config && ('concurrency' in run.config || 'providerCaps' in run.config)) {
+      delete run.config.concurrency
+      delete run.config.providerCaps
+      if (run.status === 'blocked' && run.tasks.some(t => !t.paused && !settled(t.phase) &&
+          (t.phase !== 'queued' || t.dependsOn.every(n => run.tasks.some(d => d.number === n && d.phase === 'complete')))))
+        run.status = 'running'
+      await this.store.save(run)
+    }
+    return run
+  }
+  get() { return this.serialized(() => this.loadRun()) }
   start(config: PipelineConfig, issues: PipelineIssue[]) {
     return this.serialized(async () => {
       validate(config, issues)
@@ -202,7 +205,7 @@ export class PipelineController {
   }
   private edit(f: (run: PipelineRun) => void | Promise<void>) {
     return this.serialized(async () => {
-      const run = await this.store.load()
+      const run = await this.loadRun()
       if (!run) throw new Error('No pipeline run')
       await f(run)
       await this.store.save(run)
@@ -226,7 +229,7 @@ export class PipelineController {
       } else throw new Error('Action unavailable for this task')
     })
   }
-  tick(launchCapacity = Number.MAX_SAFE_INTEGER, heartbeatOnly = false) {
+  tick(heartbeatOnly = false) {
     return this.edit(async run => {
       if (run.status !== 'running') return
       for (const t of [...run.tasks].sort(taskOrder)) {
@@ -238,24 +241,9 @@ export class PipelineController {
           continue
         }
         if (t.phase === 'queued') {
-          const deps = run.tasks.filter(d => t.dependsOn.includes(d.number))
-          if (deps.some(d => d.phase !== 'complete')) continue
-          const active = run.tasks.filter(occupiesSlot)
-          if (active.length >= (run.config.concurrency ?? 1)) continue
+          if (!t.dependsOn.every(n => run.tasks.some(d => d.number === n && d.phase === 'complete'))) continue
         }
         const phase = t.phase
-        let waitForCapacity = false
-        if (phase === 'implement' || phase === 'review' || phase === 'remediate') {
-          const selected = provider(run.config,t,phase === 'implement' ? 'implementation' : phase === 'review' ? 'review' : 'remediation')
-          const live = run.tasks.filter(task => {
-            const terminal = task.assignment?.role === 'reviewer' ? task.reviewer : task.author
-            return task.phase === 'working' || task.phase === 'reviewing' ||
-              (task.phase === 'blocked' && !!task.assignment && !task.completedTerminals?.some(x => x.id === terminal))
-          })
-          const same = live.filter(task => provider(run.config,task,
-            task.assignment?.role === 'reviewer' || task.phase === 'reviewing' ? 'review' : task.attempts ? 'remediation' : 'implementation') === selected)
-          waitForCapacity = live.length >= launchCapacity || same.length >= (run.config.providerCaps?.[selected as Provider] ?? 2)
-        }
         const mutation = ['queued','implement','remediate','review','pull','merge','cleanup'].includes(phase)
         try {
           const result = await this.github.claim(run.config, t)
@@ -276,7 +264,7 @@ export class PipelineController {
           continue
         }
         this.checkpoint()
-        if (waitForCapacity || heartbeatOnly) continue
+        if (heartbeatOnly) continue
         if (mutation) {
           if (phase === 'queued') observe(t,'CLAIMED')
           t.pending = phase
@@ -303,7 +291,6 @@ export class PipelineController {
         await this.store.save(run)
       }
       if (run.tasks.every(t => t.phase === 'complete' || t.phase === 'cancelled')) run.status = 'complete'
-      else if (run.tasks.filter(t => t.phase === 'blocked' && occupiesSlot(t)).length >= (run.config.concurrency ?? 1)) run.status = 'blocked'
       else if (run.tasks.every(t => settled(t.phase) || (t.phase === 'queued' &&
         t.dependsOn.some(n => run.tasks.find(d => d.number === n)?.phase !== 'complete'))) &&
         run.tasks.some(t => t.phase === 'blocked' || t.phase === 'cancelled')) run.status = 'blocked'

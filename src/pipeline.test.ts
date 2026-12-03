@@ -8,16 +8,29 @@ const first = 'a'.repeat(40), second = 'b'.repeat(40)
 const config = {id: 'local-test', repository: 'owner/repo', projectId: 'p', base: 'main', agent: 'codex', maxRemediations: 1}
 const issue = {number: 1, title: 'Implement', dependsOn: []}
 
-test('capacity defers launches without blocking other roles or discarding the claim', async () => {
-  const f = fixture()
-  const controller = f.controller()
-  await controller.start({...config,concurrency:3,providerCaps:{codex:1}},[issue,{...issue,number:2}])
+test('resource pressure renews ownership without launching, then permits all eligible work', async () => {
+  const f=fixture(), controller=f.controller()
+  await controller.start(config,[issue,{...issue,number:2}])
   await controller.tick()
-  await controller.tick(0)
+  await controller.tick(true)
   assert.equal(f.events.filter(e=>e==='implement').length,0)
-  await controller.tick(3)
-  assert.equal(f.events.filter(e=>e==='implement').length,1)
-  assert.deepEqual((await controller.get())?.tasks.map(t=>t.phase),['working','implement'])
+  assert.equal(f.events.filter(e=>e==='claim1').length,2)
+  await controller.tick()
+  assert.deepEqual((await controller.get())?.tasks.map(t=>t.phase),['working','working'])
+})
+test('migration resumes independent tasks from an older full run without retrying blocked work', async () => {
+  const f=fixture(), controller=f.controller()
+  const run=await controller.start(config,[issue,{...issue,number:2},{...issue,number:3,dependsOn:[1]}])
+  Object.assign(run.config,{concurrency:1,providerCaps:{codex:1}})
+  run.status='blocked'
+  run.tasks[0].phase='blocked'
+  run.tasks[0].pending='implement'
+  await f.store.save(run)
+  await controller.tick()
+  const migrated=(await controller.get())!
+  assert.deepEqual(migrated.tasks.map(t=>t.phase),['blocked','implement','queued'])
+  assert.equal(migrated.tasks[0].pending,'implement')
+  assert.ok(!('concurrency' in migrated.config) && !('providerCaps' in migrated.config))
 })
 function fixture() {
   let saved: PipelineRun | null = null
@@ -112,24 +125,24 @@ test('dependency cycles cannot provision a workspace', async () => {
   assert.equal(await f.controller().get(), null)
 })
 
-test('30 simulated authors and 30 independent reviewers resume through verified merge and cleanup', async () => {
+test('48 simulated authors and 48 independent reviewers resume through verified merge and cleanup', async () => {
   const f = fixture()
-  const issues = Array.from({length:30},(_,i) => ({...issue,number:i+1}))
+  const issues = Array.from({length:48},(_,i) => ({...issue,number:i+1}))
   const head = (n: number) => n.toString(16).padStart(40,'0')
   const merged = new Set<number>()
   f.github.pull = async (_c,t) => ({number:100+t.number,url:'https://example.test/' + t.number,head:head(t.number)})
   f.github.inspect = async (_c,t) => ({head:head(t.number),merged:merged.has(t.number),checks:'passed'})
   f.github.merge = async (_c,t,expected) => {assert.equal(expected,head(t.number)); merged.add(t.number)}
-  await f.controller().start({...config,concurrency:30,providerCaps:{codex:30},assisted:false},issues)
+  await f.controller().start({...config,assisted:false},issues)
   const authors = await f.tick(2)
-  assert.equal(authors.tasks.filter(t => t.phase === 'working').length,30)
+  assert.equal(authors.tasks.filter(t => t.phase === 'working').length,48)
   const reviews = await f.tick(3)
-  assert.equal(new Set(reviews.tasks.flatMap(t => t.terminals)).size,60)
+  assert.equal(new Set(reviews.tasks.flatMap(t => t.terminals)).size,96)
   const result = await f.tick(5)
   assert.equal(result.status,'complete')
-  assert.equal(merged.size,30)
-  assert.equal(f.events.filter(e => e === 'cleanup').length,30)
-  assert.equal(f.events.filter(e => e === 'release').length,30)
+  assert.equal(merged.size,48)
+  assert.equal(f.events.filter(e => e === 'cleanup').length,48)
+  assert.equal(f.events.filter(e => e === 'release').length,48)
 })
 
 test('polls an enqueued head across restarts without repeat submission or premature cleanup', async () => {
@@ -245,7 +258,7 @@ test('external completion requires an exact released claim, a completed issue an
 test('cancelling a queued task during claim backpressure fences all future rechecks',async()=>{
   const f=fixture()
   let now=0,calls=0
-  f.github.claim=async()=>{ calls++; throw new RetryableRead('Wait for claim capacity','Repository concurrency limit reached',true) }
+  f.github.claim=async()=>{ calls++; throw new RetryableRead('Acquire issue #1','Coordination head changed before acquisition',true) }
   const c=new PipelineController(f.store,f.execution,f.github,{now:()=>now,random:()=>1})
   await c.start(config,[issue])
   await c.tick()
