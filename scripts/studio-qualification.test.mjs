@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { actor, compareRace, conflictReceipt, owns, title, verifyRaceCommit } from './studio-qualification.mjs'
@@ -32,6 +32,52 @@ const run = '20207b74-7aaf-4661-92c9-e3e987f3c6c8'
 const base = 'a'.repeat(40)
 const accepted = 'b'.repeat(40)
 const conflictMessage = 'The branch is at ' + accepted + ' but expected ' + base
+
+test('release retries only readbacks of its acknowledged commit parent', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'studio-release-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const owner = { installation: 'host', execution: 'run', branch: 'studio/run', developer: 'River' }
+  await writeFile(join(dir, run + '-27.json'), JSON.stringify(owner))
+  const now = Date.now()
+  const active = { ...owner, repository: repo.toLowerCase(), issue: 27, generation: 2,
+    claimedAt: now, heartbeatAt: now, expiresAt: now + 600000, state: 'active' }
+  const released = { ...active, state: 'released' }
+  const stale = { oid: base, claim: active }, visible = { oid: accepted, claim: released }
+  const other = 'e'.repeat(40)
+  async function check(observations, expectedError, mutationError) {
+    let writes = 0, reads = 0, snapshot
+    const request = async args => {
+      if (args.includes('user')) return JSON.stringify({ id: 17, login: owner.developer, type: 'User' })
+      if (args.includes('repos/' + repo + '/issues/27')) return JSON.stringify({ title: title(run, 'race'), state: 'open' })
+      if (args.some(v => v.startsWith('query=mutation'))) {
+        assert.ok(args.includes('oid=' + base))
+        assert.deepEqual(JSON.parse(Buffer.from(args.find(v => v.startsWith('content=')).slice(8), 'base64')), released)
+        writes++
+        if (mutationError) throw mutationError
+        return JSON.stringify({ data: { createCommitOnBranch: { commit: { oid: accepted } } } })
+      }
+      if (args.some(v => v.includes('defaultBranchRef'))) {
+        snapshot = writes ? observations[reads++] : stale
+        assert.ok(snapshot, 'Unexpected extra read')
+        return JSON.stringify({ data: { repository: { defaultBranchRef: { name: 'main' }, ref: { target: { oid: snapshot.oid } } } } })
+      }
+      assert.ok(args.includes('--include') && args.includes('expr=' + snapshot.oid + ':claims/27.json'))
+      const object = { text: JSON.stringify(snapshot.claim), isTruncated: false }
+      return 'HTTP/2 200 OK\r\nDate: ' + new Date(now).toUTCString() + '\r\n\r\n' + JSON.stringify({ data: { repository: { object } } })
+    }
+    const result = actor(['release', run, 'race', '27', dir], request)
+    if (expectedError) await assert.rejects(result, expectedError)
+    else assert.deepEqual(await result, released)
+    assert.equal(writes, 1)
+    assert.equal(reads, observations.length)
+  }
+  await check([stale, visible])
+  await check([stale, stale, stale, stale], /four reads still returned parent/)
+  await check([{ oid: other, claim: active }], /differs at head/)
+  await check([{ oid: accepted, claim: { ...released, execution: 'another' } }], /differs at head/)
+  await check([{ oid: base, claim: { ...active, heartbeatAt: now + 1 } }], /pre-write record/)
+  await check([], /delivery unknown/, new Error('delivery unknown'))
+})
 
 test('only a mutation-specific GitHub head mismatch supplies conflict evidence', () => {
   function output(message, path = 'createCommitOnBranch') {

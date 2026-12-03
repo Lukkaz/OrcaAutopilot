@@ -72,7 +72,7 @@ Studio compare $myReceipt $loserReceipt
 Studio release $run race $issue $state
 ```
 
-Run release after compare succeeds. The comparison checks the fixture, source revision and digest, barrier, expected head, distinct users and hostnames, winning commit, both verified claims and the losing mutation's GraphQL conflict. It reads the winning claim again from GitHub. The release command reads back the released record. Tell the loser to proceed only after seeing generation one and `state: released`. A timeout, missed barrier or mismatched receipt leaves the run inconclusive. Use recovery below before starting another run with a fresh issue.
+Run release after compare succeeds. The comparison checks the fixture, source revision and digest, barrier, expected head, distinct users and hostnames, both verified claims and the losing mutation's GraphQL conflict. It reads the winning GitHub commit, checks its parent and author account ID, and compares the claim file at that commit with the receipts. It also verifies the current active claim. The release command reads back the released record. Tell the loser to proceed only after seeing generation one and `state: released`. A timeout, missed barrier or mismatched receipt leaves the run inconclusive. Use recovery below before starting another run with a fresh issue.
 
 ## Loser takes over, winner checks stale operations
 
@@ -111,13 +111,15 @@ Record the issue URL, two race receipts, comparison, both releases, handoff and 
 
 `node scripts/studio-qualification.mjs local` uses live GitHub storage, separate processes and private temporary state directories on one computer. It labels the comparison as a same-machine simulation. It also acquires two more disposable issues while the first is active, then checks the generation-two handoff and stale owner. It reports the run and state paths to stderr and keeps them for recovery.
 
-On interruption, first stop both actors and confirm their processes have exited on their respective machines. If issue creation lost its response, find the UUID printed before the request in the fixture's issues, checking the exact title `[disposable studio qualification RUN] SLOT`. Each participant can list matching fixtures using the actual run UUID:
+After GitHub acknowledges a release commit, the runner reads the claim at the reported branch head. If that head is the mutation's exact parent and still contains the full pre-release record, the runner repeats the read after 250 ms, 750 ms and 1.5 seconds. Success requires a different head containing the exact released record. Four consecutive parent reads, unexpected claim contents, or an uncertain mutation response leave the release unconfirmed. The local run preserves that fixture for recovery and continues cleanup of the other issues. Use the printed run and state paths to reconcile it.
+
+On interruption, first confirm that both actors and their GitHub CLI requests have finished on their respective machines. If issue creation lost its response, find the UUID printed before the request in the fixture's issues, checking the exact title `[disposable studio qualification RUN] SLOT`. Each participant can list matching fixtures using the actual run UUID.
 
 ```powershell
 gh issue list -R github.com/Lukkaz/orcaautopilot-live-20261203 --state all --search "$run in:title" --json number,title,state,url
 ```
 
-For each **open** exact-title match, use its issue number and slot. Each operator runs the following from the source root for each of their state directories containing the corresponding owner file. A saved owner file is sufficient even when the claim or result file was never written. With a local run, inspect all four printed directories for each issue. Its slots are `race`, `second` and `third`.
+For each exact-title match, use its issue number and slot, including issues already closed during partial cleanup. Each operator runs the following from the source root for each of their state directories containing the corresponding owner file. A saved owner file is sufficient even when the claim or result file was never written. With a local run, inspect all four printed directories for each issue. Its slots are `race`, `second` and `third`.
 
 ```powershell
 $slot = Read-Host 'Fixture slot'

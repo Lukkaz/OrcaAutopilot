@@ -39,18 +39,22 @@ async function participant() {
     revision: revision.stdout.trim(), sourceDigest: hash.digest('hex') }
 }
 
+function headConflict(message, expected) {
+  if (typeof message !== 'string' || message.match(/\bexpected\b[^\n]{0,100}?\b([0-9a-f]{40})\b/i)?.[1] !== expected) return
+  const heads = [...new Set(message.match(/\b[0-9a-f]{40}\b/g) ?? [])]
+  if (heads.length === 2) return { actual: heads.find(head => head !== expected), message }
+  if (heads.length === 1 && /expected branch to point to/i.test(message)) return { message }
+}
+
 // gh api emits GraphQL errors on stdout. A network failure followed by someone
 // else's successful claim is inconclusive: require GitHub's own conflict message.
 export function conflictReceipt(output, expected) {
   let response
   try { response = JSON.parse(output) } catch { return }
   for (const error of response?.errors ?? []) {
-    const message = error.message
-    if (error.path?.at(-1) !== 'createCommitOnBranch' || typeof message !== 'string' || !/expected/i.test(message)) continue
-    const heads = [...new Set(message.match(/\b[0-9a-f]{40}\b/g) ?? [])]
-    if (heads.includes(expected) && (heads.length === 2 || (heads.length === 1 && /expected branch to point to/i.test(message)))) {
-      return heads.length === 2 ? { actual: heads.find(head => head !== expected), message } : { message }
-    }
+    if (error.path?.at(-1) !== 'createCommitOnBranch') continue
+    const conflict = headConflict(error.message, expected)
+    if (conflict) return conflict
   }
 }
 
@@ -94,7 +98,7 @@ export function compareRace(first, second, simulation = false) {
   assert.match(winner.commit, gitOid)
   assert.notEqual(winner.commit, winner.oid)
   if (loser.conflict.actual) assert.equal(loser.conflict.actual, winner.commit)
-  assert.deepEqual(conflictReceipt(JSON.stringify({ errors: [{ path: ['createCommitOnBranch'], message: loser.conflict.message }] }), loser.oid), loser.conflict)
+  assert.deepEqual(headConflict(loser.conflict.message, loser.oid), loser.conflict)
   assert.ok(owns(winner.claim, winner.owner))
   for (const receipt of receipts) assert.deepEqual(receipt.verified, winner.claim)
   return { mode: simulation ? 'same-machine simulation' : 'two-operator race', winner: winner.user, loser: loser.user,
@@ -146,12 +150,13 @@ async function close(run, slot, number) {
   assert.ok((await client.readClaim(+number))?.state !== 'active', 'Release the active owner first')
   if (issue.state === 'open') await gh(['issue','close',String(number),'-R',ghRepo])
   assert.equal((await checkIssue(run, slot, number, true)).state, 'closed')
+  assert.ok((await client.readClaim(+number))?.state !== 'active', 'Fixture closed with an active claim; release its owner')
   return { run, slot, issue: +number, closed: true }
 }
 
 export async function actor([action, run, slot, number, state, extra], request = gh, identify = participant) {
   const at = action === 'acquire' ? extra : undefined
-  await checkIssue(run, slot, number, false, request)
+  await checkIssue(run, slot, number, action === 'release', request)
   const issue = +number
   const file = join(state, run + '-' + issue + '.json')
   let oid
@@ -219,8 +224,19 @@ export async function actor([action, run, slot, number, state, extra], request =
     const current = await adapter.readClaim(issue)
     if (owns(current, owner)) {
       const released = await adapter.release(current)
-      assert.deepEqual(await adapter.readClaim(issue), released)
-      return released
+      assert.match(commit, gitOid)
+      assert.notEqual(commit, oid, 'Release mutation returned its own parent')
+      // Acknowledged expected-head mutation: only its exact parent is known stale.
+      for (const pause of [0, 250, 750, 1500]) {
+        if (pause) await delay(pause)
+        const snapshot = await adapter.claimSnapshot(issue)
+        if (snapshot.oid !== oid) {
+          assert.deepEqual(snapshot.claim, released, 'Release readback differs at head ' + snapshot.oid)
+          return released
+        }
+        assert.deepEqual(snapshot.claim, current, 'Release parent no longer matches the pre-write record')
+      }
+      throw new Error('Release of issue ' + issue + ' acknowledged at ' + commit + '; four reads still returned parent ' + oid)
     }
     return { owned: false }
   }
@@ -245,6 +261,7 @@ async function local() {
   const run = randomUUID()
   const state = await Promise.all(Array.from({ length: 4 }, () => mkdtemp(join(tmpdir(), 'studio-'))))
   const issues = new Map()
+  let raceReleaseUnconfirmed = false
   console.error(JSON.stringify({ mode: 'same-machine simulation', run, state }))
   async function child(action, slot, index, at) {
     const args = [script, action, run, slot, String(issues.get(slot)), state[index]]
@@ -262,7 +279,9 @@ async function local() {
     console.log(JSON.stringify({ race, comparison }))
     assert.ok((await child('acquire','second',2)).claim)
     assert.ok((await child('acquire','third',3)).claim)
+    raceReleaseUnconfirmed = true
     assert.equal((await child('release','race',winner)).state, 'released')
+    raceReleaseUnconfirmed = false
     const handoff = (await child('handoff','race',2)).claim
     assert.equal(handoff.generation, race[winner].claim.generation + 1)
     assert.ok((await child('stale','race',winner)).staleRejected)
@@ -271,13 +290,18 @@ async function local() {
   } finally {
     const errors = []
     for (const [slot, issue] of issues) {
-      try {
-        for (const dir of state) {
-          try { await readFile(join(dir, run + '-' + issue + '.json')) } catch (err) { if (err.code === 'ENOENT') continue; throw err }
-          await actor(['release', run, slot, String(issue), dir])
+      // The failed child may have delivered the release. Preserve its state for recovery.
+      if (slot === 'race' && raceReleaseUnconfirmed) continue
+      const errorsBeforeRelease = errors.length
+      for (const dir of state) {
+        try { await readFile(join(dir, run + '-' + issue + '.json')) } catch (err) {
+          if (err.code !== 'ENOENT') errors.push(err)
+          continue
         }
-        await close(run, slot, issue)
-      } catch (err) { errors.push(err) }
+        try { await actor(['release', run, slot, String(issue), dir]) } catch (err) { errors.push(err); break }
+      }
+      if (errors.length > errorsBeforeRelease) continue
+      try { await close(run, slot, issue) } catch (err) { errors.push(err) }
     }
     if (errors.length) throw new AggregateError(errors, 'Cleanup needs attention: ' + errors.map(e => e.message).join(', '))
   }
