@@ -3,7 +3,9 @@ import type { PipelineExecution, PipelineTask, ReviewFinding } from './pipeline'
 import { checkPaths } from './policy'
 import { provider, metadata } from './metadata'
 import { execFile } from 'node:child_process'
-import { lstat, readFile, writeFile } from 'node:fs/promises'
+import { lstat, open, readFile, writeFile } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { parseEffortReport } from './effort'
 import { env } from 'node:process'
 import { orcaExecutable } from './local-orca'
 import { basename, join, resolve } from 'node:path'
@@ -195,6 +197,17 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
     if (!/^[a-f0-9-]{36}$/.test(id)) throw new Error('Invalid assignment identity')
     return join(await run('git', ['rev-parse', '--absolute-git-dir'], path), 'autopilot-' + id + '.json')
   }
+  async function assignedWorkspace(t:PipelineTask, a:NonNullable<PipelineTask['assignment']>) {
+    const review = t.reviewWorkspaces?.at(-1)
+    const terminal = a.role === 'author' ? t.author : t.reviewer
+    if (!terminal || (a.role === 'author' ? a.workspace !== t.workspace :
+      review?.workspace !== a.workspace || review?.terminal !== terminal || review?.head !== t.head || a.workspace === t.workspace))
+      throw new Error('Assignment workspace or terminal mismatch')
+    const w = await lookup(a.workspace)
+    const branch = a.role === 'author' ? t.localBranch ?? t.branch : review?.branch
+    if (branchName(w.branch) !== branch) throw new Error('Agent worktree identity changed')
+    return {w, terminal, branch}
+  }
   async function recoverReview(c:Parameters<PipelineExecution['launch']>[0],t:PipelineTask) {
     const intent = t.reviewIntent
     if (!t.head || !t.branch || intent?.launching || (intent && intent.head !== t.head)) throw new Error('Review launch outcome or head is uncertain')
@@ -323,9 +336,16 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
       const startHead = await head(w.path,localBranch)
       const assignmentRole = role === 'review' ? 'reviewer' : 'author'
       const file = await receipt(w.path,id)
-      prompt += ' As your final action, write a JSON completion receipt to ' + JSON.stringify(file) +
+      const finish = ' As your final action, write a JSON completion receipt to ' + JSON.stringify(file) +
         '. Include assignment=' + JSON.stringify(id) + ', role=' + JSON.stringify(assignmentRole) +
         ', completed=true, head (full final Git SHA), and detail (summary and test evidence). Then finish the turn.'
+      const previousPrompt = prompt + finish
+      prompt += ' After inspecting the task, estimate the relative effort of its steps, including your own validation.' +
+        ' For this assignment only, write a private UTF-8 JSON estimate to ' + JSON.stringify(file.replace(/\.json$/,'.effort.json')) +
+        ' with exactly these fields: version=1, assignment=' + JSON.stringify(id) + ', completedUnits and remainingUnits.' +
+        ' Use nonnegative integer units of the same size throughout (up to 1000000 per field). Weight steps by expected work.' +
+        ' Count only work you already performed as completed. Update this file when you complete a meaningful step or discover a change in scope.' +
+        ' Omit the estimate until you can justify it. The estimate is informational and separate from your completion receipt.' + finish
       t.assignment = {id, role:assignmentRole, startHead, workspace:w.id, startedAt:Date.now(), deadline:Date.now() + (c.agentTimeoutMs ?? 2 * 60 * 60_000)}
       const assignmentFile = file.replace(/\.json$/, '.txt')
       checkStop()
@@ -334,7 +354,8 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
         const info = await lstat(assignmentFile)
-        if (!info.isFile() || info.size !== Buffer.byteLength(prompt) || await readFile(assignmentFile,'utf8') !== prompt)
+        if (!info.isFile() || (info.size !== Buffer.byteLength(prompt) && info.size !== Buffer.byteLength(previousPrompt)) ||
+            ![prompt, previousPrompt].includes(await readFile(assignmentFile,'utf8')))
           throw new Error('Existing assignment file differs. Inspect the review workspace before retrying.')
       }
       const pointer = 'Read and follow ' + basename(assignmentFile) + ' in the directory printed by git rev-parse --absolute-git-dir.'
@@ -349,6 +370,32 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
 
       if (reviewWorkspace) reviewWorkspace.terminal = terminalId
       return terminalId
+    },
+    async readEffort(c,t) {
+      const a = t.assignment
+      if (!a || !a.startedAt || Date.now() >= a.deadline) return
+      try {
+        const {w} = await assignedWorkspace(t,a)
+        if (w.projectId !== c.projectId || (a.role === 'reviewer' && a.startHead !== t.head)) return
+        const path = (await receipt(w.path,a.id)).replace(/\.json$/,'.effort.json')
+        const before = await lstat(path, {bigint:true})
+        if (!before.isFile() || before.nlink !== 1n || before.size === 0n || before.size > 1024n) return
+        const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
+        try {
+          const opened = await handle.stat({bigint:true})
+          if (!opened.isFile() || opened.nlink !== 1n || opened.dev !== before.dev || opened.ino !== before.ino ||
+              opened.size !== before.size || opened.mtimeNs !== before.mtimeNs) return
+          const observedAt = Number(opened.mtimeMs)
+          if (observedAt < a.startedAt - 1000 || observedAt > Date.now() + 1000) return
+          const buffer = Buffer.alloc(Number(opened.size) + 1)
+          const {bytesRead} = await handle.read(buffer,0,buffer.length,0)
+          const after = await lstat(path, {bigint:true})
+          if (bytesRead !== Number(opened.size) || !after.isFile() || after.nlink !== 1n || after.dev !== opened.dev ||
+              after.ino !== opened.ino || after.size !== opened.size || after.ctimeNs !== opened.ctimeNs) return
+          const data = JSON.parse(buffer.toString('utf8',0,bytesRead).replace(/^\uFEFF/,''))
+          return parseEffortReport(data,a.id,observedAt)
+        } finally { await handle.close() }
+      } catch { return undefined } // Partial or inaccessible telemetry is an unknown estimate.
     },
     async stopTerminal(t,workspace,terminal) {
       const receipt = t.nativeLaunches?.find(l => l.terminal === terminal)
@@ -367,14 +414,7 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
       const a = t.assignment
       if (!a || a.role !== role) throw new Error('Missing assignment evidence; reconcile this agent')
       if (Date.now() >= a.deadline) return {state:'failed',detail:'Agent assignment timed out; reconcile the running agent'}
-      const review = t.reviewWorkspaces?.at(-1)
-      const terminal = role === 'author' ? t.author : t.reviewer
-      if (!terminal || (role === 'author' ? a.workspace !== t.workspace :
-        review?.workspace !== a.workspace || review?.terminal !== terminal || review?.head !== t.head || a.workspace === t.workspace))
-        throw new Error('Assignment workspace or terminal mismatch')
-      const w = await lookup(a.workspace)
-      const branch = role === 'author' ? t.localBranch ?? t.branch : review?.branch
-      if (branchName(w.branch) !== branch) throw new Error('Agent worktree identity changed')
+      const {w,terminal,branch} = await assignedWorkspace(t,a)
       const {agents} = await host.call('agents.list', {workspaceId: w.id})
       const agent = agents.find(a => a.terminalId === terminal)
       const starting = a.startedAt !== undefined && Date.now() - a.startedAt < 90_000

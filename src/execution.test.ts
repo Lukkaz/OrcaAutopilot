@@ -1,7 +1,7 @@
 import { assert, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { link, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { completion, createdBranch, createExecution, nativeLaunchReceipt, pushCommit, verifySetupPane } from './execution'
@@ -195,7 +195,54 @@ test('launch passes a short pointer to the full assignment in worktree metadata'
     const instructions = await readFile(join(git(workspace.path,'rev-parse','--absolute-git-dir'),name),'utf8')
     assert.match(instructions,/completion receipt/)
     assert.match(instructions,/completed=true/)
+    assert.match(instructions,/\.effort\.json/)
+    assert.match(instructions,/remainingUnits/)
   }
+}))
+test('samples the live author estimate privately and leaves completion gated by a separate receipt', () => localReview(async f => {
+  const read = () => f.execution.readEffort!(f.config,f.task)
+  await f.execution.launch(f.config,f.task,'implement')
+  const a = f.task.assignment!
+  const dir = git(f.workspaces[0].path,'rev-parse','--absolute-git-dir')
+  const file = join(dir,'autopilot-' + a.id + '.effort.json')
+  const report = {version:1, assignment:a.id, completedUnits:3, remainingUnits:2}
+  assert.equal(await read(),undefined)
+  await writeFile(file,JSON.stringify(report))
+  const estimate = await read()
+  assert.equal(estimate?.percentRemaining,40)
+  assert.ok(estimate!.observedAt >= a.startedAt! - 1000)
+  assert.equal(await f.execution.readEffort!({...f.config,projectId:'other'},f.task),undefined)
+  await writeFile(file,'\uFEFF' + JSON.stringify({...report,remainingUnits:0}))
+  assert.equal((await read())?.percentRemaining,0)
+  assert.equal((await f.execution.poll(f.task,'author')).state,'waiting')
+  await writeFile(file,'{')
+  assert.equal(await read(),undefined)
+  await writeFile(file,' '.repeat(1024) + JSON.stringify(report))
+  assert.equal(await read(),undefined)
+  await writeFile(file,JSON.stringify(report))
+  await utimes(file,new Date(),new Date(a.startedAt! - 5000))
+  assert.equal(await read(),undefined)
+  await utimes(file,new Date(),new Date(Date.now()+60000))
+  assert.equal(await read(),undefined)
+  await writeFile(file,JSON.stringify(report))
+  await link(file,join(dir,'other-file'))
+  assert.equal(await read(),undefined)
+  await f.execution.launch(f.config,f.task,'remediate')
+  assert.notEqual(f.task.assignment!.id,a.id)
+  assert.equal(await read(),undefined)
+}))
+test('reads reviewer estimates only from its independently bound exact-head worktree', () => localReview(async f => {
+  await f.launch()
+  const a = f.task.assignment!
+  const write = async (index:number) => writeFile(join(git(f.workspaces[index].path,'rev-parse','--absolute-git-dir'),
+    'autopilot-' + a.id + '.effort.json'),JSON.stringify({version:1, assignment:a.id, completedUnits:1, remainingUnits:3}))
+  const read = () => f.execution.readEffort!(f.config,f.task)
+  await write(0)
+  assert.equal(await read(),undefined)
+  await write(1)
+  assert.equal((await read())?.percentRemaining,75)
+  f.task.head = 'b'.repeat(40)
+  assert.equal(await read(),undefined)
 }))
 test('waiting author requires a completed matching receipt and committed descendant before publication', () => localReview(async f => {
   await f.execution.launch(f.config,f.task,'implement')
