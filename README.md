@@ -26,7 +26,7 @@ The Windows fixture exercised real Codex authoring, independent review, failed C
 
 For a two-developer acceptance run, use the same plugin revision on both computers. Sign in separately, connect the disposable repository, then run the [two-operator qualification](docs/STUDIO-QUALIFICATION.md). It records the competing claim results, handoff and stale-owner checks.
 
-The project field shows the current selection. Use its chevron to browse with **All** first, or type directly in the same field to filter by any part of a name. Click a result or press Enter for the first match. Closing the list cancels the search. A running coordinator stays on its project. The [adversarial review](docs/ADVERSARIAL-REVIEW.md) records the fixes and the boundary between the live fixture and the two-developer acceptance test.
+Click anywhere on the project dropdown to see **All** and the alphabetical list. Pick a project, or start typing its name and press Enter on the highlighted match. Choose **Search all projects…** to find words anywhere in a name, in any order. A running coordinator stays on its project while you browse. [Studio review and verification](docs/ADVERSARIAL-REVIEW.md)
 
 ### Reading an agent's progress
 

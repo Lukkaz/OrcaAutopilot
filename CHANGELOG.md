@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.8
+
+- Click anywhere on the project dropdown to open its alphabetical list. Type the start of a name to highlight a project, then press Enter. **Search all projects…** also finds partial names and words in any order across the full directory.
+
 ## 0.1.7
 
 - Combined project search and selection in one editable field. Type to filter or use its chevron to browse. Picking a project closes the list and shows the selection in the same field.

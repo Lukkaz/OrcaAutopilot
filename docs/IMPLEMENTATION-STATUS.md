@@ -1,5 +1,9 @@
 # Implementation status
 
+## Click-to-open project dropdown in 0.1.8
+
+The dashboard uses Orca’s native project dropdown. Opening it shows the alphabetical choices immediately. A separate command inside the menu searches the entire observed directory by partial name. On Windows with Orca 1.4.287, `npm run verify` passed 203 plugin tests, 17 script tests, three panel render checks and TypeScript. A 500-project fixture selected a project beyond the native menu limit and retained it as the displayed selection. [Desktop verification and change](https://github.com/Lukkaz/OrcaAutopilot/issues/6)
+
 ## Single project picker in 0.1.7
 
 Orca Desktop 1.4.287 on Windows installed candidate `559f9c7` from the private Git source. The native accessibility tree showed one editable project field with a disclosure button. Opening it listed **All** first. Typing `autopilot` in the field narrowed the list to two projects. Selecting the disposable repository closed the list and opened its project dashboard.
