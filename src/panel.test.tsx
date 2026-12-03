@@ -1,5 +1,5 @@
 import { assert, mockHost, mount, test } from 'orca/testing'
-import type { DashboardAction, DashboardSnapshot, ProjectInventory } from './protocol'
+import type { DashboardAction, DashboardSnapshot, DashboardTask, OverviewProject, ProjectInventory } from './protocol'
 import * as panel from './panel'
 
 const local = {id:'one', name:'Example', kind:'git' as const, local:true, hidden:false, workspaces:3, working:2, waiting:1, partial:false}
@@ -9,6 +9,79 @@ const fresh: DashboardSnapshot = {
   onboarded: false, mode: 'observe', settingsEditable: false, status: 'Idle', readiness: [], permissions: [],
   modes: [], controls: [], tasks: [], activity: [], audit: []
 }
+
+test('a newer peer handoff replaces cached stages while verified local controls stay bound to their tasks',async()=>{
+  const old:DashboardTask={id:'old-local',journal:true,issue:'#1',title:'Former author',stage:'active',state:'IMPLEMENTING',
+    workspace:'old-workspace',actions:['pause'],validation:'Old claim',activity:[],retries:0,dependencies:[]}
+  const localTask:DashboardTask={...old,id:'current-local',issue:'#2',title:'Local cleanup',stage:'blocked',state:'BLOCKED',actions:['retry']}
+  const {journal,workspace,...observed}=old
+  const data:DashboardSnapshot={...fresh,revision:40,discoveryAt:10,onboarded:true,mode:'assisted',settingsEditable:true,modes:['assisted','observe'],
+    observedRepository:'team/repo',issueRepository:{projectId:'one',fullName:'team/repo',nodeId:'repo'},canOpenWorkspace:true,
+    tasks:[old,localTask,{...observed,id:'ready',issue:'#3',title:'Removed from queue',actions:[]}]}
+  const peer:DashboardTask={...observed,id:'shared-1',title:'New peer reviewer',stage:'review',state:'REVIEWING',actions:[]}
+  const shared:OverviewProject={projectId:'one',repository:'team/repo',tasks:[peer,{...localTask,actions:[]}],
+    claims:[],stations:[],sources:{tasks:'current',claims:'current',stations:'current'}}
+  let observedAt=30
+  const actions:DashboardAction[]=[]
+  const view=await mount(panel,{host:mockHost({requests:{
+    'dashboard.inventory':()=>inventory,'dashboard.get':()=>data,
+    'dashboard.overview':()=>({observedAt,partial:false,projects:[shared]}),
+    'dashboard.action':action=>{actions.push(action);return data}
+  }})})
+  assert.ok(view.find({text:'New peer reviewer'}))
+  assert.equal(view.find({text:'Former author'}),null)
+  await view.select({label:'Orca project'},'project:one')
+  assert.equal(view.find({text:'Removed from queue'}),null)
+  assert.ok(view.find({text:'New peer reviewer'}))
+  await view.press({label:'Inspect #1'})
+  assert.equal(view.find({text:'Pause'}),null)
+  assert.equal(view.find({text:'Open workspace'}),null)
+  await view.press({label:'Inspect #2'})
+  await view.press({text:'Retry'})
+  await view.press({text:'Settings'})
+  await view.select({label:'Automation mode'},'observe')
+  assert.deepEqual(actions,[{type:'task',taskId:'current-local',action:'retry'},{type:'setMode',mode:'observe'}])
+  observedAt=50
+  shared.tasks[1]={...localTask,head:'f'.repeat(40),actions:[]}
+  await view.press({label:'Refresh'})
+  assert.equal(view.find({text:'Retry'}),null)
+  assert.deepEqual(view.errors,[])
+  await view.unmount()
+})
+
+test('origin replacement removes the previous repository from All and the selected project',async()=>{
+  const task:DashboardTask={id:'shared-4',issue:'#4',title:'Previous origin task',stage:'review',state:'REVIEWING',
+    actions:[],activity:[],dependencies:[],validation:'',retries:0}
+  const data:DashboardSnapshot={...fresh,revision:10,discoveryAt:5,observedRepository:'team/old',onboarded:true}
+  let source={repository:'team/old',observedAt:8,task}
+  const view=await mount(panel,{host:mockHost({requests:{
+    'dashboard.inventory':()=>inventory,'dashboard.get':()=>data,'dashboard.overview':()=>({
+      observedAt:source.observedAt,partial:false,projects:[{projectId:'one',repository:source.repository,tasks:[source.task],claims:[],stations:[],
+        sources:{tasks:'current',claims:'current',stations:'current'}}]})
+  }})})
+  assert.ok(view.find({text:'Previous origin task'}))
+  await view.post('dashboard.changed',{...fresh,revision:20})
+  assert.equal(view.find({text:'Previous origin task'}),null)
+  await view.select({label:'Orca project'},'project:one')
+  assert.equal(view.find({text:'Previous origin task'}),null)
+  await view.post('dashboard.changed',{...data,revision:30,observedRepository:'team/new',
+    tasks:[{...task,id:'new-5',issue:'#5',title:'Replacement origin task'}]})
+  assert.equal(view.find({text:'Previous origin task'}),null)
+  assert.ok(view.find({text:'Replacement origin task'}))
+  assert.ok(view.find({text:'1+'}))
+  await view.select({label:'Orca project'},'all')
+  assert.equal(view.find({text:'Previous origin task'}),null)
+  assert.ok(view.find({text:'Replacement origin task'}))
+  source={repository:'team/latest',observedAt:40,task:{...task,title:'Newly verified origin'}}
+  await view.press({label:'Refresh'})
+  assert.equal(view.find({text:'Replacement origin task'}),null)
+  assert.ok(view.find({text:'Newly verified origin'}))
+  await view.select({label:'Orca project'},'project:one')
+  assert.equal(view.find({text:'Settings'}),null)
+  assert.ok(view.find({text:'Newly verified origin'}))
+  assert.deepEqual(view.errors,[])
+  await view.unmount()
+})
 
 test('project autocomplete sorts the inventory and searches without changing the active view', async () => {
   const projects = [
@@ -262,7 +335,7 @@ test('locked coordinator leaves other projects inspectable and All targets emerg
   const secondary = {...local,id:'two',name:'Other repository',workspaces:7}
   const remote = {...local,id:'remote',name:'Remote folder',kind:'folder' as const,local:false,hidden:true}
   const actions:DashboardAction[]=[]
-  const running:DashboardSnapshot={...fresh,status:'Running',controls:['emergencyStop'],repositoryId:'one'}
+  const running:DashboardSnapshot={...fresh,status:'Running',controls:['emergencyStop'],repositoryId:'one',resources:{assigned:7}}
   const view=await mount(panel,{host:mockHost({requests:{
     'dashboard.inventory':()=>({partial:false,projects:[local,secondary,remote]}),'dashboard.overview':()=>({observedAt:1,partial:false,projects:[]}), 'dashboard.get':()=>running,
     'dashboard.action':action=>{actions.push(action);return {...running,revision:2,status:'Stopped',controls:[]}}
@@ -270,6 +343,7 @@ test('locked coordinator leaves other projects inspectable and All targets emerg
   await view.select({label:'Orca project'},'project:two')
   assert.ok(view.find({text:'Read-only project view.'}))
   assert.ok(view.find({text:'7'}))
+  assert.equal(view.find({text:'7 Autopilot roles assigned'}),null)
   assert.equal(view.find({text:'Settings'}),null)
   await view.select({label:'Orca project'},'project:remote')
   assert.ok(view.find({text:/Folder.*Remote.*Hidden/}))
@@ -321,7 +395,7 @@ test('All combines owned issues with unlinked native sessions before onboarding'
     local:true,terminalId:'terminal',title:'Edit documentation'}
   const view=await mount(panel,{host:mockHost({requests:{
     'dashboard.inventory':()=>({...inventory,nativeSessions:[session,{...session,workspaceId:'linked',title:'Duplicate session'}]}),
-    'dashboard.get':()=>fresh,
+    'dashboard.get':()=>({...fresh,repositoryId:null}),
     'dashboard.overview':()=>({observedAt:1,partial:false,projects:[{projectId:'one',repository:'team/repo',
       policy:{branchProtection:'enabled',base:'main',mode:'assisted'},tasks:[dashboardTask],stations:[],claims:[{issue:1,developer:'Pat',installation:'stationA',execution:'x',heartbeatAt:5,expiresAt:Date.now()+60000}],
       sources:{tasks:'current',stations:'current',claims:'current'}}]})

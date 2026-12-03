@@ -18,6 +18,7 @@ export type NewIssue = { repository: TaskRepository; title: string; body: string
 export type Ownership = { issue: number; installation: string; developer: string; execution: string; heartbeatAt: number; expiresAt: number }
 
 export interface DashboardTask {
+  journal?: true
   role?: 'author' | 'reviewer'
   id: string
   title: string
@@ -51,6 +52,8 @@ export interface Overview { observedAt: number; partial: boolean; projects: Over
 export type { ProjectInventory } from './project-inventory'
 
 export interface DashboardSnapshot {
+  observedRepository?: string
+  discoveryAt?: number
   presence?: { target: TaskRepository; enabled: boolean; status: 'waiting' | 'reported' | 'unavailable'; rows: Station[] }
   ledger?: { status: 'current' | 'stale' | 'unknown' | 'partial'; observedAt?: number; claims: Ownership[] }
   resources?: { memoryPercent?: number; cliAgents?: string[]; assigned: number; preferredAgent?: string; roleAgents?: Partial<Record<'implementation' | 'review' | 'remediation', 'codex' | 'claude'>> }

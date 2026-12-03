@@ -200,6 +200,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     return tasks
   }
   async function discover(repo: string, onboarded: boolean) {
+    const observedAt = Date.now()
     const gh = adapters.github(repo)
     const info = await gh.inspect()
     if (info.repo.nameWithOwner.toLowerCase() !== repo || !info.viewer) throw new Error('GitHub identity could not be verified against origin.')
@@ -211,7 +212,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     ])
     const ledger = team?.[0].status==='fulfilled' ? team[0].value : undefined
     const progress = team?.[1].status==='fulfilled' ? team[1].value : undefined
-    return { info, readyLabel, guardedQueue, requiredChecks, preferredAgent, roleAgents, tasks, nodeId, ledger, cliAgents, progress }
+    return { observedAt, info, readyLabel, guardedQueue, requiredChecks, preferredAgent, roleAgents, tasks, nodeId, ledger, cliAgents, progress }
   }
   type Discovery = {
     key: string; retryAt: number; failures: number; checkedAt?: number; error?: string
@@ -240,13 +241,14 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       const repo = await adapters.origin(project.path)
       check('GitHub origin', true, repo)
       view.onboarded = s.consent === repo
+      if (view.onboarded && repo.length<=160) view.observedRepository = repo
       if (view.onboarded && ['Running','Paused','Blocked'].includes(s.status)) view.controls.push('emergencyStop')
       if (view.onboarded && s.status === 'Running') view.controls.push('pause')
       const journal = view.onboarded ? await adapters.engine(orca, s.project, repo).tasks({readOnly:true}).catch(error=>{
         check('Local tasks',false,message(error))
         return undefined
       }) : []
-      const tracked = journal ?? []
+      const tracked = (journal ?? []).map(task=>({...task,journal:true as const}))
       let settingsUnlocked = s.status === 'Idle'
       if (view.onboarded) {
         view.ledger = { status: 'unknown', claims: [] }
@@ -296,6 +298,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         })
       }
       const result = entry.result
+      view.discoveryAt = result?.observedAt
       if (entry.error) check('Discovery', false, entry.error + ' · Next retry after ' + new Date(entry.retryAt).toLocaleTimeString())
       if (entry.pending) check('GitHub discovery', true, 'Checking repository in the background.')
       if (entry.checkedAt) check('Last GitHub scan', true, new Date(entry.checkedAt).toLocaleString())
@@ -306,8 +309,8 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         view.resources.roleAgents = result.roleAgents
       }
       if (view.onboarded && result.ledger && entry.checkedAt) {
-        const status = entry.error || Date.now()-entry.checkedAt > 60_000 ? 'stale' : result.ledger.partial ? 'partial' : 'current'
-        view.ledger = { claims: result.ledger.claims, status, observedAt: entry.checkedAt }
+        const status = entry.error || Date.now()-result.observedAt > 60_000 ? 'stale' : result.ledger.partial ? 'partial' : 'current'
+        view.ledger = { claims: result.ledger.claims, status, observedAt: result.observedAt }
         const events = [...result.ledger.claims].sort((a,b)=>b.heartbeatAt-a.heartbeatAt).slice(0,10)
         view.activity.unshift(...events.map(c => '#' + c.issue + ' · ' + c.developer + ' · heartbeat ' + new Date(c.heartbeatAt).toISOString()))
       }
@@ -547,7 +550,8 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
           const id = await orca.storage.get('engine.v1.' + project + '.' + repo.replace('/','.') + '.installation')
           return typeof id === 'string' && /^[a-f0-9-]{36}$/i.test(id) ? id : undefined
         },
-        tracked: (project,repo) => adapters.engine(orca,project,repo).tasks({readOnly:true}),
+        tracked: async (project,repo) => (await adapters.engine(orca,project,repo).tasks({readOnly:true}))
+          .map(task=>({...task,id:taskKey(project,repo,task.id)})),
         async ready(repo) {
           const info = await adapters.github(repo).inspect()
           if (info.repo.nameWithOwner.toLowerCase() !== repo || !info.repo.defaultBranchRef) throw new Error('Repository changed')

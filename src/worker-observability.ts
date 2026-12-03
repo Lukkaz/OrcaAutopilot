@@ -127,6 +127,7 @@ export function boundDashboard(view: DashboardSnapshot, completeTaskSources = tr
       state:display(task.state,72),validation:display(task.validation,180),retries:task.retries,
       dependencies:clean(task.dependencies,10,20),activity:clean(task.activity,3,96),actions:task.actions.slice(0,6) }
     if (task.agent) item.agent = display(task.agent,48)
+    if (task.journal) item.journal = true
     if (task.role) item.role = task.role
     if (task.workspace && task.workspace.length <= 256 && display(task.workspace,256) === task.workspace) item.workspace = task.workspace
     const pr = projectPull(task.pr,repository)
