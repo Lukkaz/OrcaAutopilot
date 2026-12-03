@@ -1,6 +1,8 @@
 import { assert, test } from 'orca/testing'
 import { projectIssue, readTeamProgress } from './team-progress'
 import type { ProgressClaim } from './worker-observability'
+import { createHash } from 'node:crypto'
+import { Buffer } from 'node:buffer'
 
 const oid = '1'.repeat(40)
 const issue = {number:3,title:'Unblock team sign-in'}
@@ -77,15 +79,19 @@ test('peer role and progress require the same live generation, heartbeat and PR 
   const record={...claim,heartbeatAt,expiresAt:heartbeatAt+600000,generation:2,execution:'run2',installation:'other',repository:'team/repo'}
   const sample={version:1,issue:3,generation:2,execution:'run2',at:heartbeatAt,head:oid,state:'REVIEWING',attempts:1,role:'reviewer',provider:'claude'}
   const effort={observedAt:heartbeatAt,completedUnits:1,remainingUnits:3,percentRemaining:75}
-  async function observeStage(delta:object,pr:typeof pull | null=pull,prNumber:number|undefined=8,effortOid=oid,reported=effort) {
+  const gitBlobId=(value:string)=>createHash('sha1').update('blob '+Buffer.byteLength(value)+'\0'+value).digest('hex')
+  async function observeStage(delta:object,pr:typeof pull | null=pull,prNumber:number|undefined=8,legacy=false,reported=effort) {
+    const frame={...sample,...delta}
+    const current=JSON.stringify(frame,null,2)+'\n'
+    const stageText=legacy ? JSON.stringify(frame) : current
     const results=[
       {ref:{target:{oid}}},
       {object:{__typename:'Tree',entries:[{name:'3.json',type:'blob',oid}]}},
       {c0:{oid,isTruncated:false,byteSize:400,text:JSON.stringify({...record,pr:prNumber || undefined})}},
-      {i0:issue,p0:pr,s0:{oid,isTruncated:false,byteSize:300,text:JSON.stringify({...sample,...delta})},
-        e0:{isTruncated:false,byteSize:300,text:JSON.stringify({version:1,stageOid:effortOid,effort:reported})}}
+      {i0:issue,p0:pr,s0:{oid:gitBlobId(stageText),isTruncated:false,byteSize:300,text:stageText},
+        e0:{isTruncated:false,byteSize:300,text:JSON.stringify({version:1,stageOid:gitBlobId(current),effort:reported})}}
     ]
-    return (await readTeamProgress('team/repo',async args=>{
+    return (await readTeamProgress('Team/Repo',async args=>{
       const query=args.find(a=>a.startsWith('query='))!
       if(query.includes('e0:object')) assert.ok(query.includes(oid+':progress/3.json') && query.includes(oid+':progress/3.effort.json'))
       return JSON.stringify({data:{repository:{nameWithOwner:'Team/Repo',...results.shift()}}})
@@ -95,10 +101,11 @@ test('peer role and progress require the same live generation, heartbeat and PR 
   assert.equal(ok.state,'REVIEWING')
   assert.equal(ok.role,'reviewer')
   assert.deepEqual(ok.effort,effort)
-  const replaced = await observeStage({},pull,8,'e'.repeat(40))
+  // The legacy writer omits the effort sibling and rewrites its v1 stage in the same second.
+  const replaced = await observeStage({},pull,8,true)
   assert.equal(replaced.effort,undefined)
   assert.equal(replaced.state,'REVIEWING')
-  const corrupt = await observeStage({},pull,8,oid,{...effort,percentRemaining:0})
+  const corrupt = await observeStage({},pull,8,false,{...effort,percentRemaining:0})
   assert.equal(corrupt.effort,undefined)
   assert.equal(corrupt.state,'REVIEWING')
   assert.equal(ok.agent,'claude')

@@ -12,11 +12,12 @@ export type ProgressClaim = Pick<Ownership, 'issue' | 'developer' | 'heartbeatAt
 }
 
 export async function readLedger(repository: string, gh: GhRunner, record?: (claim: ProgressClaim) => void) {
+  const canonicalRepository = repository.toLowerCase()
   const [owner, name] = repository.split('/')
   async function query(fields: string) {
     const source = 'query($owner:String!,$name:String!){repository(owner:$owner,name:$name){nameWithOwner ' + fields + '}}'
     const result = JSON.parse(await gh(['api','--hostname','github.com','graphql','-f','query=' + source,'-f','owner=' + owner,'-f','name=' + name]))
-    if (result.errors?.length || result.data?.repository?.nameWithOwner?.toLowerCase() !== repository.toLowerCase()) throw new Error('Ledger unavailable')
+    if (result.errors?.length || result.data?.repository?.nameWithOwner?.toLowerCase() !== canonicalRepository) throw new Error('Ledger unavailable')
     return result.data.repository
   }
   let ref = 'refs/heads/'+coordinationBranch
@@ -48,7 +49,7 @@ export async function readLedger(repository: string, gh: GhRunner, record?: (cla
         const blob = data['c' + n]
         if (blob?.oid !== file.oid || blob.isTruncated !== false || blob.byteSize > 16384 || typeof blob.text !== 'string') throw new Error()
         const c = JSON.parse(blob.text)
-        if (c.repository !== repository || String(c.issue) + '.json' !== file.name || !Number.isSafeInteger(c.issue) ||
+        if (c.repository !== canonicalRepository || String(c.issue) + '.json' !== file.name || !Number.isSafeInteger(c.issue) ||
             !['active','released'].includes(c.state) || !['installation','developer','execution'].every(k => typeof c[k] === 'string' && c[k].length > 0) ||
             ![c.heartbeatAt,c.expiresAt].every(x=>Number.isSafeInteger(x) && x > 0 && x < 8640000000000000) || c.heartbeatAt >= c.expiresAt) throw new Error()
         if (record) {
