@@ -1,5 +1,9 @@
 # Implementation status
 
+## Single project picker in 0.1.7
+
+Orca Desktop 1.4.287 on Windows installed candidate `559f9c7` from the private Git source. The native accessibility tree showed one editable project field with a disclosure button. Opening it listed **All** first. Typing `autopilot` in the field narrowed the list to two projects. Selecting the disposable repository closed the list and opened its project dashboard.
+
 ## Assignment effort in 0.1.6
 
 A Windows Codex author reported 8 completed and 2 remaining effort units, followed by 10 completed and 0 remaining. The native execution adapter read 20% and 0% while Orca still identified the agent as working. The separately verified completion receipt established when the assignment finished. The estimate uses the agent's current plan and can change as scope changes. [Recorded live assignment](STUDIO-EFFORT-PILOT.md)
