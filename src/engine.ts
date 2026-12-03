@@ -1,3 +1,4 @@
+import { stageDue, stageSample, type StageAttempt } from './shared-stage'
 import { checkPublication } from './publication'
 import { readAuthority, validateAuthority, type AuthorityPin } from './authority'
 import { workflowState } from './workflow'
@@ -119,7 +120,10 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
       claim = await safeRead('Verify claim',() => gh.verify(claim!))
       if (claim.maxConcurrency !== undefined || Date.now() + ttl / 2 >= claim.expiresAt || (t.pr && claim.pr !== t.pr)) {
         await safeRead('Verify repository authority',() => authorized(c))
-        await set(key,await gh.renew(claim,ttl,t.pr))
+        const sample = stageSample(c,t)
+        const renewed = await gh.renew(claim,ttl,t.pr,sample)
+        await set(key,renewed)
+        await set('progress.'+t.number,{execution:id,generation:claim.generation,time:Date.now(),sent:JSON.stringify(sample)})
       }
       return
     }
@@ -163,6 +167,29 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
     }
     await set(key,claim)
     await set(mark,false)
+  }
+  async function reportStages(run:PipelineRun) {
+    for (const task of run.tasks) {
+      if (task.paused || ['complete','cancelled'].includes(task.phase)) continue
+      const key = 'claim.' + task.number
+      const claim = await get<Claim>(key)
+      if (!claim || claim.state!=='active' || claim.execution!==run.config.id+'-'+task.number) continue
+      const stageKey = 'progress.' + task.number
+      const prior = await get<StageAttempt>(stageKey)
+      const sample = stageSample(run.config,task)
+      const now = Date.now()
+      if (!stageDue(claim,sample,prior,now)) continue
+      const failures = prior?.generation===claim.generation && prior.execution===claim.execution ? prior.failures ?? 0 : 0
+      const attempt = {execution:claim.execution,generation:claim.generation,time:now}
+      // Store the attempt first so an ambiguous write also observes the reporting cooldown.
+      await set(stageKey,{...attempt,failures:Math.min(5,failures+1)})
+      try {
+        await authorized(run.config)
+        const renewed = await gh.renew(claim,ttl,task.pr,sample)
+        await set(key,renewed)
+        await set(stageKey,{...attempt,sent:JSON.stringify(sample)})
+      } catch { orca.log('Task stage report deferred for issue #'+task.number) }
+    }
   }
   async function cleanupClaim(c:PipelineConfig,t:PipelineTask) {
     const expected = await get<Claim>('claim.' + t.number)
@@ -481,11 +508,12 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
       }
       if (!run || run.status==='paused') return
       if (run.status==='running') await controller.tick(freemem() < 512 * 1024 * 1024)
+      const latest=await controller.get()
+      if(!latest || latest.config.id!==run.config.id || latest.status==='paused') return
+      try { await reportStages(latest) } catch { orca.log('Task stage reporting deferred.') }
       try {
         const ctx=await context(run.config), labels=ctx.policy.workflowLabels
         if(!labels) return
-        const latest=await controller.get()
-        if(!latest || latest.config.id!==run.config.id || latest.status==='paused') return
         await reconcileWorkflowLabels(gh,latest,ctx.installation,ctx.policy.readyLabel,labels,get,set,async()=>{
           const repo=JSON.parse(await command('gh',['api','--hostname','github.com','repos/'+repository]))
           if(repo.default_branch!==ctx.base || repo.archived) return
@@ -495,12 +523,14 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
         },message=>orca.log(message))
       } catch { orca.log('Workflow label sync deferred. Check local authorization and repository configuration.') }
     },
-    async tasks(): Promise<DashboardTask[]> {
-      const run = await controller.get()
+    async tasks(options?: {readOnly:true}): Promise<DashboardTask[]> {
+      const run = options?.readOnly ? await get<PipelineRun>('run') : await controller.get()
+      if (run && (run.config.projectId !== projectId || run.config.repository !== repository)) throw new Error('Run identity changed')
       const ctx = await get<Context>('context')
       return Promise.all((run?.tasks ?? []).map(async t => {
         const ci = t.pr ? await get<{head:string;detail:string}>('ci.' + t.number) : null
         return {id:String(t.number),issue:'#' + t.number,title:t.title,stage:stages[t.phase],
+        ...(['working','reviewing'].includes(t.phase) && t.assignment ? {role:t.assignment.role} : {}),
         state:t.paused ? 'Paused / ' + workflowState(t) : workflowState(t),agent:provider(run!.config,t,['review','reviewing'].includes(t.phase) ? 'review' : t.attempts ? 'remediation' : 'implementation'),...(t.workspace ? {workspace:t.workspace} : {}),...(t.pr && t.url ? {pr:t.url} : {}),dependencies:t.dependsOn.map(n => '#' + n),
         validation:[t.reason,ci && ci.head === t.head ? ci.detail : null,t.approvedHead ? 'Review recorded for ' + t.approvedHead : null].filter(Boolean).join(' | ') || 'Awaiting evidence',
         retries:t.attempts,activity:t.activity,actions:actions(t,ctx?.supervised),...(t.head ? {head:t.head} : {})}

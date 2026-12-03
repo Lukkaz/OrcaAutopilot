@@ -6,7 +6,11 @@ import { orcaExecutable } from './local-orca'
 import type { DashboardSnapshot, DashboardTask, Ownership } from './protocol'
 import { coordinationBranch, type GhRunner } from './github'
 
-export async function readLedger(repository: string, gh: GhRunner) {
+export type ProgressClaim = Pick<Ownership, 'issue' | 'developer' | 'heartbeatAt' | 'expiresAt'> & {
+  branch: string; state: 'active' | 'released'; pr?: number; generation?: number; execution?: string
+}
+
+export async function readLedger(repository: string, gh: GhRunner, record?: (claim: ProgressClaim) => void) {
   const [owner, name] = repository.split('/')
   async function query(fields: string) {
     const source = 'query($owner:String!,$name:String!){repository(owner:$owner,name:$name){' + fields + '}}'
@@ -17,7 +21,8 @@ export async function readLedger(repository: string, gh: GhRunner) {
   const tree = await query('object(expression:"refs/heads/' + coordinationBranch + ':claims"){__typename ... on Tree {entries{name oid type}}}')
   if (tree.object === null) return { claims: [], partial: false }
   if (tree.object?.__typename !== 'Tree' || !Array.isArray(tree.object.entries)) throw new Error('Ledger directory unavailable')
-  const files = tree.object.entries as {name:string; oid:string; type:string}[]
+  const files = (tree.object.entries as {name:string; oid:string; type:string}[]).slice().sort((a,b) =>
+    (parseInt(b.name,10) || 0) - (parseInt(a.name,10) || 0))
   let partial = files.length > 100
   const claims: Ownership[] = []
   for (let i = 0; i < Math.min(files.length,100); i += 25) {
@@ -34,6 +39,12 @@ export async function readLedger(repository: string, gh: GhRunner) {
         if (c.repository !== repository || String(c.issue) + '.json' !== file.name || !Number.isSafeInteger(c.issue) ||
             !['active','released'].includes(c.state) || !['installation','developer','execution'].every(k => typeof c[k] === 'string' && c[k].length > 0) ||
             ![c.heartbeatAt,c.expiresAt].every(x=>Number.isSafeInteger(x) && x > 0 && x < 8640000000000000) || c.heartbeatAt >= c.expiresAt) throw new Error()
+        if (record) {
+          if (typeof c.branch !== 'string' || !c.branch || c.branch.length > 1024 ||
+              (c.pr !== undefined && (!Number.isSafeInteger(c.pr) || c.pr <= 0))) partial = true
+          else record({ issue:c.issue, developer:display(c.developer,50), heartbeatAt:c.heartbeatAt,
+            expiresAt:c.expiresAt, branch:c.branch, state:c.state, pr:c.pr, generation:c.generation, execution:c.execution })
+        }
         if (c.state === 'active') claims.push({ issue:c.issue, installation: display(c.installation,80), developer:display(c.developer,50),
           execution:display(c.execution,96), heartbeatAt:c.heartbeatAt, expiresAt:c.expiresAt })
       } catch { partial = true }
@@ -55,7 +66,7 @@ export function memory() {
   return total > 0 ? Math.round((1 - freemem()/total) * 100) : undefined
 }
 
-function display(value: string, length: number) {
+export function display(value: string, length: number) {
   // Redact before truncating so a token straddling the display limit cannot leak its prefix.
   return value.slice(0,4096)
     .replace(/-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*/gi,'[redacted]')

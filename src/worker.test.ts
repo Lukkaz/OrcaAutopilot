@@ -192,6 +192,13 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
       assert.ok(calls.includes('approve1'))
     }
     assert.equal(calls.filter(entry => entry === 'issues').length, 4)
+    const storedBeforeOverview = JSON.stringify(host.data().storage)
+    const overview = await worker.request('dashboard.overview')
+    assert.equal(JSON.stringify(host.data().storage),storedBeforeOverview)
+    const selectedRows = overview.projects.find(project=>project.projectId==='p')!
+    assert.deepEqual(selectedRows.tasks[0].actions,[])
+    assert.equal(selectedRows.tasks[0].workspace,'ws')
+    assert.equal(calls.filter(entry=>entry==='tick').length,0)
     completed = true
     const synced = await worker.request('dashboard.tick')
     assert.equal(synced.status, 'Running')
@@ -255,6 +262,10 @@ test('inventory inspection leaves a running v2 coordinator intact and its upgrad
   }})
   const worker=await mountWorker(workerModule,{host})
   try {
+    const aggregate=await worker.request('dashboard.overview')
+    assert.equal(aggregate.partial,true)
+    assert.equal(aggregate.projects[0].sources.tasks,'unavailable')
+    assert.deepEqual(host.data().storage['dashboard.v1'],before)
     const seen=await worker.request('dashboard.inventory')
     assert.equal(seen.projects[0].name,'Folder')
     assert.deepEqual(host.data().storage['dashboard.v1'],before)

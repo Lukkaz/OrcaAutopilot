@@ -1,3 +1,4 @@
+import { parseSharedStage, type StageSample } from './shared-stage.ts'
 import type { MergeIntent } from './merge'
 import { parseWorkflowLabels, type WorkflowLabels } from './labels.ts'
 export type GhRunner = (args: string[]) => Promise<string>
@@ -73,6 +74,7 @@ const queryHeader = 'query($owner:String!,$name:String!,$ref:String!'
 const lookup = queryHeader + '){repository(owner:$owner,name:$name){defaultBranchRef{name target{oid}} ref(qualifiedName:$ref){target{oid}}}}'
 const read = 'query($owner:String!,$name:String!,$expr:String!){repository(owner:$owner,name:$name){object(expression:$expr){... on Blob{text isTruncated}}}}'
 const write = 'mutation($repo:String!,$branch:String!,$oid:GitObjectID!,$path:String!,$content:Base64String!,$message:String!){createCommitOnBranch(input:{branch:{repositoryNameWithOwner:$repo,branchName:$branch},expectedHeadOid:$oid,message:{headline:$message},fileChanges:{additions:[{path:$path,contents:$content}]}}){commit{oid}}}'
+const writeStage = 'mutation($repo:String!,$branch:String!,$oid:GitObjectID!,$path:String!,$content:Base64String!,$stagePath:String!,$stageContent:Base64String!,$message:String!){createCommitOnBranch(input:{branch:{repositoryNameWithOwner:$repo,branchName:$branch},expectedHeadOid:$oid,message:{headline:$message},fileChanges:{additions:[{path:$path,contents:$content},{path:$stagePath,contents:$stageContent}]}}){commit{oid}}}'
 function integer(n: unknown): n is number {
   return typeof n === 'number' && Number.isSafeInteger(n) && n > 0
 }
@@ -198,11 +200,19 @@ export class GitHub {
     return { oid: oid as string, now, claim }
   }
   async readClaim(issue: number) { return (await this.claimSnapshot(issue)).claim }
-  private async commit(claim: Claim, oid: string) {
+  private async commit(claim: Claim, oid: string, sample?: StageSample) {
     delete claim.maxConcurrency
     const record=JSON.stringify(claim)
     if (!integer(claim.generation) || new TextEncoder().encode(record).length>16384) throw new Error('Invalid or oversized claim write')
-    const response = JSON.parse(await this.graphql(write, {repo:this.repository, branch:coordinationBranch, oid, path:ledgerPath(claim.issue),
+    const additions:Record<string,string> = {}
+    if (sample) {
+      const stage = parseSharedStage({...sample,version:1,issue:claim.issue,generation:claim.generation,
+        execution:claim.execution,at:claim.heartbeatAt},claim)
+      if (!stage) throw new Error('Unsupported task stage report')
+      additions.stagePath = 'progress/'+claim.issue+'.json'
+      additions.stageContent = encode(JSON.stringify(stage))
+    }
+    const response = JSON.parse(await this.graphql(sample ? writeStage : write, {...additions,repo:this.repository, branch:coordinationBranch, oid, path:ledgerPath(claim.issue),
       content: encode(record), message: `Autopilot claim #${claim.issue} generation ${claim.generation}`}))
     if (response.errors || !oidPattern.test(response.data?.createCommitOnBranch?.commit?.oid)) throw new Error('Claim write unconfirmed')
     return claim
@@ -300,11 +310,11 @@ export class GitHub {
     if (result.errors || !oidPattern.test(result.data?.createCommitOnBranch?.commit?.oid)) throw new Error('Merge reservation unconfirmed')
     return true
   }
-  async renew(expected: Claim, ttlMs: number, pr?: number) {
+  async renew(expected: Claim, ttlMs: number, pr?: number, sample?: StageSample) {
     if (pr !== undefined && !integer(pr)) throw new Error('Invalid PR number')
     const {claim, now, oid} = await this.owned(expected)
     if (claim.pr !== undefined && pr !== undefined && pr !== claim.pr) throw new Error('Claim already bound to a different PR')
-    return this.commit({...claim, heartbeatAt:now, expiresAt:this.expiry(now,ttlMs), pr:pr ?? claim.pr},oid)
+    return this.commit({...claim, heartbeatAt:now, expiresAt:this.expiry(now,ttlMs), pr:pr ?? claim.pr},oid,sample)
   }
   async release(expected: Claim) {
     const {claim, oid} = await this.owned(expected,true)

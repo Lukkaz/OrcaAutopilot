@@ -1,5 +1,11 @@
 # Implementation status
 
+## Team pipeline in 0.1.4
+
+On Windows with Orca 1.4.287, `orca plugin dev request . dashboard.overview` read the connected disposable repository and returned five issues with confirmed merges, including issue 21 at PR 22. The native sidebar showed the four pipeline counts, connected workstation reports and expandable issue rows in the default All view. The project directory was collapsed.
+
+A disposable stage-reporting test acquired issue 26, renewed its GitHub claim with a synthetic provisioning stage and read that stage through the independent overview adapter. Releasing the claim removed the fixture from the pipeline and the issue was closed. The test exercised real GitHub storage and separate reads on one host with one account. [Fixture issue](https://github.com/Lukkaz/orcaautopilot-live-20261203/issues/26)
+
 ## All projects and agent visibility in 0.1.3
 
 The native All view reads Orca's project and workspace directories and current agent states. A live panel request returned all eight configured projects on the Windows qualification host, including its folder project. Browsing inventory works without GitHub onboarding. Simulated runs covered 48 active Codex authors followed by 48 independent reviewers.

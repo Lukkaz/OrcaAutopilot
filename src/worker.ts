@@ -1,4 +1,6 @@
 import { StopInterlock, stopScope } from './interlock'
+import { readTeamProgress } from './team-progress'
+import { observedTasks, readOverview } from './overview'
 import { inspectStudio } from './studio'
 import { readProjectInventory, type ProjectInventory } from './project-inventory'
 import { presenceInterval, syncPresence } from './presence'
@@ -70,6 +72,7 @@ async function projects(orca: OrcaWorkerApi) {
 }
 
 type Adapters = {
+  sharedProgress?: (repo:string) => Promise<{tasks:DashboardTask[]; partial:boolean}>
   presence?: (nodeId: string, own?: Station) => Promise<Station[]>
   origin(path: string): Promise<string>
   github(repo: string): Pick<GitHub, 'inspect' | 'readyIssues'>
@@ -101,6 +104,7 @@ function reportInspection(view: DashboardSnapshot, info: Awaited<ReturnType<GitH
   return write && active && hasLabel
 }
 const defaults: Adapters = {
+  sharedProgress: repo => readTeamProgress(repo,args=>command('gh',args)),
   presence: (id,own) => syncPresence(args=>command('gh',args),id,own),
   async origin(path: string) {
     return githubOrigin(await command('git', ['remote', 'get-url', 'origin'], path))
@@ -176,33 +180,37 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
   }
 
   const jitter = (ms: number) => Math.round(ms * (0.85 + Math.random() * 0.3))
+  async function readyTasks(repo: string, readyLabel: string) {
+    const gh = adapters.github(repo)
+    const tasks: DashboardTask[] = []
+    for (const issue of await gh.readyIssues(readyLabel)) {
+      const task: DashboardTask = { id: String(issue.number), issue: '#' + issue.number, title: issue.title,
+        stage: 'queue', state: 'Ready', validation: 'Maintainer designation verified', retries: 0,
+        dependencies: [], activity: [], actions: [] }
+      try {
+        await adapters.verify(repo, issue.number, { title: issue.title, body: issue.body ?? '' }, readyLabel)
+        task.dependencies = dependencies(issue.body ?? '').map(n => '#' + n)
+      } catch (error) {
+        task.stage = 'blocked'
+        task.state = 'Designation or dependencies require review'
+        task.validation = message(error)
+      }
+      tasks.push(task)
+    }
+    return tasks
+  }
   async function discover(repo: string, onboarded: boolean) {
     const gh = adapters.github(repo)
     const info = await gh.inspect()
     if (info.repo.nameWithOwner.toLowerCase() !== repo || !info.viewer) throw new Error('GitHub identity could not be verified against origin.')
     const { readyLabel, guardedQueue, requiredChecks, preferredAgent, roleAgents } = await adapters.policy(repo, info.repo.defaultBranchRef?.name || 'HEAD')
-    const tasks: DashboardTask[] = []
-    if (onboarded) {
-      for (const issue of await gh.readyIssues(readyLabel)) {
-        const task: DashboardTask = { id: String(issue.number), issue: '#' + issue.number, title: issue.title,
-          stage: 'queue', state: 'Ready', validation: 'Maintainer designation verified', retries: 0,
-          dependencies: [], activity: [], actions: [] }
-        try {
-          await adapters.verify(repo, issue.number, { title: issue.title, body: issue.body ?? '' }, readyLabel)
-          task.dependencies = dependencies(issue.body ?? '').map(n => '#' + n)
-        } catch (error) {
-          task.stage = 'blocked'
-          task.state = 'Designation or dependencies require review'
-          task.validation = message(error)
-        }
-        tasks.push(task)
-      }
-    }
-    const [ledger,cliAgents,nodeId] = await Promise.all([
+    const tasks = onboarded ? await readyTasks(repo,readyLabel) : []
+    const [ledger,cliAgents,nodeId,progress] = await Promise.all([
       onboarded ? adapters.ledger(repo).catch(() => undefined) : undefined,
-      adapters.cliAgents().catch(() => undefined), adapters.identity(repo)
+      adapters.cliAgents().catch(() => undefined), adapters.identity(repo),
+      onboarded ? adapters.sharedProgress?.(repo).catch(() => undefined) : undefined
     ])
-    return { info, readyLabel, guardedQueue, requiredChecks, preferredAgent, roleAgents, tasks, nodeId, ledger, cliAgents }
+    return { info, readyLabel, guardedQueue, requiredChecks, preferredAgent, roleAgents, tasks, nodeId, ledger, cliAgents, progress }
   }
   type Discovery = {
     key: string; retryAt: number; failures: number; checkedAt?: number; error?: string
@@ -326,13 +334,17 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         : s.mode === 'automatic' ? 'Start may publish branches and pull requests and request guarded merge queue admission.'
         : eligible ? 'Start prepares changes. Use Approve when the task offers guarded queue submission, or merge on GitHub.'
         : 'Start creates a shared coordination branch and may publish implementation branches and draft pull requests. Merge manually.'
-      check('Automation', s.mode !== 'automatic' || eligible, detail)
+      check('Automation', s.mode !== 'automatic' || eligible, 'Start shares task stages and assigned agent roles in this repository. ' + detail)
       if (!view.onboarded) {
         check('Read-only onboarding', true, 'Finish setup authorizes discovery of ready issues for this repository.')
         if (!entry.error && !entry.pending && !['Running','Paused','Blocked'].includes(s.status)) view.controls.push('finishOnboarding')
         return boundDashboard(view)
       }
-      view.tasks.push(...result.tasks.filter(task => !tracked.some(t => t.id === task.id)).map(t => ({...t,id:taskKey(s.project,repo,t.id)})))
+      view.tasks = observedTasks(tracked,result.tasks,result.progress?.tasks ?? [],result.ledger?.claims ?? [],view.localInstallation)
+        .map(t => ({...t,id:taskKey(s.project,repo,t.id)}))
+      if (adapters.sharedProgress && (!result.progress || result.progress.partial)) {
+        check('Team task progress',false,'Shared GitHub progress is incomplete.')
+      }
       const launchReady = !settingsUnlocked || (!missing.length && result.requiredChecks.length > 0)
       if (launchReady && (s.mode !== 'automatic' || eligible) && !entry.error && !entry.pending && writable && consented && !['Running','Blocked'].includes(s.status)) view.controls.push('start')
 
@@ -514,6 +526,36 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     if (!workspaces.some(w => w.id === task.workspace && w.projectId === state.project)) throw new Error('Task workspace no longer belongs to this project.')
     return orca.host.call('workspace.open', { workspaceId: task.workspace })
   }))
+  let overviewRead: ReturnType<typeof readOverview> | undefined
+  orca.panels.handle('dashboard.overview', () => {
+    overviewRead ??= (async () => {
+      // Observation also works with legacy profiles without migrating them on read.
+      const state = decode(await orca.storage.get(KEY))
+      const directory = await orca.host.call('project.list')
+      return readOverview([state,...state.others], directory, {
+        origin: adapters.origin,
+        progress: adapters.sharedProgress,
+        async installation(project,repo) {
+          const id = await orca.storage.get('engine.v1.' + project + '.' + repo.replace('/','.') + '.installation')
+          return typeof id === 'string' && /^[a-f0-9-]{36}$/i.test(id) ? id : undefined
+        },
+        tracked: (project,repo) => adapters.engine(orca,project,repo).tasks({readOnly:true}),
+        async ready(repo) {
+          const info = await adapters.github(repo).inspect()
+          if (info.repo.nameWithOwner.toLowerCase() !== repo || !info.repo.defaultBranchRef) throw new Error('Repository changed')
+          const policy = await adapters.policy(repo,info.repo.defaultBranchRef.name)
+          return {tasks:await readyTasks(repo,policy.readyLabel),base:info.repo.defaultBranchRef.name,
+            branchProtection:info.protection.available ? info.protection.value ? 'enabled' : 'disabled' : 'unknown'}
+        },
+        claims: adapters.ledger,
+        async stations(repo) {
+          if (!adapters.presence) throw new Error('Presence unavailable')
+          return adapters.presence(await adapters.identity(repo))
+        }
+      })
+    })().finally(() => { overviewRead = undefined })
+    return overviewRead
+  })
   let inventoryRequested = false
   let readingInventory: Promise<ProjectInventory> | undefined
   let lastInventory: ProjectInventory | undefined
