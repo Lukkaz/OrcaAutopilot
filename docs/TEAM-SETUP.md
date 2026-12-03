@@ -21,6 +21,24 @@ In Orca, open **Settings → Plugins → Git URL**. Enter `https://github.com/Lu
 
 ## First shared repository
 
+For the disposable pilot, run this in PowerShell on each computer with Orca Desktop 1.4.287 or newer. Each person needs read access to the private plugin and write access to the disposable repository. Use the full studio-approved Git commit for the install. Enter the commands from a directory where you keep local checkouts.
+
+```powershell
+gh api --hostname github.com user --jq .login
+gh auth setup-git --hostname github.com
+$revision = Read-Host 'Full Autopilot commit from your teammate'
+orca plugin install "Lukkaz/OrcaAutopilot@$revision" --environment local
+```
+
+For a new installation, review the capabilities and run the exact approval command Orca prints. Open the fixture on each host using the following commands. If that checkout is already present, use its existing path in the second command.
+
+```powershell
+gh repo clone Lukkaz/orcaautopilot-live-20261203
+orca repo add --path (Resolve-Path .\orcaautopilot-live-20261203).Path --kind git --environment local
+```
+
+The full dashboard runs in Orca Desktop. Both machines read shared issue ownership, reported stages, PRs and checks from GitHub for repositories each has connected. A host can opt into reporting workstation presence. Native sessions outside those shared tasks appear on the Orca host that owns them. On a paired phone, Orca documents access to sessions, source control and checks. The 1.4.287 mobile navigation has no entry for a contributed Autopilot panel. [Mobile companion](https://api.onorca.dev/docs/mobile) · [Mobile navigation source](https://github.com/stablyai/orca/blob/v1.4.287/mobile/src/session/tabs/MobileSessionSidebarPlaces.tsx)
+
 1. Add a local Git checkout with a GitHub.com `origin` to Orca on each machine. Select it in Autopilot and finish onboarding.
 2. In **Settings → Inspect studio readiness**, check the reported repository, account and default branch. The report distinguishes visible approval and CI rules from missing or unreadable ones. The equivalent read-only command is `node scripts/studio-check.mjs OWNER/REPO`. Exit 3 means at least one item needs attention.
 3. Create the configured ready label if missing. If no configuration file exists, the panel previews one for a reviewed PR. Add the exact names from your repository's successful PR checks to `requiredChecks`. Where CI is absent, the [operator tools](OPERATOR-TOOLS.md) generate a local workflow proposal. Have a maintainer review and merge it and confirm the jobs run. Confirm the default branch requires your expected checks and human review.

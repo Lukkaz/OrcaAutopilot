@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.5
+
+- The project picker keeps **All** first and sorts project names alphabetically, including numeric names. Type to narrow the suggestions, then choose a match or press Enter. Searching preserves the running coordinator.
+- Shared pipeline observations retain their issue, repository and ownership generation. Partial reads preserve available peer activity and mark missing evidence.
+- Rechecked claim identity at publication and worktree removal, restricted emergency stop to the recorded workspace and pane, and revalidated independent human approval before guarded queue submission.
+- Added two-operator qualification receipts for the winning GitHub commit, rejected write, ownership transfer and stale-owner checks. [Review evidence](docs/ADVERSARIAL-REVIEW.md)
+
 ## 0.1.4
 
 - Restored the connected development team and live task pipeline to the default **All** dashboard. The project selector still lists Orca projects. The full directory opens on demand.
