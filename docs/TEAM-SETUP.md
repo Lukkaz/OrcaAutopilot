@@ -15,19 +15,24 @@ orca plugin list
 
 ## Git install
 
-Run `orca plugin install Lukkaz/OrcaAutopilot`. Append `@<ref>` to select a verified version tag, branch or commit. Code-bearing installs print an approval command. Review the source and privileges before running that command.
+Install from the studio's `main` branch so each developer can update when ready.
 
-In Orca, open **Settings → Plugins → Git URL**. Enter `https://github.com/Lukkaz/OrcaAutopilot` and review the requested access. To install exactly the studio-approved revision, use the commit-pinned CLI form above. The private Git repository serves the plugin directly. Give each teammate read access to it and write access to the separate work repository. Each person signs in to GitHub CLI and their coding agent on their own host. [Upstream distribution guide](https://github.com/stablyai/orca/blob/275047f51cf02398b44c5f365947d0bab1ae4d0b/docs/reference/plugin-authoring.md)
+```sh
+orca plugin install Lukkaz/OrcaAutopilot@main
+```
+
+The first install prints an approval command. Review the source and privileges before running it. Each developer needs read access to the private plugin repository.
+
+In Orca, open **Settings → Plugins → Git URL**. Enter `https://github.com/Lukkaz/OrcaAutopilot` and review the requested access. For a fixed qualification run, you can pin a specific revision with `orca plugin install Lukkaz/OrcaAutopilot@<full-commit-sha>`. The private Git repository serves the plugin directly. Give each teammate read access to it and write access to the separate work repository. Each person signs in to GitHub CLI and their coding agent on their own host. [Upstream distribution guide](https://github.com/stablyai/orca/blob/275047f51cf02398b44c5f365947d0bab1ae4d0b/docs/reference/plugin-authoring.md)
 
 ## First shared repository
 
-For the disposable pilot, run this in PowerShell on each computer with Orca Desktop 1.4.287 or newer. Each person needs read access to the private plugin and write access to the disposable repository. Use the full studio-approved Git commit for the install. Enter the commands from a directory where you keep local checkouts.
+For the disposable pilot, run this in PowerShell on each computer with Orca Desktop 1.4.287 or newer. Each person needs read access to the private plugin and write access to the disposable repository. Enter the commands from a directory where you keep local checkouts.
 
 ```powershell
 gh api --hostname github.com user --jq .login
 gh auth setup-git --hostname github.com
-$revision = Read-Host 'Full Autopilot commit from your teammate'
-orca plugin install "Lukkaz/OrcaAutopilot@$revision" --environment local
+orca plugin install Lukkaz/OrcaAutopilot@main
 ```
 
 For a new installation, review the capabilities and run the exact approval command Orca prints. Open the fixture on each host using the following commands. If that checkout is already present, use its existing path in the second command.
@@ -48,6 +53,12 @@ The full dashboard runs in Orca Desktop. Both machines read shared issue ownersh
 The disposable test procedure also covers simultaneous acquisition, handoff and stale-writer rejection. Use it with both accounts when the second machine is available. [Qualification commands](STUDIO-QUALIFICATION.md)
 
 ## Update and removal
+
+For a team installation following `main`, run this on each machine:
+
+```sh
+orca plugin update lukkaz.autopilot
+```
 
 Use the actual installed key from `orca plugin list` in `orca plugin update <plugin-key>` or `orca plugin uninstall <plugin-key>`. Folder updates re-copy the source folder, so keep it accessible and replace its contents with the reviewed release first. Git branch installs follow that branch, version-tag installs track newer version tags and commit pins stay fixed. An update requesting more access requires renewed approval. Remove a development copy with `orca plugin dev unload .` from its root.
 

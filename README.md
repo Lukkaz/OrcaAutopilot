@@ -7,10 +7,16 @@ Autopilot for Orca takes a maintainer-designated GitHub issue through an executi
 Use Orca 1.4.287 or later with Git, an authenticated GitHub CLI and an installed Codex or Claude Code account. Each teammate needs read access to the private source repository.
 
 ```sh
-orca plugin install Lukkaz/OrcaAutopilot
+orca plugin install Lukkaz/OrcaAutopilot@main
 ```
 
 Inspect the access list and run the approval command printed by Orca. On Linux outside an Orca terminal, use `orca-ide` in place of `orca`. A complete extracted release ZIP also installs with `orca plugin install .` from its root. [Team setup](docs/TEAM-SETUP.md)
+
+To get the latest merged changes later, run:
+
+```sh
+orca plugin update lukkaz.autopilot
+```
 
 Open the **Autopilot** sidebar. **All** opens on the connected development team and issue pipeline across repositories you have set up. Expand an issue to inspect its evidence or open the PR. Native Orca sessions appear below the pipeline. Use the project dropdown to focus on one project, or expand the directory for workspace counts. To automate a local GitHub checkout, select it and finish setup. Open **Tasks** and use **Create issue** for a new task, enter its number under **Designate an issue ready**, review the full title and body, and confirm that exact revision. The task CLI also supports designation. Click **Start** to authorize the shared coordination branch and scheduling. Each developer uses their own credentials. Supervised runs can hand the verified PR to a human on GitHub. Autonomous admission requires a locally enabled, policy-protected merge queue. [Operator tools](docs/OPERATOR-TOOLS.md) / [Configuration](docs/CONFIGURATION.md)
 
