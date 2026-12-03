@@ -1,0 +1,15 @@
+# Pipeline controller
+
+Import `PipelineController` from `src/pipeline.ts`. Create one controller per worker with `new PipelineController(store, execution, github)`. The store implements `load(): Promise<PipelineRun | null>` and `save(run: PipelineRun): Promise<void>`. Use `createExecution(orca)` from `src/execution.ts` for the host adapter.
+
+`start(config, issues)` validates the dependency graph and persists a queued run. Config includes `id`, `repository` (owner/name), `projectId`, `base`, `agent`, `maxRemediations` and optional `hostId`. Issues contain `number`, `title`, `dependsOn: number[]` and an optional `body`. Dependencies refer to issues in the same run.
+
+`tick()` advances each eligible issue by one durable step in issue-number order. Poll it while the run is active. `get()` reads the stored run. `pause()` and `resume()` suspend or resume scheduling. Each returns the run snapshot (`get()` may return null). Operations on a controller are serialized.
+
+The exported TypeScript interfaces in `src/pipeline.ts` define the adapter boundaries. `PipelineGithub.claim` must acquire or verify durable ownership for this execution-specific branch and renew it as necessary. The controller calls it before each eligible step. `pull` finds or creates the issue PR, `inspect` reads its identity, head, merge and check state, `merge` requires an atomic expected-head condition, and `release` relinquishes ownership after cleanup. The engine binds these operations to the repository-scoped GitHub adapter.
+
+`concurrency` defaults to one. Independent worktrees can have concurrently running agents while the controller serializes provisioning and state changes. Completed dependencies unblock their children. A cancelled or blocked dependency holds its descendants. `assisted` defaults to true. An approved head with passing checks then waits for a manual merge on GitHub. The controller observes external merges and validates the head again before cleanup. A changed head invalidates its former approval. An injected merge adapter may support automatic merges when `assisted` is false.
+
+The run stores a pending operation before each external mutation. If its receipt is lost, scheduling stops for that issue. Reconcile local workspace, Git and remote claim state before recovering a pending mutation. Read failures have a retry action. Pausing suspends scheduling and leaves running agents in place.
+
+The production adapter supports local GitHub.com Git projects. It resolves the default branch on the remote and fetches its commit before creating the issue worktree. Implementation agents commit locally. Publishing checks the clean branch, base ancestry, and changed paths before a non-force push. A new reviewer terminal inspects the assigned commit and writes a structured receipt in the per-worktree Git directory. After the confirmed merge, cleanup verifies the approved local commit, checks for user files or unrelated terminals, and uses Orca's non-force worktree removal with safe local branch deletion. Ambiguous ownership or workspace contents require operator reconciliation.

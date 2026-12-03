@@ -1,11 +1,11 @@
 {
   "manifestVersion": 2,
   "id": "autopilot",
-  "name": "Autopilot",
+  "name": "Autopilot for Orca",
   "version": "0.1.0",
-  "description": "A sidebar panel and the worker that answers it.",
+  "description": "Coordinate GitHub issues, coding agents, and pull requests in Orca workspaces.",
   "engines": {
-    "orca": ">=1.4.246"
+    "orca": ">=1.4.287"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
@@ -19,11 +19,33 @@
         "entry": "src/panel.tsx",
         "ui": "components"
       }
+    ],
+    "statusBarItems": [
+      {
+        "id": "scheduler",
+        "text": "Autopilot",
+        "tooltip": "Autopilot for Orca"
+      }
     ]
   },
   "capabilities": [
     {
       "kind": "storage:own"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:create"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "agent:launch"
+    },
+    {
+      "kind": "terminal:send"
     }
   ]
 }

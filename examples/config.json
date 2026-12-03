@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "readyLabel": "ai:ready",
+  "requiredChecks": ["unit", "typecheck"],
+  "sensitivePaths": ["payments", "config/production.json"],
+  "maxConcurrency": 3,
+  "maxRemediations": 1,
+  "agent": "codex"
+}

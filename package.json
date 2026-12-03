@@ -1,0 +1,16 @@
+{
+  "name": "orca-autopilot",
+  "private": true,
+  "scripts": {
+    "validate": "orca plugin validate .",
+    "test": "orca plugin test .",
+    "check": "orca plugin check .",
+    "typecheck": "orca plugin types . && tsc -p . --noEmit",
+    "verify": "npm run validate && npm test && npm run check && npm run typecheck",
+    "build": "node scripts/package.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.7",
+    "typescript": "5.9.3"
+  }
+}
