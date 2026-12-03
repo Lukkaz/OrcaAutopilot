@@ -22,6 +22,10 @@ For a two-developer acceptance run, use the same plugin revision on both compute
 
 The project picker keeps **All** first. Type any part of a project name and select a suggestion, or press Enter for the first match. Typing leaves the current view and any running coordinator in place until you choose. The [adversarial review](docs/ADVERSARIAL-REVIEW.md) records the fixes and the boundary between the live fixture and the two-developer acceptance test.
 
+### Reading an agent's progress
+
+During an Autopilot assignment the agent reports how much of its planned effort it has finished and how much it expects to have left. For example, 3 completed units and 5 remaining units give an estimate of about 63% remaining. The bar can rise if the agent discovers more work. Its label names the assignment (implementation, review or remediation) and shows the age of the estimate. PR state, CI results and merge confirmation have their own evidence. Sessions started directly in Orca expose their native activity state.
+
 ## Develop
 
 With Orca CLI, Node.js 22.18 or newer, npm and Git on PATH, run these commands in a trusted checkout.
