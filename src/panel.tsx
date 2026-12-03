@@ -714,41 +714,59 @@ function projectOptions(projects: Project[]) {
 function projectPicker(projects: Project[], selected: string | null) {
   const options = projectOptions(projects)
   const current = selected ? 'project:'+selected : 'all'
-  const currentLabel = options.find(option=>option.value===current)?.label ?? 'Project unavailable'
   const menu = read(projectMenu)
-  const query = menu?.query ?? ''
-  const normalize = (text:string) => text.trim().normalize('NFC').toLocaleLowerCase(env.locale)
+  const choose = (value:string) => {
+    if (value === 'all') return selectProject(null)
+    const project = read(inventory)?.projects.find(item=>'project:'+item.id===value)
+    if (project) return selectProject(project.id)
+  }
+  if (!menu) {
+    const search = {value:'search',label:'Search all projects…'}
+    // Orca accepts 500 Select options, including All and the search action.
+    const overflow = options.length > 499
+    const visible = options.slice(0,499)
+    const committed = options.find(option=>option.value===current)
+    if (overflow && committed && !visible.includes(committed)) visible[visible.length-1] = committed
+    if (overflow) visible.splice(1,0,search)
+    else visible.push(search)
+    return <Select label="Orca project" labelHidden value={current} placeholder="Project unavailable" options={visible}
+      onChange={value=>value==='search' ? set(projectMenu,{query:'',page:0}) : choose(value)}/>
+  }
+  const query = menu.query
+  const normalize = (text:string) => text.trim().toLocaleLowerCase(env.locale).normalize('NFD').replace(/\p{M}/gu,'')
   const matchesFor = (text:string) => {
     const term = normalize(text)
-    return term ? options.filter(option=>normalize(option.label).includes(term)) : options
+    if (!term) return options
+    const words = term.split(/\s+/)
+    return options.flatMap(option=>{
+      const name = normalize(option.label)
+      if (!words.every(word=>name.includes(word))) return []
+      const rank = name === term ? 0 : name.startsWith(term) ? 1 : 2
+      return [{option,rank}]
+    }).sort((a,b)=>a.rank-b.rank).map(hit=>hit.option)
   }
   const matches = matchesFor(query)
   const pageSize = 12
   const pages = Math.max(1, Math.ceil(matches.length / pageSize))
-  const page = Math.min(menu?.page ?? 0, pages-1)
-  const choose = (value:string) => selectProject(value === 'all' ? null : value.slice(8))
+  const page = Math.min(menu.page, pages-1)
   const edit = (text:string) => set(projectMenu,{query:text,page:0})
   return <Stack gap="xs">
-    <Box direction="row" align="center" gap="none" border radius="md" background="muted">
-      <Box grow minWidth={0}><Input type="search" label="Orca project" labelHidden value={query}
-        placeholder={currentLabel} onChange={edit} onSubmit={text=>{
-          if (!text.trim()) {
-            set(projectMenu,menu ? null : {query:'',page:0})
-            return
-          }
+    <Row gap="xs" align="center">
+      <Box grow minWidth={0}><Input type="search" label="Search all projects" labelHidden value={query}
+        placeholder="Search all projects…" onChange={edit} onSubmit={text=>{
+          if (!text.trim()) return
           const first = matchesFor(text)[0]
           if (first) return choose(first.value)
         }}/></Box>
-      <IconButton icon={menu ? 'collapse' : 'expand'} label={menu ? 'Close project list' : 'Show projects'}
-        variant="ghost" size="sm" onPress={()=>set(projectMenu,menu ? null : {query:'',page:0})}/>
-    </Box>
-    {menu && <Box border radius="md" background="card">
+      <IconButton icon="close" label="Close project search" variant="ghost" size="sm" onPress={()=>set(projectMenu,null)}/>
+    </Row>
+    <Box border radius="md" background="card">
       {matches.length ? <Box maxHeight={220} scroll="y"><List label="Matching projects">
         {matches.slice(page*pageSize,(page+1)*pageSize).map(option=>
           <ListItem key={option.value} title={option.label} current={option.value===current} onPress={()=>choose(option.value)}/>)}
       </List></Box> : <Box padding="sm"><Text muted>No matching projects.</Text></Box>}
       {pages>1 && pageControls(page,pages,next=>set(projectMenu,{query,page:next}),'projects')}
-    </Box>}
+    </Box>
   </Stack>
 }
 

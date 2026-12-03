@@ -2,12 +2,15 @@ import { assert, mockHost, mount, test } from 'orca/testing'
 import type { DashboardAction, DashboardSnapshot, DashboardTask, OverviewProject, ProjectInventory } from './protocol'
 import * as panel from './panel'
 
-const projectField = {type:'Input' as const, label:'Orca project'}
+const projectSelect = {type:'Select' as const, label:'Orca project'}
+const projectField = {type:'Input' as const, label:'Search all projects'}
 const projectOption = (name:string) => ({type:'ListItem' as const, label:name})
 
 async function chooseProject(view:Awaited<ReturnType<typeof mount>>, name:string) {
-  if (!view.find(projectOption(name))) await view.press({label:'Show projects'})
-  await view.press(projectOption(name))
+  const options = view.find(projectSelect)?.props.options as {value:string;label:string}[]
+  const option = options.find(item=>item.label===name)
+  if (!option) throw new Error('Project missing from dropdown: '+name)
+  await view.select(projectSelect,option.value)
 }
 
 const local = {id:'one', name:'Example', kind:'git' as const, local:true, hidden:false, workspaces:3, working:2, waiting:1, partial:false}
@@ -196,7 +199,7 @@ test('origin replacement removes the previous repository from All and the select
   await view.unmount()
 })
 
-test('project autocomplete sorts the inventory and searches without changing the active view', async () => {
+test('the first interaction is a native dropdown; browsing and optional search preserve the active coordinator', async () => {
   const projects = [
     {...local,id:'ten',name:'Project 10'}, {...local,id:'z',name:'Alpha',local:false},
     {...local,id:'reserved',name:'all'}, {...local,id:'two',name:'project 2'},
@@ -211,50 +214,52 @@ test('project autocomplete sorts the inventory and searches without changing the
   }})})
   const type = (text:string) => view.type(projectField,text,{replace:true})
   const options = () => view.findAll({type:'ListItem'}).map(item=>item.label)
-  const committed = () => view.find(projectField)?.props.placeholder
+  const browse = () => view.find(projectSelect)?.props.options as {value:string;label:string}[]
+  const search = () => view.select(projectSelect,'search')
   const expected = ['All','all (local, git, reserved)','alpha (local, git, a)','Alpha (remote, git, z)','Example','project 2','Project 10']
-  assert.equal(view.findAll({type:'Input'}).length,1)
-  assert.equal(view.find({type:'Select'}),null)
-  assert.equal(committed(),'All')
-  assert.equal(view.valueOf(projectField),'')
-  assert.deepEqual(options(),[])
-
-  await view.submit(projectField)
-  assert.deepEqual(options(),expected)
-  assert.equal(view.find(projectOption('All'))?.props.current,true)
+  assert.equal(view.find(projectField),null)
+  assert.equal(view.valueOf(projectSelect),'all')
+  assert.deepEqual(browse().map(item=>item.label),[...expected,'Search all projects…'])
   await view.post('dashboard.inventoryChanged',{projects:[...projects].reverse(),partial:false})
-  assert.deepEqual(options(),expected)
-  await view.press({label:'Close project list'})
-  assert.deepEqual(options(),[])
+  assert.deepEqual(browse().map(item=>item.label),[...expected,'Search all projects…'])
+  await chooseProject(view,'Project 10')
+  assert.equal(view.valueOf(projectSelect),'project:ten')
+  await chooseProject(view,'All')
 
+  await search()
+  assert.equal(view.find(projectSelect),null)
+  assert.deepEqual(options(),expected)
   await type(' PROJect ')
   assert.ok(view.find({text:'All projects'}))
   assert.deepEqual(options(),['project 2','Project 10'])
   await view.submit(projectField)
-  assert.equal(committed(),'project 2')
-  assert.equal(view.valueOf(projectField),'')
+  assert.equal(view.valueOf(projectSelect),'project:two')
+  assert.equal(view.find(projectField),null)
   assert.deepEqual(options(),[])
   assert.ok(view.find({text:'Read-only project view.'}))
 
+  await search()
   await type('ALPHA')
   await view.press(projectOption('Alpha (remote, git, z)'))
-  assert.equal(committed(),'Alpha (remote, git, z)')
+  assert.equal(view.valueOf(projectSelect),'project:z')
+  await search()
   await type('absent')
   assert.ok(view.find({text:'No matching projects.'}))
   await view.submit(projectField)
   assert.ok(view.find({text:'No matching projects.'}))
-  await view.press({label:'Close project list'})
-  assert.equal(committed(),'Alpha (remote, git, z)')
+  await view.press({label:'Close project search'})
+  assert.equal(view.valueOf(projectSelect),'project:z')
+  await search()
   assert.equal(view.valueOf(projectField),'')
-  await view.press({label:'Show projects'})
   assert.equal(view.find(projectOption('Alpha (remote, git, z)'))?.props.current,true)
 
   await type('all')
   await view.press(projectOption('All'))
-  assert.equal(committed(),'All')
+  assert.equal(view.valueOf(projectSelect),'all')
   await view.post('dashboard.inventoryChanged',{partial:false,projects:Array.from({length:15},(_,i)=>({
     ...local,id:'item'+i,name:'Item '+i
   }))})
+  await search()
   await type('item')
   assert.equal(view.find({type:'Select'}),null)
   assert.deepEqual(options(),Array.from({length:12},(_,i)=>'Item '+i))
@@ -264,10 +269,35 @@ test('project autocomplete sorts the inventory and searches without changing the
   assert.ok(view.find(projectOption('Item 0')))
   await view.press({text:'Next projects'})
   await view.press(projectOption('Item 13'))
-  assert.equal(committed(),'Item 13')
-  assert.equal(view.valueOf(projectField),'')
+  assert.equal(view.valueOf(projectSelect),'project:item13')
+  assert.equal(view.find(projectField),null)
   assert.deepEqual(options(),[])
   assert.deepEqual(actions,[])
+  assert.deepEqual(view.errors,[])
+  assert.deepEqual(view.warnings,[])
+  await view.unmount()
+})
+
+test('a full 500-project directory stays searchable and keeps the chosen out-of-range project visible', async () => {
+  const projects=Array.from({length:499},(_,i)=>({...local,id:'p'+i,name:'Build '+i}))
+  projects.push({...local,id:'studio',name:'Studio Café'})
+  const view=await mount(panel,{locale:'en-US',host:mockHost({requests:{
+    'dashboard.inventory':()=>({projects,partial:false}),'dashboard.get':()=>({...fresh,status:'Running'}),
+    'dashboard.overview':()=>({observedAt:1,partial:false,projects:[]})
+  }})})
+  const visible=()=>view.find(projectSelect)?.props.options as {value:string;label:string}[]
+  assert.equal(visible().length,500)
+  assert.deepEqual(visible().slice(0,2).map(item=>item.value),['all','search'])
+  assert.ok(!visible().some(item=>item.value==='project:studio'))
+  await view.select(projectSelect,'search')
+  await view.type(projectField,'cafe stu')
+  assert.deepEqual(view.findAll({type:'ListItem'}).map(item=>item.label),['Studio Café'])
+  await view.submit(projectField)
+  assert.equal(view.valueOf(projectSelect),'project:studio')
+  assert.ok(visible().some(item=>item.value==='project:studio'))
+  assert.equal(visible().length,500)
+  await view.select(projectSelect,'all')
+  assert.equal(view.valueOf(projectSelect),'all')
   assert.deepEqual(view.errors,[])
   assert.deepEqual(view.warnings,[])
   await view.unmount()
@@ -285,6 +315,7 @@ test('discovery is read-only and onboarding is explicit', async () => {
   const view = await mount(panel, { host })
   assert.deepEqual(actions, [])
   assert.equal(view.find({ text: 'Start' }), null)
+  await view.select(projectSelect,'search')
   await view.type(projectField,'exam')
   assert.deepEqual(actions,[])
   await view.press(projectOption('Example'))
