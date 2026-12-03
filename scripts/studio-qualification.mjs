@@ -32,7 +32,7 @@ async function account(request = gh) {
 async function participant() {
   const [user, revision] = await Promise.all([account(), exec('git', ['-C', root, 'rev-parse', 'HEAD'])])
   const hash = createHash('sha256')
-  for (const path of ['scripts/studio-qualification.mjs', 'src/github.ts', 'src/shared-stage.ts', 'src/metadata.ts', 'src/workflow.ts', 'src/labels.ts']) {
+  for (const path of ['scripts/studio-qualification.mjs', 'src/github.ts', 'src/shared-stage.ts', 'src/effort.ts', 'src/metadata.ts', 'src/workflow.ts', 'src/labels.ts']) {
     hash.update(path).update('\0').update((await readFile(join(root, path), 'utf8')).replaceAll('\r\n', '\n')).update('\0')
   }
   return { user, host: hostname(), platform: process.platform, node: process.version, pid: process.pid,

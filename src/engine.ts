@@ -1,4 +1,4 @@
-import { stageDue, stageSample, type StageAttempt } from './shared-stage'
+import { stageDue, stageSample, taskEffort, type StageAttempt } from './shared-stage'
 import { checkPublication } from './publication'
 import { readAuthority, validateAuthority, type AuthorityPin } from './authority'
 import { workflowState } from './workflow'
@@ -549,7 +549,9 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
       const ctx = await get<Context>('context')
       return Promise.all((run?.tasks ?? []).map(async t => {
         const ci = t.pr ? await get<{head:string;detail:string}>('ci.' + t.number) : null
+        const effort = run?.status==='running' ? taskEffort(t) : undefined
         return {id:String(t.number),issue:'#' + t.number,title:t.title,stage:stages[t.phase],
+        ...(effort ? {effort} : {}),
         ...(['working','reviewing'].includes(t.phase) && t.assignment ? {role:t.assignment.role} : {}),
         state:t.paused ? 'Paused / ' + workflowState(t) : workflowState(t),agent:provider(run!.config,t,['review','reviewing'].includes(t.phase) ? 'review' : t.attempts ? 'remediation' : 'implementation'),...(t.workspace ? {workspace:t.workspace} : {}),...(t.pr && t.url ? {pr:t.url} : {}),dependencies:t.dependsOn.map(n => '#' + n),
         validation:[t.reason,ci && ci.head === t.head ? ci.detail : null,t.approvedHead ? 'Review recorded for ' + t.approvedHead : null].filter(Boolean).join(' | ') || 'Awaiting evidence',

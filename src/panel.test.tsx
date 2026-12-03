@@ -10,6 +10,46 @@ const fresh: DashboardSnapshot = {
   modes: [], controls: [], tasks: [], activity: [], audit: []
 }
 
+test('remaining effort follows the current assignment across aggregate and selected views',async()=>{
+  const now=Date.now()
+  const task:DashboardTask={id:'task-8',issue:'#8',title:'Rebuild search index',stage:'active',state:'IMPLEMENTING',role:'author',
+    journal:true,effort:{percentRemaining:40,completedUnits:6,remainingUnits:4,observedAt:now},validation:'Awaiting review',
+    retries:0,actions:[],dependencies:[],activity:[]}
+  let dashboard:DashboardSnapshot={...fresh,revision:now,onboarded:true,observedRepository:'team/repo',tasks:[task]}
+  const view=await mount(panel,{host:mockHost({requests:{
+    'dashboard.get':()=>dashboard,'dashboard.inventory':()=>inventory,
+    'dashboard.overview':()=>({observedAt:1,partial:false,projects:[]})
+  }})})
+  const bar={type:'Progress' as const,label:'#8 estimated implementation effort remaining'}
+  assert.equal(view.find(bar)?.props.value,40)
+  assert.ok(view.find({text:'40% remaining'}))
+  await view.select({label:'Orca project'},'project:one')
+  assert.equal(view.find(bar)?.props.value,40)
+  await view.press({label:'Inspect #8'})
+  assert.ok(view.find({text:'4 of 10 planned effort units remaining'}))
+  async function change(next:Partial<DashboardTask>) {
+    dashboard={...dashboard,revision:dashboard.revision+1,tasks:[{...task,...next}]}
+    await view.post('dashboard.changed',dashboard)
+  }
+  await change({effort:{...task.effort!,observedAt:now-16*60_000}})
+  assert.equal(view.find(bar),null)
+  assert.ok(view.find({text:'Last agent estimate · Stale'}))
+  await change({state:'Paused / IMPLEMENTING'})
+  assert.equal(view.find(bar),null)
+  assert.ok(view.find({text:'Paused · Last agent estimate'}))
+  await change({state:'REVIEWING',stage:'review',role:'reviewer',effort:undefined})
+  assert.equal(view.find({type:'Progress'}),null)
+  assert.ok(view.find({text:'Review · Awaiting agent estimate'}))
+  await change({state:'REVIEWING',stage:'review',role:'reviewer',effort:{...task.effort!,completedUnits:10,remainingUnits:0,percentRemaining:0}})
+  assert.equal(view.find({type:'Progress',label:'#8 estimated review effort remaining'})?.props.value,0)
+  assert.ok(view.find({type:'Badge',text:'Reviewing'}))
+  await change({stage:'complete',state:'COMPLETE'})
+  assert.equal(view.find({type:'Progress'}),null)
+  assert.deepEqual(view.errors,[])
+  assert.deepEqual(view.warnings,[])
+  await view.unmount()
+})
+
 test('a newer peer handoff replaces cached stages while verified local controls stay bound to their tasks',async()=>{
   const old:DashboardTask={id:'old-local',journal:true,issue:'#1',title:'Former author',stage:'active',state:'IMPLEMENTING',
     workspace:'old-workspace',actions:['pause'],validation:'Old claim',activity:[],retries:0,dependencies:[]}

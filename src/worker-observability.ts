@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer'
+import { parseReportedEffort } from './effort'
 import { freemem, totalmem } from 'node:os'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -18,7 +19,17 @@ export async function readLedger(repository: string, gh: GhRunner, record?: (cla
     if (result.errors?.length || result.data?.repository?.nameWithOwner?.toLowerCase() !== repository.toLowerCase()) throw new Error('Ledger unavailable')
     return result.data.repository
   }
-  const tree = await query('object(expression:"refs/heads/' + coordinationBranch + ':claims"){__typename ... on Tree {entries{name oid type}}}')
+  let ref = 'refs/heads/'+coordinationBranch
+  let snapshotHead:string|undefined
+  if (record) {
+    const snapshot = await query('ref(qualifiedName:"'+ref+'"){target{oid}}')
+    if (snapshot.ref === null) return {claims:[],partial:false}
+    const head = snapshot.ref?.target?.oid
+    if (typeof head!=='string' || !/^[a-f0-9]{40}$/.test(head)) throw new Error('Coordination revision unavailable')
+    snapshotHead=head
+    ref=head
+  }
+  const tree = await query('object(expression:"' + ref + ':claims"){__typename ... on Tree {entries{name oid type}}}')
   if (tree.object === null) return { claims: [], partial: false }
   if (tree.object?.__typename !== 'Tree' || !Array.isArray(tree.object.entries)) throw new Error('Ledger directory unavailable')
   const files = (tree.object.entries as {name:string; oid:string; type:string}[]).slice().sort((a,b) =>
@@ -51,7 +62,7 @@ export async function readLedger(repository: string, gh: GhRunner, record?: (cla
       } catch { partial = true }
     }
   }
-  return { claims, partial }
+  return { claims, partial, ...(snapshotHead ? {snapshotHead} : {}) }
 }
 
 export async function availableAgents() {
@@ -129,6 +140,8 @@ export function boundDashboard(view: DashboardSnapshot, completeTaskSources = tr
     if (task.agent) item.agent = display(task.agent,48)
     if (task.journal) item.journal = true
     if (task.role) item.role = task.role
+    const effort = parseReportedEffort(task.effort)
+    if (effort) item.effort = effort
     if (task.workspace && task.workspace.length <= 256 && display(task.workspace,256) === task.workspace) item.workspace = task.workspace
     const pr = projectPull(task.pr,repository)
     if (pr) item.pr = pr

@@ -2,7 +2,6 @@ import type { GhRunner } from './github'
 import type { DashboardTask, TaskStage } from './protocol'
 import { display, readLedger, type ProgressClaim } from './worker-observability'
 import { parseSharedStage, type SharedStage } from './shared-stage'
-import { coordinationBranch } from './github'
 
 type Issue = { number:number; title:string }
 type Pull = {
@@ -32,6 +31,7 @@ function withOwnerReport(task:DashboardTask,claim:ProgressClaim,report?:SharedSt
   if (!task.pr && ['review','ci','merge'].includes(stage)) return task
   if (stage==='merge' && ['CI pending','Review required'].includes(task.state)) return task
   if (report.role) task.role=report.role
+  if (report.effort && Date.now()-report.effort.observedAt<=15*60_000) task.effort=report.effort
   if (report.provider) task.agent=report.provider
   task.retries=report.attempts
   task.activity.unshift(claim.developer+' reported '+report.state.toLowerCase().replace(/_/g,' ')+' at '+new Date(report.at).toISOString())
@@ -85,7 +85,8 @@ export async function readTeamProgress(repository:string, gh:GhRunner) {
     const batch = records.slice(i,i+20)
     // Only validated positive ledger issue/PR numbers are interpolated into the static field selection.
     const fields = batch.map((c,n)=>'i'+n+':issue(number:'+c.issue+'){number title}'+
-      (c.state==='active' ? ' s'+n+':object(expression:"refs/heads/'+coordinationBranch+':progress/'+c.issue+'.json"){... on Blob{byteSize isTruncated text}}' : '')+
+      (c.state==='active' ? ' s'+n+':object(expression:"'+ledger.snapshotHead+':progress/'+c.issue+'.json"){... on Blob{oid byteSize isTruncated text}}'+
+        ' e'+n+':object(expression:"'+ledger.snapshotHead+':progress/'+c.issue+'.effort.json"){... on Blob{byteSize isTruncated text}}' : '')+
       (c.pr ? ' p'+n+':pullRequest(number:'+c.pr+'){number state isCrossRepository headRefName headRefOid reviewDecision mergeable commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}}' : '')).join(' ')
     const query = 'query($owner:String!,$name:String!){repository(owner:$owner,name:$name){nameWithOwner '+fields+'}}'
     let response
@@ -105,7 +106,16 @@ export async function readTeamProgress(repository:string, gh:GhRunner) {
       if (blob && claim.generation && claim.execution && claim.state==='active') {
         if (blob.isTruncated===false && blob.byteSize<=2048 && typeof blob.text==='string') {
           try {
-            report=parseSharedStage(JSON.parse(blob.text),{...claim,generation:claim.generation,execution:claim.execution})
+            const identity={...claim,generation:claim.generation,execution:claim.execution}
+            const stage=JSON.parse(blob.text)
+            // The sibling file is the sole public source of effort. The v1 stage contains no estimate.
+            if (!('effort' in stage)) report=parseSharedStage(stage,identity)
+            const sibling=repo['e'+n]
+            if (report && sibling?.isTruncated===false && sibling.byteSize<=1024 && typeof sibling.text==='string' &&
+                typeof blob.oid==='string' && /^[a-f0-9]{40}$/.test(blob.oid)) {
+              const extra=JSON.parse(sibling.text)
+              if (extra?.version===1 && extra.stageOid===blob.oid) report=parseSharedStage({...report,effort:extra.effort},identity)
+            }
           } catch { /* Malformed reports cannot supply a stage. */ }
         }
         if (!report) partial=true

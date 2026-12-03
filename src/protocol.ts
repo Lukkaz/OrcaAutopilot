@@ -1,3 +1,6 @@
+import type { EffortEstimate } from './effort'
+
+export type ReportedEffort = Omit<EffortEstimate, 'assignment'>
 export type TaskAction = 'queue' | 'pause' | 'cancel' | 'retry' | 'review' | 'approve'
 export type AutomationMode = 'observe' | 'assisted' | 'automatic'
 export type TaskStage = 'queue' | 'active' | 'review' | 'ci' | 'merge' | 'blocked' | 'complete'
@@ -18,6 +21,7 @@ export type NewIssue = { repository: TaskRepository; title: string; body: string
 export type Ownership = { issue: number; installation: string; developer: string; execution: string; heartbeatAt: number; expiresAt: number }
 
 export interface DashboardTask {
+  effort?: ReportedEffort
   journal?: true
   role?: 'author' | 'reviewer'
   id: string

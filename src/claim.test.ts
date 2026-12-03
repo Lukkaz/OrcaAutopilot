@@ -1,6 +1,7 @@
 import { assert, test } from 'orca/testing'
 import { GitHub, acquisitionExcluded, type ClaimOwner } from './github'
 import { createHash } from 'node:crypto'
+import { Buffer } from 'node:buffer'
 
 function fixture() {
   let generation = 1
@@ -29,8 +30,9 @@ function fixture() {
       files.set(fields.path,atob(fields.content))
       if (fields.stagePath) {
         assert.match(fields.query,/expectedHeadOid:\$oid/)
-        assert.match(fields.query,/additions:\[\{path:\$path,contents:\$content\},\{path:\$stagePath,contents:\$stageContent\}\]/)
+        assert.match(fields.query,/additions:\[\{path:\$path,contents:\$content\},\{path:\$stagePath,contents:\$stageContent\},\{path:\$effortPath,contents:\$effortContent\}\]/)
         files.set(fields.stagePath,atob(fields.stageContent))
+        files.set(fields.effortPath,atob(fields.effortContent))
       }
       generation++
       versions.set(oid(),files)
@@ -236,6 +238,17 @@ test('a stage and its heartbeat share one fenced commit and keep the strict clai
     execution:claim.execution,at:renewed.heartbeatAt})
   assert.deepEqual(await client.readClaim(4),renewed)
   const sidecar=f.file('progress/4.json')
+  assert.equal(f.file('progress/4.effort.json'),'null')
+  const effort={observedAt:renewed.heartbeatAt,completedUnits:2,remainingUnits:6,percentRemaining:75}
+  await client.renew(renewed,60000,3,{...stage,effort})
+  const original={...stage,version:1,issue:4,generation:claim.generation,execution:claim.execution,at:renewed.heartbeatAt}
+  const pretty=JSON.stringify(original,null,2)+'\n'
+  const blob=(value:string)=>createHash('sha1').update('blob '+Buffer.byteLength(value)+'\0'+value).digest('hex')
+  assert.equal(f.file('progress/4.json'),pretty)
+  assert.deepEqual(JSON.parse(f.file('progress/4.effort.json')!),{version:1,stageOid:blob(pretty),effort})
+  assert.notEqual(blob(pretty),blob(JSON.stringify(original)))
+  await client.renew(renewed,60000,3,stage)
+  assert.equal(f.file('progress/4.effort.json'),'null')
   await client.release(renewed)
   await client.acquire(4,owner('two'),60000)
   await assert.rejects(client.renew(renewed,60000,3,stage),/ownership/)
