@@ -1,5 +1,5 @@
 import { assert, test } from 'orca/testing'
-import { readOverview } from './overview'
+import { observedTasks, readOverview } from './overview'
 import type { DashboardTask } from './protocol'
 
 test('overview observes consented repositories once, retains partial sources and resolves duplicate issues',async()=>{
@@ -23,8 +23,43 @@ test('overview observes consented repositories once, retains partial sources and
   assert.deepEqual(overview.projects.map(p=>p.projectId),['a','clone','b','changed'])
   assert.deepEqual(overview.projects[0].tasks.map(t=>[t.issue,t.state,t.actions]),[['#1','Merged',[]],['#2','Claimed',[]]])
   assert.equal(overview.projects[0].tasks[0].pr,merged.pr)
+  assert.equal(overview.projects[2].tasks[0].pr,undefined)
   assert.equal(overview.projects[0].localInstallation,'self')
   assert.equal(overview.projects[0].policy?.branchProtection,'disabled')
   assert.deepEqual(overview.projects[2].sources,{tasks:'current',claims:'current',stations:'unavailable'})
   assert.deepEqual(overview.projects[3].sources,{tasks:'unavailable',claims:'unavailable',stations:'unavailable'})
+})
+
+test('handoff uses the ledger that supplied the stage even without a local installation ID',async()=>{
+  const local:DashboardTask={id:'1',issue:'#1',title:'Issue',stage:'active',state:'Implementing',dependencies:[],validation:'',activity:[],actions:['pause'],retries:0}
+  const review:DashboardTask={...local,stage:'review',state:'REVIEWING',role:'reviewer',agent:'claude',actions:[]}
+  const owner={issue:1,installation:'other',execution:'peer',developer:'bob',heartbeatAt:Date.now(),expiresAt:Date.now()+60000}
+  let otherLedgerReads=0
+  const profile={project:'p',consent:'team/a',mode:'assisted' as const}
+  const result=await readOverview([profile],{truncated:false,projects:[{id:'p',kind:'git',hostId:'local',path:'p'}]},{
+    origin:async()=>profile.consent,installation:async()=>undefined,tracked:async()=>[local],
+    ready:async()=>({tasks:[],base:'main',branchProtection:'unknown'}),
+    progress:async()=>({tasks:[review],partial:false,ledger:{claims:[owner],partial:false}}),
+    claims:async()=>{otherLedgerReads++; return {claims:[],partial:false}},stations:async()=>[]
+  })
+  assert.equal(otherLedgerReads,0)
+  assert.equal(result.projects[0].tasks[0].state,'REVIEWING')
+  assert.deepEqual(result.projects[0].tasks[0].actions,[])
+  assert.deepEqual(result.projects[0].claims,[owner])
+  const [expired]=observedTasks([],[],[review],[{...owner,expiresAt:Date.now()-1}])
+  assert.equal(expired.state,'Lease expired')
+  assert.equal(expired.agent,undefined)
+  assert.equal(expired.role,undefined)
+})
+
+test('ownership-only results populate partial task rows',async()=>{
+  const profile={project:'p',consent:'team/a',mode:'observe' as const}
+  const unavailable=async()=>{throw new Error('offline')}
+  const result=await readOverview([profile],{truncated:false,projects:[{id:'p',kind:'git',hostId:'local',path:'p'}]},{
+    origin:async()=>profile.consent,installation:unavailable,tracked:unavailable,ready:unavailable,progress:unavailable,
+    claims:async()=>({claims:[{issue:42,installation:'peer',developer:'bob',execution:'run',heartbeatAt:Date.now(),expiresAt:Date.now()+60000}],partial:false}),
+    stations:unavailable
+  })
+  assert.equal(result.projects[0].sources.tasks,'partial')
+  assert.equal(result.projects[0].tasks[0].issue,'#42')
 })

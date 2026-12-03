@@ -1,5 +1,5 @@
 import {
-  atom, Badge, Box, Button, Card, Code, Grid, Heading, IconButton, Image, Input, Textarea, Link, plugin, read, Row, Select, Separator, set,
+  atom, Badge, Box, Button, Card, Code, env, Grid, Heading, IconButton, Image, Input, Textarea, Link, plugin, read, Row, Select, Separator, set,
   Spinner, Stack, Text, type PanelContext, type Tone
 } from 'orca'
 import type { Overview, ProjectInventory, IssuePreview, TaskRepository, AutomationMode, DashboardAction, DashboardSnapshot, DashboardTask } from './protocol'
@@ -8,6 +8,7 @@ const inventory = atom<ProjectInventory | null>(null)
 const inventoryError = atom('')
 const inventoryLoading = atom(false)
 const selectedProject = atom<string | null>(null)
+const projectSearch = atom('')
 const projectPage = atom(0)
 const overview = atom<Overview | null>(null)
 const overviewError = atom('')
@@ -164,6 +165,7 @@ async function request(action?: DashboardAction | 'tick', expectedProject?: stri
 
 export function setup(ctx: PanelContext) {
   set(selectedProject,null)
+  set(projectSearch,'')
   ctx.subscriptions.push(plugin.on('dashboard.changed', receive), plugin.on('dashboard.inventoryChanged',value=>{
     inventoryUpdate(value)
     if (Date.now()-lastOverviewRequest>=5*60_000) void refreshOverview()
@@ -341,6 +343,7 @@ function canSelect(p: Project, coordinator: DashboardSnapshot | null) {
   return p.local && !p.hidden && p.kind === 'git' && !!coordinator && !['Running','Paused','Blocked'].includes(coordinator.status)
 }
 async function selectProject(id: string | null) {
+  set(projectSearch,'')
   set(selectedProject,id)
   set(expandedTask,null)
   set(drawer,null)
@@ -574,13 +577,43 @@ function aggregateDashboard(all:ProjectInventory|null,coordinator:DashboardSnaps
 }
 
 function projectOptions(projects: Project[]) {
-  const names = new Set<string>(), duplicates = new Set<string>()
-  for (const p of projects) {
-    if (names.has(p.name)) duplicates.add(p.name)
-    names.add(p.name)
+  const names = new Intl.Collator(env.locale, { sensitivity:'base', numeric:true })
+  const ordered = [...projects].sort((a,b) => names.compare(a.name,b.name) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  return [{value:'all',label:'All'}, ...ordered.map((p,i) => {
+    const ambiguous = names.compare(p.name,'All') === 0 ||
+      (i > 0 && names.compare(p.name,ordered[i-1].name) === 0) ||
+      (i+1 < ordered.length && names.compare(p.name,ordered[i+1].name) === 0)
+    const label = ambiguous ? p.name+' ('+(p.local?'local':'remote')+', '+p.kind+', '+p.id+')' : p.name
+    return {value:'project:'+p.id,label}
+  })]
+}
+
+function projectPicker(projects: Project[], selected: string | null) {
+  const options = projectOptions(projects)
+  const query = read(projectSearch)
+  const search = (text:string) => text.trim().normalize('NFC').toLocaleLowerCase(env.locale)
+  const matchesFor = (text:string) => {
+    const term = search(text)
+    return options.filter(option => search(option.label).includes(term))
   }
-  return [{value:'all',label:'All'}, ...projects.map(p => ({value:'project:'+p.id,
-    label:duplicates.has(p.name) || p.name==='All' ? p.name+' ('+(p.local?'local':'remote')+', '+p.kind+', '+p.id+')' : p.name}))]
+  const searching = !!query.trim()
+  const matches = searching ? matchesFor(query) : []
+  const choose = (value:string) => selectProject(value === 'all' ? null : value.slice(8))
+  return <Stack gap="xs">
+    <Input type="search" label="Search projects" labelHidden value={query} placeholder="Search projects"
+      onChange={text=>set(projectSearch,text)} onSubmit={text=>{
+        const first = text.trim() && matchesFor(text)[0]
+        if (first) return choose(first.value)
+      }}/>
+    {!searching && <Select label="Orca project" value={selected ? 'project:'+selected : 'all'}
+      options={options} onChange={choose}/>}
+    {searching && matches.slice(0,8).map(option=><Button key={option.value} size="sm"
+      onPress={()=>choose(option.value)}>{option.label}</Button>)}
+    {searching && !matches.length && <Text muted>No matching projects.</Text>}
+    {matches.length > 8 && <Select label="More matching projects" value="" placeholder="Choose a project"
+      options={matches.slice(8)} onChange={choose}/>}
+    {!!query && <Button size="sm" variant="ghost" onPress={()=>set(projectSearch,'')}>Clear search</Button>}
+  </Stack>
 }
 
 export default function Panel() {
@@ -610,9 +643,7 @@ export default function Panel() {
       <Badge tone={data?.status === 'Running' ? 'success' : data?.status === 'Blocked' ? 'warning' : 'neutral'}>{data?.status ?? (selected ? 'Project' : 'All projects')}</Badge></Row>
     </Row>
     {failure && <Card title="Request failed"><Text>{failure}</Text></Card>}
-    <Select label="Orca project" value={selected ? 'project:' + selected : 'all'}
-      options={projectOptions(all?.projects ?? [])}
-      onChange={value => selectProject(value === 'all' ? null : value.slice(8))}/>
+    {projectPicker(all?.projects ?? [],selected)}
     {selected && <Heading level={2}>{project?.name ?? 'Project unavailable'}</Heading>}
     {read(inventoryError) && <Card title="Inventory unavailable"><Text>{read(inventoryError)}</Text></Card>}
     {!all && read(inventoryLoading) && <Spinner label="Loading project inventory"/>}

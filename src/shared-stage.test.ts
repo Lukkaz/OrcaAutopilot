@@ -12,7 +12,7 @@ test('stage reporting carries only controlled execution metadata and rate limits
   const claim={issue:42,generation:2,execution:'run-42',heartbeatAt:1000}
   const record={...sample,version:1,issue:42,generation:2,execution:'run-42',at:1000}
   assert.deepEqual(parseSharedStage(record,claim),record)
-  for (const extra of [{issue:41},{generation:1},{execution:'old'},{at:2000},{role:'machine'},
+  for (const extra of [{issue:41},{generation:1},{execution:'old'},{at:999},{at:2000},{role:'machine'},
     {head:'invalid'},{provider:'unset'},{body:'private'},{attempts:-1},{state:'invented'}]) {
     assert.equal(parseSharedStage({...record,...extra},claim),undefined)
   }

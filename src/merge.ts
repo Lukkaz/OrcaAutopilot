@@ -24,6 +24,16 @@ type Pr = {
   mergeQueue: {id: string} | null; mergeQueueEntry: {headCommit: {oid:string}} | null
   changedFiles: number
 }
+type HumanReview = {state:string; commit_id:string; user:{login:string;type:string}}
+function independentlyApproved(reviews:HumanReview[], head:string, viewer:string, author:string, reviewers:string[]) {
+  requireFact(reviews.length<100,'Incomplete review history')
+  return reviews.some((review,i)=>{
+    const login = review.user?.login?.toLowerCase()
+    return review.state==='APPROVED' && review.commit_id===head && review.user.type==='User' && login!==viewer &&
+      login!==author.toLowerCase() && reviewers.some(h=>h.toLowerCase()===login) &&
+      !reviews.slice(i+1).some(later=>later.user?.login?.toLowerCase()===login && ['DISMISSED','CHANGES_REQUESTED'].includes(later.state))
+  })
+}
 const readPr = 'query($owner:String!,$name:String!,$n:Int!){viewer{login} repository(owner:$owner,name:$name){pullRequest(number:$n){id state headRefOid baseRefOid baseRefName author{login} isDraft reviewDecision isCrossRepository changedFiles mergeQueue{id} mergeQueueEntry{headCommit{oid}}}}}'
 const enqueue = 'mutation($pr:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$pr,expectedHeadOid:$head,jump:false}){mergeQueueEntry{id}}}'
 const locks = new Map<string,Promise<void>>()
@@ -95,22 +105,17 @@ export async function mergeEligible(repository: string, pr: number, expectedHead
     requireFact(policy.checks.every(c=>enforced.some(e=>e.context===c.name && e.integration_id===c.appId)) &&
       enforced.every(e=>policy.checks.some(c=>e.context===c.name && e.integration_id===c.appId)),
       'Trusted CI identities differ from enforced checks on the target branch')
+    const readReviews = () => api<HumanReview[]>('pulls/'+pr+'/reviews?per_page=100')
     const [files,reviews,runs] = await Promise.all([
       api<{filename:string;previous_filename?:string;status:string}[]>('pulls/'+pr+'/files?per_page=100'),
-      api<{state:string;commit_id:string;user:{login:string;type:string}}[]>('pulls/'+pr+'/reviews?per_page=100'),
+      readReviews(),
       api<{total_count:number;check_runs:{id:number;name:string;details_url:string;head_sha:string;status:string;conclusion:string;app:{id:number;slug:string}}[]}>('commits/'+expectedHead+'/check-runs?filter=latest&per_page=100')
     ])
     requireFact(files.length===row.changedFiles && files.length>0 && files.every(f=>f.filename && (f.status!=='renamed'||f.previous_filename)),'Incomplete changed-file list')
     const paths = files.flatMap(f=>f.previous_filename ? [f.filename,f.previous_filename] : [f.filename])
     checkPaths(paths)
     requireFact(!paths.some(path=>policy.sensitivePaths.some(p=>path.toLowerCase()===p.toLowerCase() || path.toLowerCase().startsWith(p.toLowerCase()+'/'))),'Protected path requires manual merge')
-    requireFact(reviews.length<100,'Incomplete review history')
-    if (row.reviewDecision!=='APPROVED' || !reviews.some((r,i)=>{
-      const login = r.user?.login?.toLowerCase()
-      return r.state==='APPROVED' && r.commit_id===expectedHead && r.user.type==='User' &&
-        login!==viewer && login!==row.author.login.toLowerCase() && policy.humanReviewers.some(h=>h.toLowerCase()===login) &&
-        !reviews.slice(i+1).some(later=>later.user?.login?.toLowerCase()===login && ['DISMISSED','CHANGES_REQUESTED'].includes(later.state))
-    })) return 'waiting'
+    if (row.reviewDecision!=='APPROVED' || !independentlyApproved(reviews,expectedHead,viewer,row.author.login,policy.humanReviewers)) return 'waiting'
     requireFact(runs.total_count===runs.check_runs.length && policy.checks.every(c=>{
       const hits = runs.check_runs.filter(r=>r.name===c.name)
       return hits.length===1 && hits[0].head_sha===expectedHead && hits[0].app?.id===c.appId &&
@@ -132,9 +137,10 @@ export async function mergeEligible(repository: string, pr: number, expectedHead
         workflow.conclusion==='success' && job.head_sha===expectedHead && String(job.run_id)===jobPath[2] &&
         job.check_run_url?.toLowerCase()===checkUrl.toLowerCase() && job.conclusion==='success','GitHub Actions workflow or job did not match the trusted run')
     }
-    const latest = (await snapshot()).row
+    const [{row:latest,viewer:latestViewer},latestReviews] = await Promise.all([snapshot(),readReviews()])
+    requireFact(latestViewer===viewer,'GitHub viewer changed during verification')
     requireFact(matches(latest,intent) && latest.id===row.id && latest.baseRefOid===row.baseRefOid && eligible(latest),'PR changed during verification')
-    if (latest.reviewDecision!=='APPROVED') return 'waiting'
+    if (latest.reviewDecision!=='APPROVED' || !independentlyApproved(latestReviews,expectedHead,latestViewer,latest.author.login,policy.humanReviewers)) return 'waiting'
     await verifyOwnership()
     const reserved = await policy.reserveIntent(intent)
     if (reserved) {

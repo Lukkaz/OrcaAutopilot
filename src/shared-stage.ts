@@ -16,7 +16,7 @@ export function parseSharedStage(raw:unknown, claim:ClaimIdentity): SharedStage 
   if (s.version!==1 || !Number.isSafeInteger(s.issue) || s.issue<1 || s.issue!==claim.issue ||
       !Number.isSafeInteger(s.generation) || s.generation<1 || s.generation!==claim.generation ||
       typeof s.execution!=='string' || !/^[a-zA-Z0-9_.-]{1,160}$/.test(s.execution) || s.execution!==claim.execution ||
-      !Number.isSafeInteger(s.at) || s.at<=0 || s.at>claim.heartbeatAt || !states.has(s.state) ||
+      !Number.isSafeInteger(s.at) || s.at<=0 || s.at!==claim.heartbeatAt || !states.has(s.state) ||
       !Number.isSafeInteger(s.attempts) || s.attempts<0 ||
       (s.role!==undefined && s.role!=='author' && s.role!=='reviewer') ||
       (s.provider!==undefined && s.provider!=='codex' && s.provider!=='claude') ||

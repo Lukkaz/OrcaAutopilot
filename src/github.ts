@@ -186,6 +186,8 @@ export class GitHub {
     if (!integer(issue)) throw new Error('Invalid issue number')
     const {owner, name} = this.variables()
     const tip = JSON.parse(await this.graphql(lookup, this.variables()))
+    const base = tip.data?.repository?.defaultBranchRef?.name
+    if (!base || base === coordinationBranch) throw new Error('Invalid coordination base')
     const oid = tip.data?.repository?.ref?.target?.oid
     if (tip.errors || !oidPattern.test(oid)) throw new Error('Coordination head unavailable')
     const raw = await this.graphql(read, {owner,name,expr:oid + ':' + ledgerPath(issue)}, true)
@@ -327,8 +329,9 @@ export class GitHub {
   }
   async createPr(claim: Claim, base: string, title: string, body: string) {
     const existing = await this.findPr(claim.branch,base)
+    const current = await this.verify(claim)
+    if (current.pr !== undefined && existing?.number !== current.pr) throw new Error('Claim is bound to a different or unavailable PR')
     if (existing) return existing
-    await this.verify(claim)
     try {
       await this.gh(this.api('repos/' + this.repository + '/pulls','-X','POST','-F','draft=true','-f','head=' + claim.branch,'-f','base=' + base,'-f','title=' + title,'-f','body=' + body))
     } catch (error) {

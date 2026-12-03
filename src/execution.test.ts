@@ -228,6 +228,8 @@ test('publishes a prefixed local branch to the unprefixed claimed branch in a lo
     assert.equal(destination,'origin')
     return pushCommit(cwd,target,spec)
   })
+  await assert.rejects(() => isolated.publish!(f.config,f.task,async () => {throw new Error('Claim expired')}),/Claim expired/)
+  assert.equal(git(target,'for-each-ref','--format=%(refname)','refs/heads'),'')
   assert.equal(await isolated.publish!(f.config,f.task),f.task.authoredHead)
   assert.equal(git(target,'for-each-ref','--format=%(refname)','refs/heads'),'refs/heads/' + f.task.branch)
   git(path,'config','url.https://example.test/unrelated.git.pushInsteadOf','https://github.com/owner/repo.git')
@@ -256,6 +258,13 @@ test('stop covers a journaled launch before the host reports an agent', () => lo
   f.task.completedTerminals = [{id:'reader',stateStartedAt:42}]
   assert.deepEqual(stopTargets(f.task,'r',[foreign]),[])
 }))
+test('stop filters legacy terminal IDs by their recorded author or review workspace', () => {
+  const t:PipelineTask={number:1,title:'Task',dependsOn:[],phase:'reviewing',attempts:0,activity:[],
+    workspace:'w',terminals:['writer','reader'],reviewWorkspaces:[{workspace:'r',terminal:'reader',branch:'review',head:oid}]}
+  const agents=t.terminals.map(terminalId=>({terminalId,state:'working'}))
+  assert.deepEqual(stopTargets(t,'w',agents),['writer'])
+  assert.deepEqual(stopTargets(t,'r',agents),['reader'])
+})
 test('idle reviewer without a receipt requires inspection and resumes polling the same session', () => localReview(async f => {
   await f.launch()
   f.task.assignment!.startedAt = Date.now() - 91_000
@@ -340,4 +349,14 @@ test('recovers a removed reviewer from a durable intent after an interrupted che
   f.task.cleanupJournal = durable
   await f.execution.cleanup(f.config,f.task)
   assert.deepEqual(f.removed,['r','w'])
+}))
+test('loss of ownership between removals preserves the remaining checkout', () => localReview(async f => {
+  await f.launch()
+  f.state.agent='done'
+  await assert.rejects(() => f.execution.cleanup(f.config,f.task,undefined,async () => {
+    if (f.removed.length) throw new Error('Claim generation changed')
+  }),/Claim generation changed/)
+  assert.deepEqual(f.removed,['r'])
+  assert.equal(f.task.cleanupJournal?.r.confirmed,true)
+  assert.equal(f.task.cleanupJournal?.w.confirmed,false)
 }))

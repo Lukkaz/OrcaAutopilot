@@ -312,6 +312,7 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
         ', completed=true, head (full final Git SHA), and detail (summary and test evidence). Then finish the turn.'
       t.assignment = {id, role:assignmentRole, startHead, workspace:w.id, startedAt:Date.now(), deadline:Date.now() + (c.agentTimeoutMs ?? 2 * 60 * 60_000)}
       const assignmentFile = file.replace(/\.json$/, '.txt')
+      checkStop()
       try {
         await writeFile(assignmentFile,prompt,{flag:'wx',mode:0o600})
       } catch (error) {
@@ -385,7 +386,7 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
       t.completedTerminals.push({id:terminal,stateStartedAt:agent.stateStartedAt})
       return {state:'done', ...report}
     },
-    async publish(c, t) {
+    async publish(c, t, beforePush) {
       const w = await workspace(t)
       const origin = await verifyOrigin(w.path, c.repository)
       const oid = await head(w.path, t.localBranch ?? t.branch)
@@ -394,11 +395,12 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
       await verifyHistory(w.path,t.baseSha,oid,c.sensitivePaths ?? [],metadata(t.body ?? '').allowedPaths ?? t.allowedPaths)
       const destination = await run('git',['remote','get-url','--push','--all','origin'],w.path)
       if (destination !== origin) throw new Error('Git rewrites the push destination; verify the selected repository')
+      await beforePush?.()
       checkStop()
       await push(w.path, 'origin', oid + ':refs/heads/' + t.branch)
       return oid
     },
-    async cleanup(c, t, checkpoint = async () => {}) {
+    async cleanup(c, t, checkpoint = async () => {}, beforeRemove) {
       if (!t.workspace || !t.approvedHead || t.approvedHead !== t.head) throw new Error('Missing approved cleanup identity')
       const reviews = t.reviewWorkspaces ?? []
       const owned = [...reviews, {workspace:t.workspace, branch:t.localBranch ?? t.branch, head:t.approvedHead}]
@@ -457,7 +459,11 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
       await checkpoint()
       for (const target of owned) {
         await verify(target)
-        if (!await absent(target.workspace)) { checkStop(); await removeWorkspace(target.workspace) }
+        if (!await absent(target.workspace)) {
+          await beforeRemove?.()
+          checkStop()
+          await removeWorkspace(target.workspace)
+        }
         if (!await absent(target.workspace)) throw new Error('Orca still lists removed worktree')
         journal[target.workspace].confirmed = true
         await checkpoint()

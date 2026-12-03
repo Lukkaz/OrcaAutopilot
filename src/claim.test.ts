@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 
 function fixture() {
   let generation = 1
+  let defaultBranch = 'main'
   let now = Date.UTC(2026, 11, 3)
   let lostResponse = false
   let truncated = false
@@ -61,11 +62,33 @@ function fixture() {
       }))
       return JSON.stringify({data:{repository:rows}})
     }
-    return JSON.stringify({data:{repository:{ref:{target:{oid:oid()}}}}})
+    return JSON.stringify({data:{repository:{defaultBranchRef:{name:defaultBranch},ref:{target:{oid:oid()}}}}})
   }
   return {gh,file:(path:string)=>versions.get(oid())!.get(path),client:()=>new GitHub('team/repo',gh), advance:()=>{now+=120_000}, lose:()=>{lostResponse=true},
+    changeDefault:(branch:string)=>{defaultBranch=branch},
     truncate:()=>{truncated=true}, seed:(path:string,text:string)=>{versions.get(oid())!.set(path,text)}}
 }
+test('claim renewal stops when the coordination branch becomes the repository default',async()=>{
+  const f=fixture(), client=f.client()
+  const claim=await client.acquire(1,owner('first'),60000)
+  const before=f.file('claims/1.json')
+  f.changeDefault('autopilot/coordination')
+  await assert.rejects(client.renew(claim,120000),/coordination base/i)
+  assert.equal(f.file('claims/1.json'),before)
+})
+test('a claim bound to a PR cannot create a replacement when the original no longer matches',async()=>{
+  const f=fixture()
+  let posts=0
+  const client=new GitHub('team/repo',async args=>{
+    if (args[1]==='list') return '[]'
+    if (args[3]==='repos/team/repo/pulls') { posts++; return '{}' }
+    return f.gh(args)
+  })
+  const initial=await client.acquire(1,owner('author'),60000)
+  const bound=await client.renew(initial,60000,5)
+  for (const claim of [initial,bound]) await assert.rejects(client.createPr(claim,'main','Title','Body'),/bound/i)
+  assert.equal(posts,0)
+})
 function owner(id: string): ClaimOwner {
   return {execution:id,installation:id,developer:'dev',branch:'autopilot-'+id}
 }

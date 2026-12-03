@@ -10,6 +10,60 @@ const fresh: DashboardSnapshot = {
   modes: [], controls: [], tasks: [], activity: [], audit: []
 }
 
+test('project autocomplete sorts the inventory and searches without changing the active view', async () => {
+  const projects = [
+    {...local,id:'ten',name:'Project 10'}, {...local,id:'z',name:'Alpha',local:false},
+    {...local,id:'reserved',name:'all'}, {...local,id:'two',name:'project 2'},
+    {...local,id:'a',name:'alpha'}, local
+  ]
+  const actions: DashboardAction[] = []
+  const running: DashboardSnapshot = {...fresh,status:'Running'}
+  const view = await mount(panel, {locale:'en-US',host:mockHost({requests:{
+    'dashboard.inventory':()=>({projects,partial:false}), 'dashboard.get':()=>running,
+    'dashboard.overview':()=>({observedAt:1,partial:false,projects:[]}),
+    'dashboard.action':action=>{ actions.push(action); return running }
+  }})})
+  const picker = {label:'Orca project'}
+  const search = {label:'Search projects'}
+  const type = (text:string) => view.type(search,text,{replace:true})
+  const labels = () => (view.find(picker)?.props.options as {label:string}[]).map(option=>option.label)
+  const expected = ['All','all (local, git, reserved)','alpha (local, git, a)','Alpha (remote, git, z)','Example','project 2','Project 10']
+  assert.deepEqual(labels(),expected)
+  await view.post('dashboard.inventoryChanged',{projects:[...projects].reverse(),partial:false})
+  assert.deepEqual(labels(),expected)
+
+  await type(' PROJect ')
+  assert.ok(view.find({text:'All projects'}))
+  assert.deepEqual(view.findAll({type:'Button',text:/^project \d+$/i}).map(item=>item.text),['project 2','Project 10'])
+  await view.submit(search)
+  assert.equal(view.valueOf(picker),'project:two')
+  assert.equal(view.valueOf(search),'')
+  assert.ok(view.find({text:'Read-only project view.'}))
+
+  await type('ALPHA')
+  await view.press({text:'Alpha (remote, git, z)'})
+  assert.equal(view.valueOf(picker),'project:z')
+  await type('absent')
+  assert.ok(view.find({text:'No matching projects.'}))
+  await view.submit(search)
+  await view.press({text:'Clear search'})
+  assert.equal(view.valueOf(picker),'project:z')
+
+  await type('all')
+  await view.press({type:'Button',text:'All'})
+  assert.equal(view.valueOf(picker),'all')
+  await view.post('dashboard.inventoryChanged',{partial:false,projects:Array.from({length:10},(_,i)=>({
+    ...local,id:'item'+i,name:'Item '+i
+  }))})
+  await type('item')
+  await view.select({label:'More matching projects'},'project:item8')
+  assert.equal(view.valueOf(picker),'project:item8')
+  assert.deepEqual(actions,[])
+  assert.deepEqual(view.errors,[])
+  assert.deepEqual(view.warnings,[])
+  await view.unmount()
+})
+
 test('discovery is read-only and onboarding is explicit', async () => {
   const actions: DashboardAction[] = []
   const host = mockHost({ requests: {
@@ -22,7 +76,9 @@ test('discovery is read-only and onboarding is explicit', async () => {
   const view = await mount(panel, { host })
   assert.deepEqual(actions, [])
   assert.equal(view.find({ text: 'Start' }), null)
-  await view.select({ label: 'Orca project' }, 'project:one')
+  await view.type({label:'Search projects'},'exam')
+  assert.deepEqual(actions,[])
+  await view.press({type:'Button',text:'Example'})
   await view.press({ text: 'Finish setup' })
   assert.deepEqual(actions, [{ type: 'selectRepository', repositoryId: 'one' }, { type: 'finishOnboarding' }])
   await view.post('dashboard.changed', fresh)

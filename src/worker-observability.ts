@@ -13,9 +13,9 @@ export type ProgressClaim = Pick<Ownership, 'issue' | 'developer' | 'heartbeatAt
 export async function readLedger(repository: string, gh: GhRunner, record?: (claim: ProgressClaim) => void) {
   const [owner, name] = repository.split('/')
   async function query(fields: string) {
-    const source = 'query($owner:String!,$name:String!){repository(owner:$owner,name:$name){' + fields + '}}'
+    const source = 'query($owner:String!,$name:String!){repository(owner:$owner,name:$name){nameWithOwner ' + fields + '}}'
     const result = JSON.parse(await gh(['api','--hostname','github.com','graphql','-f','query=' + source,'-f','owner=' + owner,'-f','name=' + name]))
-    if (result.errors || !result.data?.repository) throw new Error('Ledger unavailable')
+    if (result.errors?.length || result.data?.repository?.nameWithOwner?.toLowerCase() !== repository.toLowerCase()) throw new Error('Ledger unavailable')
     return result.data.repository
   }
   const tree = await query('object(expression:"refs/heads/' + coordinationBranch + ':claims"){__typename ... on Tree {entries{name oid type}}}')
@@ -30,7 +30,8 @@ export async function readLedger(repository: string, gh: GhRunner, record?: (cla
     if (batch.length !== Math.min(25,files.length-i)) partial = true
     if (!batch.length) continue
     const fields = batch.map((f,n) => 'c' + n + ':object(oid:"' + f.oid + '"){... on Blob {oid byteSize isTruncated text}}')
-    const data = await query(fields.join(' '))
+    const data = await query(fields.join(' ')).catch(() => undefined)
+    if (!data) { partial = true; continue }
     for (const [n,file] of batch.entries()) {
       try {
         const blob = data['c' + n]
@@ -76,8 +77,14 @@ export function display(value: string, length: number) {
     .replace(/[\u0000-\u001f\u007f]/g,' ').slice(0,length)
 }
 
+export function projectPull(url:string|undefined,repository:string|undefined) {
+  if (!url || url.length>300 || !repository) return
+  const match=/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/[1-9]\d*$/i.exec(url)
+  if (match?.[1].toLowerCase()===repository.toLowerCase()) return url
+}
+
 // Apply the same budget to RPC replies and panel events, including cold and failed discovery.
-export function boundDashboard(view: DashboardSnapshot) {
+export function boundDashboard(view: DashboardSnapshot, completeTaskSources = true, repository = view.issueRepository?.fullName) {
   const clean = (a: string[], count: number, width: number) => a.slice(0,count).map(v=>display(v,width))
   view.activity = clean(view.activity,24,128)
   view.audit = clean(view.audit,24,128)
@@ -97,7 +104,7 @@ export function boundDashboard(view: DashboardSnapshot) {
       view.issueRepository.projectId!==view.repositoryId)) delete view.issueRepository
   view.repositories = view.repositories.filter(r => display(r.id,512) === r.id)
   const tasks = view.tasks
-  if (view.resources) {
+  if (view.resources && completeTaskSources) {
     view.totals = {
       queued: tasks.filter(t => t.stage === 'queue').length,
       active: tasks.filter(t => t.stage === 'active' && t.state !== 'CLEANUP_PENDING' && t.state !== 'MERGED').length,
@@ -122,7 +129,8 @@ export function boundDashboard(view: DashboardSnapshot) {
     if (task.agent) item.agent = display(task.agent,48)
     if (task.role) item.role = task.role
     if (task.workspace && task.workspace.length <= 256 && display(task.workspace,256) === task.workspace) item.workspace = task.workspace
-    if (task.pr && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*$/i.test(task.pr) && task.pr.length<=300) item.pr = task.pr
+    const pr = projectPull(task.pr,repository)
+    if (pr) item.pr = pr
     if (task.head && /^[a-f0-9]{40}$/.test(task.head)) item.head = task.head
     const size = Buffer.byteLength(JSON.stringify(item))+1
     if (bytes + size > 160 * 1024) break

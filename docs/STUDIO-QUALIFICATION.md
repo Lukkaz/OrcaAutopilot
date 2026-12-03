@@ -1,46 +1,132 @@
 # Studio claim qualification
 
-Run `npm ci` in the checkout, authenticate GitHub CLI to github.com with write access to the disposable fixture, then run these commands from the repository root.
+Two developers run the production GitHub claim adapter against one disposable issue in `Lukkaz/orcaautopilot-live-20261203`. A passing race has two authenticated GitHub users on independently identified computers, one shared expected coordination head, one accepted commit, and a GitHub rejection for the other request. Both operators independently read back the same active claim. The handoff then checks that the losing operator can acquire generation two and that the old owner cannot renew or release it.
 
-```sh
+## Both operators prepare
+
+Use PowerShell on each machine (PowerShell 7 also works on macOS and Linux), Git, GitHub CLI and Node with native TypeScript stripping. Node 26.12.1 is the recorded Windows environment. Each operator needs access to the source checkout and permission to write issues and contents in the existing fixture. The fixture must already have its `autopilot/coordination` branch. Schedule a quiet window for both hosts, synchronize their clocks and use separate, personally authenticated GitHub CLI sessions. The organizer supplies a reachable full commit containing this runner. From a fresh directory on **each** machine:
+
+```powershell
+git clone https://github.com/Lukkaz/OrcaAutopilot.git
+Set-Location OrcaAutopilot
+$revision = Read-Host 'Shared qualification revision (full SHA)'
+git checkout --detach $revision
+if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD) -ne $revision) { throw 'Checkout mismatch' }
+node --version
+gh --version
+gh api --hostname github.com user --jq '[.login,.id] | @tsv'
+if ($LASTEXITCODE -ne 0) { throw 'Authenticate your own account with gh auth login --hostname github.com, then repeat the identity check' }
 node --test scripts/studio-qualification.test.mjs
-node scripts/studio-qualification.mjs local
+if ($LASTEXITCODE -ne 0) { throw 'Offline tests failed' }
+
+function Studio { & node scripts/studio-qualification.mjs @args; if ($LASTEXITCODE -ne 0) { throw 'Qualification command failed' } }
+function New-StudioState {
+  $dir = Join-Path ([IO.Path]::GetTempPath()) ('studio-' + [guid]::NewGuid())
+  (New-Item -ItemType Directory -Path $dir).FullName
+}
+$state = New-StudioState
+$state
 ```
 
-The live command uses only `Lukkaz/orcaautopilot-live-20261203`. It creates three unlabeled issues identified by a fresh run UUID. Each contender runs the production TypeScript GitHub adapter in a child Node process with a private temporary working directory and a unique execution and branch. The script delays both outbound commit requests until the same time, after the adapter has chosen its expected head. It requires two different process IDs, matching expected heads, one confirmed acquisition and one rejection from GitHub for the expected head.
+For an existing checkout of the agreed revision, start with the version and login checks from its root. Keep the shell open and save each printed state path. The standalone runner uses Node built-ins and checkout source files. Compare the two logins and numeric account IDs before creating the issue. Check the actual computer names with each operator and record which physical computer they used. Different hostnames support that observation, including when PIDs happen to match across hosts. Renaming a machine or running two containers does not establish physical separation.
 
-With the winner still active, separate executions acquire the second and third issues. The original winner then releases its claim, a fresh execution takes generation two, and the previous execution attempts renewal and release using its saved generation-one receipt. Both operations must fail ownership verification, and the new owner must still verify. Cleanup rechecks the fixture title, matches the saved ownership fields before releasing, and checks that each issue is inactive before closing it. State directories are printed to stderr and retained for recovery after interruption.
+## Organizer creates the race
 
-## Two operators on separate machines
+Only the organizer runs this block. It prints the UUID to stderr before creating the issue, so save the run even if the response is interrupted.
 
-Use the same checkout revision, synchronized clocks and independently authenticated GitHub CLI installations. Each operator records machine, revision, login, command and JSON response. Only the organizer runs the following command.
-
-```sh
-node scripts/studio-qualification.mjs prepare
+```powershell
+$fixture = Studio prepare | ConvertFrom-Json
+$run = $fixture.run
+$issue = $fixture.issue
+$fixture
 ```
 
-Share the returned run UUID and issue number. Agree on **one identical Unix timestamp in milliseconds** about 60 seconds in the future. For example, the organizer can print one with `node -p "Date.now()+60000"`. On each machine create an empty private directory outside the checkout and substitute its absolute path for STATE below. Replace RUN, ISSUE and AT with the shared values. Both operators must start the command before AT with time for the GitHub reads.
+When both people are ready, the organizer sets one shared UTC barrier and sends these three values to the other operator. Complete the compare and handoff within the ten-minute lease.
 
-```sh
-node scripts/studio-qualification.mjs acquire RUN race ISSUE STATE AT
+```powershell
+$at = [DateTimeOffset]::UtcNow.AddSeconds(90).ToUnixTimeMilliseconds()
+"$run $issue $at"
 ```
 
-Compare the expected head in both responses. One should report a claim, the other a rejection with GitHub's actual and expected heads. A missed deadline, different heads, unexpected error or absent receipt leaves the race unqualified. Stop both commands before cleanup. Each participant keeps their own STATE. The winner releases the claim.
+**Second operator only** pastes the shared line.
 
-```sh
-node scripts/studio-qualification.mjs release RUN race ISSUE STATE
+```powershell
+$run, $issue, $at = (Read-Host 'Paste RUN ISSUE AT') -split '\s+'
 ```
 
-For a handoff, the second operator creates a fresh private directory NEWSTATE and runs the first command below. The original winner runs the second command with their original state. Once the winner reports stale rejection, the second operator runs the third command. The issue creator closes the fixture with the last command.
+**Both operators** run this before the barrier. Each saves the emitted JSON locally and records the exact command, host, Node/gh versions, checkout revision and outcome. The actor reads its login and numeric ID from GitHub, saves its execution identity before attempting the mutation, and records the local hostname, PID and digest of the runner and its runtime source files.
 
-```sh
-node scripts/studio-qualification.mjs handoff RUN race ISSUE NEWSTATE
-node scripts/studio-qualification.mjs stale RUN race ISSUE STATE
-node scripts/studio-qualification.mjs release RUN race ISSUE NEWSTATE
-node scripts/studio-qualification.mjs close RUN race ISSUE
+```powershell
+Studio acquire $run race $issue $state $at
+$myReceipt = Join-Path $state "$run-$issue.json.result"
+$myReceipt
 ```
 
-On interruption, wait for the actors to exit. Each operator uses `release` with their persisted state for every attempted acquisition. For local runs use the printed slots and directories, substituting `second` or `overflow` for `race` as appropriate. The issue creator can then use `close` for each fixture. Claims are released through the adapter's ownership check and branch compare-and-swap. The script never force-updates the branch.
+The operator with `claim` is the winner. The operator with `rejected: true` is the loser. Transfer only the loser's `.result` file to the winner through your agreed channel. Keep original state directories on their respective machines. Avoid changing the active GitHub account while the run is in progress.
+
+## Winner compares and releases
+
+```powershell
+$loserReceipt = Read-Host 'Local path to the other operator race result'
+Studio compare $myReceipt $loserReceipt
+Studio release $run race $issue $state
+```
+
+Run release after compare succeeds. The comparison checks the fixture, source revision and digest, barrier, expected head, distinct users and hostnames, winning commit, both verified claims and the losing mutation's GraphQL conflict. It reads the winning claim again from GitHub. The release command reads back the released record. Tell the loser to proceed only after seeing generation one and `state: released`. A timeout, missed barrier or mismatched receipt leaves the run inconclusive. Use recovery below before starting another run with a fresh issue.
+
+## Loser takes over, winner checks stale operations
+
+**Loser** uses a fresh state directory on the original computer under the same account. Pass the original losing race result to check the identity and verify generation one's release before the handoff.
+
+```powershell
+$newState = New-StudioState
+$newState
+Studio handoff $run race $issue $newState $myReceipt
+$handoffReceipt = Join-Path $newState "$run-$issue.json.result"
+$handoffReceipt
+```
+
+Send the handoff result file to the winner. **Winner** uses the original winning state and the received generation-two result.
+
+```powershell
+$receivedHandoff = Read-Host 'Local path to the handoff result'
+Studio stale $run race $issue $state $receivedHandoff
+```
+
+The winner must see `staleRejected: true` and the verified generation-two owner. **Loser** waits for this confirmation and releases generation two.
+
+```powershell
+Studio release $run race $issue $newState
+```
+
+**Issue creator** waits for the release readback and closes the issue.
+
+```powershell
+Studio close $run race $issue
+```
+
+Record the issue URL, two race receipts, comparison, both releases, handoff and stale results, and `closed: true`. A two-operator race alone covers only acquisition. Keep physical-host qualification open until both operators confirm the machines and the complete sequence succeeds.
+
+## Same-machine simulation and recovery
+
+`node scripts/studio-qualification.mjs local` uses live GitHub storage, separate processes and private temporary state directories on one computer. It labels the comparison as a same-machine simulation. It also acquires two more disposable issues while the first is active, then checks the generation-two handoff and stale owner. It reports the run and state paths to stderr and keeps them for recovery.
+
+On interruption, first stop both actors and confirm their processes have exited on their respective machines. If issue creation lost its response, find the UUID printed before the request in the fixture's issues, checking the exact title `[disposable studio qualification RUN] SLOT`. Each participant can list matching fixtures using the actual run UUID:
+
+```powershell
+gh issue list -R github.com/Lukkaz/orcaautopilot-live-20261203 --state all --search "$run in:title" --json number,title,state,url
+```
+
+For each **open** exact-title match, use its issue number and slot. Each operator runs the following from the source root for each of their state directories containing the corresponding owner file. A saved owner file is sufficient even when the claim or result file was never written. With a local run, inspect all four printed directories for each issue. Its slots are `race`, `second` and `third`.
+
+```powershell
+$slot = Read-Host 'Fixture slot'
+$issue = Read-Host 'Exact fixture issue number'
+$dir = Read-Host 'State directory for this attempt'
+if (Test-Path (Join-Path $dir "$run-$issue.json")) { Studio release $run $slot $issue $dir }
+```
+
+`owned: false` means that this directory has no matching active claim. Try the other attempted directories, including the handoff directory. Once each operator finishes, the creator runs `Studio close $run $slot $issue`. Close checks fixture identity, creator and inactive state and confirms closure. If active ownership remains and the corresponding saved state is unavailable, preserve the issue and report the unresolved owner.
 
 ## Historical 0.1.2 runs
 

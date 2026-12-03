@@ -1,6 +1,6 @@
 import { StopInterlock, stopScope } from './interlock'
 import { readTeamProgress } from './team-progress'
-import { observedTasks, readOverview } from './overview'
+import { observedTasks, readOverview, teamSources, type TeamProgress } from './overview'
 import { inspectStudio } from './studio'
 import { readProjectInventory, type ProjectInventory } from './project-inventory'
 import { presenceInterval, syncPresence } from './presence'
@@ -72,7 +72,7 @@ async function projects(orca: OrcaWorkerApi) {
 }
 
 type Adapters = {
-  sharedProgress?: (repo:string) => Promise<{tasks:DashboardTask[]; partial:boolean}>
+  sharedProgress?: (repo:string) => Promise<TeamProgress>
   presence?: (nodeId: string, own?: Station) => Promise<Station[]>
   origin(path: string): Promise<string>
   github(repo: string): Pick<GitHub, 'inspect' | 'readyIssues'>
@@ -204,12 +204,13 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     const info = await gh.inspect()
     if (info.repo.nameWithOwner.toLowerCase() !== repo || !info.viewer) throw new Error('GitHub identity could not be verified against origin.')
     const { readyLabel, guardedQueue, requiredChecks, preferredAgent, roleAgents } = await adapters.policy(repo, info.repo.defaultBranchRef?.name || 'HEAD')
-    const tasks = onboarded ? await readyTasks(repo,readyLabel) : []
-    const [ledger,cliAgents,nodeId,progress] = await Promise.all([
-      onboarded ? adapters.ledger(repo).catch(() => undefined) : undefined,
-      adapters.cliAgents().catch(() => undefined), adapters.identity(repo),
-      onboarded ? adapters.sharedProgress?.(repo).catch(() => undefined) : undefined
+    const [tasks,team,cliAgents,nodeId] = await Promise.all([
+      onboarded ? readyTasks(repo,readyLabel).catch(()=>undefined) : [],
+      onboarded ? teamSources(repo,{claims:adapters.ledger,progress:adapters.sharedProgress}) : undefined,
+      adapters.cliAgents().catch(() => undefined), adapters.identity(repo)
     ])
+    const ledger = team?.[0].status==='fulfilled' ? team[0].value : undefined
+    const progress = team?.[1].status==='fulfilled' ? team[1].value : undefined
     return { info, readyLabel, guardedQueue, requiredChecks, preferredAgent, roleAgents, tasks, nodeId, ledger, cliAgents, progress }
   }
   type Discovery = {
@@ -227,6 +228,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     }
     view.canOpenWorkspace = orca.grantedCapabilities.includes('workspace:write')
     const check = (label: string, ready: boolean, detail: string) => view.readiness.push({ label, ready, detail })
+    let completeTaskSources = false
     try {
       const available = await projects(orca)
       view.repositories = available.map(({ id, name }) => ({ id, name }))
@@ -240,7 +242,11 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       view.onboarded = s.consent === repo
       if (view.onboarded && ['Running','Paused','Blocked'].includes(s.status)) view.controls.push('emergencyStop')
       if (view.onboarded && s.status === 'Running') view.controls.push('pause')
-      const tracked = view.onboarded ? await adapters.engine(orca, s.project, repo).tasks() : []
+      const journal = view.onboarded ? await adapters.engine(orca, s.project, repo).tasks({readOnly:true}).catch(error=>{
+        check('Local tasks',false,message(error))
+        return undefined
+      }) : []
+      const tracked = journal ?? []
       let settingsUnlocked = s.status === 'Idle'
       if (view.onboarded) {
         view.ledger = { status: 'unknown', claims: [] }
@@ -263,7 +269,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
           const role = assignments.get(task.id)
           if (role === 'reviewer' || role === 'author') task.role = role
         }
-        view.resources = { memoryPercent: memory(), assigned: tracked.filter(t => t.role).length }
+        if (journal) view.resources = { memoryPercent: memory(), assigned: tracked.filter(t => t.role).length }
       }
       view.tasks.push(...tracked.map(t => ({...t, id:taskKey(s.project,repo,t.id)})))
       view.activity = tracked.flatMap(t => t.activity.slice(0,3).map(entry => t.issue + ' · ' + entry)).slice(0, 50)
@@ -293,7 +299,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       if (entry.error) check('Discovery', false, entry.error + ' · Next retry after ' + new Date(entry.retryAt).toLocaleTimeString())
       if (entry.pending) check('GitHub discovery', true, 'Checking repository in the background.')
       if (entry.checkedAt) check('Last GitHub scan', true, new Date(entry.checkedAt).toLocaleString())
-      if (!result) return boundDashboard(view)
+      if (!result) return boundDashboard(view,false,s.consent)
       if (view.resources) {
         view.resources.cliAgents = result.cliAgents
         view.resources.preferredAgent = result.preferredAgent
@@ -328,7 +334,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         const last = lastPresence?.key === presenceKey(s) + result.nodeId ? lastPresence : undefined
         view.presence = {target:view.issueRepository,enabled:false,status:last?.failures ? 'unavailable' : 'waiting',rows:last?.rows ?? []}
       }
-      view.settingsEditable = view.onboarded && settingsUnlocked && !entry.error && !entry.pending
+      view.settingsEditable = view.onboarded && !!journal && settingsUnlocked && !entry.error && !entry.pending
       if (view.settingsEditable) view.modes = eligible ? ['observe', 'assisted', 'automatic'] : ['observe', 'assisted']
       const detail = s.mode === 'observe' ? 'Start prepares implementation branches and draft pull requests. A person reviews and merges on GitHub.'
         : s.mode === 'automatic' ? 'Start may publish branches and pull requests and request guarded merge queue admission.'
@@ -340,16 +346,18 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         if (!entry.error && !entry.pending && !['Running','Paused','Blocked'].includes(s.status)) view.controls.push('finishOnboarding')
         return boundDashboard(view)
       }
-      view.tasks = observedTasks(tracked,result.tasks,result.progress?.tasks ?? [],result.ledger?.claims ?? [],view.localInstallation)
+      view.tasks = observedTasks(tracked,result.tasks ?? [],result.progress?.tasks ?? [],result.ledger?.claims ?? [],view.localInstallation)
         .map(t => ({...t,id:taskKey(s.project,repo,t.id)}))
       if (adapters.sharedProgress && (!result.progress || result.progress.partial)) {
         check('Team task progress',false,'Shared GitHub progress is incomplete.')
       }
+      if (!result.tasks) check('Ready issues',false,'GitHub ready issues are unavailable.')
+      completeTaskSources = !!journal && !!result.tasks && view.ledger?.status==='current' && !!result.progress && !result.progress.partial
       const launchReady = !settingsUnlocked || (!missing.length && result.requiredChecks.length > 0)
-      if (launchReady && (s.mode !== 'automatic' || eligible) && !entry.error && !entry.pending && writable && consented && !['Running','Blocked'].includes(s.status)) view.controls.push('start')
+      if (journal && result.tasks && launchReady && (s.mode !== 'automatic' || eligible) && !entry.error && !entry.pending && writable && consented && !['Running','Blocked'].includes(s.status)) view.controls.push('start')
 
     } catch (error) { check('Discovery', false, message(error)) }
-    return boundDashboard(view)
+    return boundDashboard(view,completeTaskSources,s.consent)
   }
 
   async function action(input: DashboardAction, requestedScope?:string) {
@@ -575,7 +583,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     let next: ProjectInventory
     try { next = await inventory() }
     catch {
-      next = {partial:true,directoryPartial:true,projects:(lastInventory?.projects ?? []).map(project => ({
+      next = {partial:true,directoryPartial:true,nativeSessions:[],nativeSessionsPartial:true,projects:(lastInventory?.projects ?? []).map(project => ({
         ...project, partial:true, workspaces:null, working:null, waiting:null
       }))}
     }

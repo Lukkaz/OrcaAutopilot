@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url'
 
 const branch = 'autopilot/coordination'
 const sha = /^[0-9a-f]{40}$/
-const tipQuery = 'query($owner:String!,$name:String!,$ref:String!){repository(owner:$owner,name:$name){nameWithOwner viewerPermission ref(qualifiedName:$ref){target{oid}}}}'
+const tipQuery = 'query($owner:String!,$name:String!,$ref:String!){repository(owner:$owner,name:$name){nameWithOwner viewerPermission defaultBranchRef{name} ref(qualifiedName:$ref){target{oid}}}}'
 const fileQuery = 'query($owner:String!,$name:String!,$path:String!){repository(owner:$owner,name:$name){object(expression:$path){... on Blob{text byteSize isTruncated}}}}'
 const releaseMutation = 'mutation($repo:String!,$branch:String!,$oid:GitObjectID!,$path:String!,$content:Base64String!,$message:String!){createCommitOnBranch(input:{branch:{repositoryNameWithOwner:$repo,branchName:$branch},expectedHeadOid:$oid,message:{headline:$message},fileChanges:{additions:[{path:$path,contents:$content}]}}){commit{oid}}}'
 const usage = 'Inspect with inspect OWNER/REPO ISSUE. For release-idle or release-expired supply --head --generation --execution --heartbeat --expires and --confirm-fenced EXECUTION.'
@@ -61,11 +61,12 @@ export function claims(args,run=gh) {
           (claim.pr!==undefined && !positive(claim.pr)) || (claim.maxConcurrency!==undefined && (!positive(claim.maxConcurrency)||claim.maxConcurrency>30)))
         throw new Error('Unsupported or invalid claim record.')
     }
-    return {repository,issue,head,serverTime,permission:target.viewerPermission,claim}
+    return {repository,issue,head,serverTime,permission:target.viewerPermission,defaultBranch:target.defaultBranchRef?.name,claim}
   }
   const snapshot=inspect()
   if(action==='inspect') return snapshot
   const {claim,head,serverTime,permission}=snapshot
+  if (!snapshot.defaultBranch || snapshot.defaultBranch===branch) throw new Error('A separate non-default coordination branch is required for release.')
   if (!['ADMIN','MAINTAIN','WRITE'].includes(permission) || claim?.state!=='active') throw new Error('An active claim and repository write permission are required.')
   if (head!==values.head || String(claim.generation)!==values.generation || claim.execution!==values.execution ||
       String(claim.heartbeatAt)!==values.heartbeat || String(claim.expiresAt)!==values.expires)
