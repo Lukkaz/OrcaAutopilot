@@ -3,12 +3,18 @@ import { assert, test } from 'orca/testing'
 import type { DashboardSnapshot } from './protocol'
 import { boundDashboard, readLedger } from './worker-observability'
 
+test('ownership observations reject a repository mismatch even on an empty ledger',async()=>{
+  await assert.rejects(readLedger('team/repo',async()=>JSON.stringify({data:{repository:{
+    nameWithOwner:'team/previous',object:null
+  }}})),/Ledger unavailable/)
+})
+
 test('reads 30 remote ownership records at immutable blob IDs in three requests', async () => {
   let calls = 0
   const files = Array.from({length:30},(_,i)=>({ name:(i+1)+'.json',oid:(i+1).toString(16).padStart(40,'0'),type:'blob' }))
   const result = await readLedger('team/repo', async args => {
     calls++
-    if (calls===1) return JSON.stringify({data:{repository:{object:{__typename:'Tree',entries:files}}}})
+    if (calls===1) return JSON.stringify({data:{repository:{nameWithOwner:'Team/Repo',object:{__typename:'Tree',entries:files}}}})
     const fields: Record<string, unknown> = {}
     for (const match of args.find(a=>a.startsWith('query='))!.matchAll(/(c\d+):object\(oid:"([a-f0-9]+)"\)/g)) {
       const issue = parseInt(match[2],16)
@@ -16,7 +22,7 @@ test('reads 30 remote ownership records at immutable blob IDs in three requests'
         execution:'run-'+issue,heartbeatAt:1000,expiresAt:3000,state:'active',branch:'unused'})
       fields[match[1]] = {oid:match[2],byteSize:text.length,isTruncated:false,text}
     }
-    return JSON.stringify({data:{repository:fields}})
+    return JSON.stringify({data:{repository:{nameWithOwner:'Team/Repo',...fields}}})
   })
   assert.equal(result.claims.length,30)
   assert.equal(result.partial,false)

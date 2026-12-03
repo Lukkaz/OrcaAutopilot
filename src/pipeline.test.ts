@@ -1,6 +1,7 @@
 import { assert, test } from 'orca/testing'
 import { PipelineController, RetryableRead, safeRead } from './pipeline'
-import { externalCompletion } from './engine'
+import { engineFor, externalCompletion } from './engine'
+import type { OrcaWorkerApi } from 'orca/worker'
 import type { Claim } from './github'
 import type { PipelineExecution, PipelineGithub, PipelineRun, PipelineStore } from './pipeline'
 
@@ -20,7 +21,7 @@ test('resource pressure renews ownership without launching, then permits all eli
 })
 test('migration resumes independent tasks from an older full run without retrying blocked work', async () => {
   const f=fixture(), controller=f.controller()
-  const run=await controller.start(config,[issue,{...issue,number:2},{...issue,number:3,dependsOn:[1]}])
+  const run=await controller.start({...config},[issue,{...issue,number:2},{...issue,number:3,dependsOn:[1]}])
   Object.assign(run.config,{concurrency:1,providerCaps:{codex:1}})
   run.status='blocked'
   run.tasks[0].phase='blocked'
@@ -61,6 +62,33 @@ function fixture() {
   }
   return {controller, store, tick, events, remote, github, execution}
 }
+test('pause persists for a blocked run so the operator can resume after reconciliation',async()=>{
+  const f=fixture(), c=f.controller()
+  const run=await c.start(config,[issue])
+  run.status='blocked'
+  run.tasks[0].phase='blocked'
+  await f.store.save(run)
+  assert.equal((await c.pause()).status,'paused')
+  assert.equal((await c.resume()).tasks[0].phase,'blocked')
+})
+test('recovery rejects a stored claim for another run before contacting GitHub or Orca',async()=>{
+  const f=fixture(), run=await f.controller().start(config,[issue])
+  run.status='blocked'
+  Object.assign(run.tasks[0],{phase:'blocked',pending:'queued'})
+  const records:Record<string,unknown>={
+    run,context:{runId:config.id,installation:'local',viewer:'dev',repositoryId:'repo-id',viewerId:'dev-id'},
+    'intake.clock':{next:Number.MAX_SAFE_INTEGER},
+    'claim.1':{issue:1,repository:config.repository,execution:'previous-run-1',branch:run.tasks[0].branch,
+      installation:'local',developer:'dev',generation:1}
+  }
+  const prefix='engine.v1.p.owner.repo.'
+  const orca={storage:{
+    get:async(key:string)=>records[key.slice(prefix.length)] ?? null,
+    set:async(key:string,value:unknown)=>{ records[key.slice(prefix.length)]=structuredClone(value) }
+  }} as unknown as OrcaWorkerApi
+  const engine=engineFor(orca,config.projectId,config.repository,()=>{throw new Error('Unexpected GitHub call')})
+  await assert.rejects(engine.tick(),/Local task claim identity changed/)
+})
 
 test('resumes from storage, waits for manual merge and releases ownership before starting dependents', async () => {
   const f = fixture()

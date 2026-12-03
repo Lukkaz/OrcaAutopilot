@@ -76,8 +76,8 @@ export interface PipelineExecution {
   poll(task: PipelineTask, role: 'author' | 'reviewer'): Promise<{
     state: 'waiting' | 'done' | 'failed'; head?: string; approved?: boolean; detail?: string; findings?: ReviewFinding[]
   }>
-  cleanup(config: PipelineConfig, task: PipelineTask, checkpoint?: () => Promise<void>): Promise<void>
-  publish?(config: PipelineConfig, task: PipelineTask): Promise<string>
+  cleanup(config: PipelineConfig, task: PipelineTask, checkpoint?: () => Promise<void>, beforeRemove?: () => Promise<void>): Promise<void>
+  publish?(config: PipelineConfig, task: PipelineTask, beforePush?:()=>Promise<void>): Promise<string>
 }
 export interface PipelineGithub {
   /** Acquire or renew the durable remote claim for this run/issue; reject if another run owns it. */
@@ -212,7 +212,7 @@ export class PipelineController {
       return run
     })
   }
-  pause() { return this.edit(run => { if (run.status === 'running') run.status = 'paused' }) }
+  pause() { return this.edit(run => { if (run.status !== 'complete') run.status = 'paused' }) }
   resume() { return this.edit(run => { if (run.status === 'paused') run.status = 'running' }) }
   action(number: number, action: 'pause' | 'resume' | 'cancel' | 'approve' | 'retry') {
     return this.edit(run => {

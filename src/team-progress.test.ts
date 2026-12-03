@@ -27,6 +27,33 @@ test('shared pipeline binds CI and merge evidence to the claim branch and exact 
   assert.equal(projectIssue('team/repo',{...claim,expiresAt:20000},issue,pull).state,'Lease expired')
 })
 
+test('an unavailable issue batch retains the ledger and later verified issues',async()=>{
+  const files=Array.from({length:21},(_,i)=>({name:(i+1)+'.json',oid:(i+1).toString(16).padStart(40,'0'),type:'blob'}))
+  let batches=0
+  const result=await readTeamProgress('team/repo',async args=>{
+    const query=args.find(a=>a.startsWith('query='))!
+    const fields:Record<string,unknown>={nameWithOwner:'Team/Repo'}
+    if (query.includes('... on Tree')) fields.object={__typename:'Tree',entries:files}
+    else if (query.includes(':object(oid:')) {
+      for (const [,key,sha] of query.matchAll(/(c\d+):object\(oid:"([a-f0-9]+)"\)/g)) {
+        const text=JSON.stringify({...claim,issue:parseInt(sha,16),repository:'team/repo',installation:'host',execution:'run'})
+        fields[key]={oid:sha,byteSize:text.length,isTruncated:false,text}
+      }
+    } else {
+      if (++batches===1) throw new Error('temporarily unavailable')
+      const number=Number(/i0:issue\(number:(\d+)\)/.exec(query)![1])
+      fields.i0={number,title:'Retained issue'}
+      fields.p0=pull
+    }
+    return JSON.stringify({data:{repository:fields}})
+  })
+  assert.equal(result.tasks.length,1)
+  assert.equal(result.tasks[0].state,'CI pending')
+  assert.equal(result.partial,true)
+  assert.equal(result.ledger.claims.length,21)
+  assert.equal(result.ledger.partial,false)
+})
+
 test('team pipeline resolves a released issue against actual GitHub PR state in a bounded batch',async()=>{
   const repos = [
     {object:{__typename:'Tree',entries:[{name:'3.json',type:'blob',oid}]}},
@@ -35,7 +62,7 @@ test('team pipeline resolves a released issue against actual GitHub PR state in 
   ]
   const result = await readTeamProgress('team/repo',async args=>{
     assert.ok(args.some(a=>a.startsWith('query=query(')))
-    return JSON.stringify({data:{repository:repos.shift()}})
+    return JSON.stringify({data:{repository:{nameWithOwner:'Team/Repo',...repos.shift()}}})
   })
   assert.equal(repos.length,0)
   assert.equal(result.partial,false)
@@ -47,13 +74,13 @@ test('peer role and progress require the same live generation, heartbeat and PR 
   const heartbeatAt=Date.now()
   const record={...claim,heartbeatAt,expiresAt:heartbeatAt+600000,generation:2,execution:'run2',installation:'other',repository:'team/repo'}
   const sample={version:1,issue:3,generation:2,execution:'run2',at:heartbeatAt,head:oid,state:'REVIEWING',attempts:1,role:'reviewer',provider:'claude'}
-  async function observeStage(delta:object) {
+  async function observeStage(delta:object,pr:typeof pull | null=pull,prNumber:number|undefined=8) {
     const results=[
       {object:{__typename:'Tree',entries:[{name:'3.json',type:'blob',oid}]}},
-      {c0:{oid,isTruncated:false,byteSize:400,text:JSON.stringify(record)}},
-      {nameWithOwner:'Team/Repo',i0:issue,p0:pull,s0:{isTruncated:false,byteSize:300,text:JSON.stringify({...sample,...delta})}}
+      {c0:{oid,isTruncated:false,byteSize:400,text:JSON.stringify({...record,pr:prNumber || undefined})}},
+      {i0:issue,p0:pr,s0:{isTruncated:false,byteSize:300,text:JSON.stringify({...sample,...delta})}}
     ]
-    return (await readTeamProgress('team/repo',async()=>JSON.stringify({data:{repository:results.shift()}}))).tasks[0]
+    return (await readTeamProgress('team/repo',async()=>JSON.stringify({data:{repository:{nameWithOwner:'Team/Repo',...results.shift()}}}))).tasks[0]
   }
   const ok=await observeStage({})
   assert.equal(ok.state,'REVIEWING')
@@ -61,6 +88,12 @@ test('peer role and progress require the same live generation, heartbeat and PR 
   assert.equal(ok.agent,'claude')
   assert.equal(ok.retries,1)
   assert.ok(ok.validation.includes('Checks pending'))
+  const merged=await observeStage({},{...pull,state:'MERGED'})
+  assert.equal(merged.state,'MERGED')
+  assert.equal(merged.agent,undefined)
+  assert.equal(merged.role,undefined)
+  assert.equal((await observeStage({state:'MERGING'})).state,'CI pending')
+  assert.equal((await observeStage({},null,0)).state,'Claimed')
   for(const delta of [{generation:1},{execution:'old'},{at:heartbeatAt-1},{head:'d'.repeat(40)},{state:'MERGED'}]) {
     const row=await observeStage(delta)
     assert.equal(row.state,'CI pending')

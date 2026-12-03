@@ -8,7 +8,7 @@ function fixture() {
     execution:'run-3',branch:'ai-3',generation:3,claimedAt:now-60000,heartbeatAt:now-10000,expiresAt:now+10000,state:'active'}}
   const run=args=>{
     const fields=Object.fromEntries(args.flatMap((v,i)=>args[i-1]==='-f'?[[v.slice(0,v.indexOf('=')),v.slice(v.indexOf('=')+1)]]:[]))
-    if(fields.query.includes('viewerPermission'))return JSON.stringify({data:{repository:{nameWithOwner:'Org/Repo',viewerPermission:'WRITE',ref:{target:{oid:state.head}}}}})
+    if(fields.query.includes('viewerPermission'))return JSON.stringify({data:{repository:{nameWithOwner:'Org/Repo',defaultBranchRef:{name:state.defaultBranch ?? 'main'},viewerPermission:'WRITE',ref:{target:{oid:state.head}}}}})
     if(fields.query.startsWith('mutation')) {
       assert.match(fields.query,/expectedHeadOid:\$oid/)
       assert.equal(fields.branch,'autopilot/coordination')
@@ -40,6 +40,13 @@ test('idle handoff releases exactly the explicitly fenced snapshot',()=>{
   assert.equal(f.state.writes,0)
   assert.deepEqual(f.release().claim,{...prior,state:'released'})
   assert.equal(f.state.writes,1)
+})
+test('changing the default branch to the coordination ref stops operator release',()=>{
+  const f=fixture()
+  f.state.defaultBranch='autopilot/coordination'
+  assert.equal(f.inspect().claim.state,'active')
+  assert.throws(f.release,/non-default/)
+  assert.equal(f.state.writes,0)
 })
 test('inspection reads old claim policy and release drops it while retaining ownership identity',()=>{
   const f=fixture()

@@ -10,6 +10,8 @@ Autopilot coordinates development from an authorized GitHub issue through implem
 
 The default **All** view must show queued, active, review and merged task counts, the connected development team and the live task pipeline before the project directory. Changing the view must preserve the running coordinator. Selecting an individual project gives the operator access to setup and authorized actions.
 
+Keep **All** first in the project picker and list the projects alphabetically. A developer can search by part of a name and confirm a match by pointer or keyboard. Editing the search must preserve the current view and coordinator.
+
 Task rows should identify the repository and issue, show the observed stage, and lead to the available validation evidence and PR. A GitHub claim identifies the owner. A joined pull request can establish a merge or check outcome. A local reviewer receipt can establish an independent AI review of a specific commit. When evidence is missing, the dashboard should say what is unknown. A native agent finishing a session cannot establish that an issue was reviewed or merged.
 
 Workstation presence is opt-in for each repository. Report assigned or observed activity without a configurable slot ceiling, worker quota, or invented progress percentage. The project selector and native session inventory remain available before a developer connects a GitHub repository.

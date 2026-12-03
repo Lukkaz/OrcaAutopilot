@@ -1,26 +1,36 @@
 import { Buffer } from 'node:buffer'
 import type { AutomationMode, DashboardTask, Overview, OverviewProject, Ownership, Station } from './protocol'
-import { display } from './worker-observability'
+import { display, projectPull } from './worker-observability'
 
 type Directory = { truncated: boolean; projects: { id:string; kind:string; hostId:string|null; hidden?:boolean; path:string }[] }
+type Ledger = {claims:Ownership[];partial:boolean}
+export type TeamProgress = {tasks:DashboardTask[];partial:boolean;ledger?:Ledger}
 type Readers = {
   installation(project:string,repo:string): Promise<string|undefined>
-  progress?: (repo:string)=>Promise<{tasks:DashboardTask[];partial:boolean}>
+  progress?: (repo:string)=>Promise<TeamProgress>
   origin(path:string): Promise<string>
   tracked(project:string,repository:string): Promise<DashboardTask[]>
   ready(repository:string): Promise<{tasks:DashboardTask[]; base:string; branchProtection:'enabled'|'disabled'|'unknown'}>
-  claims(repository:string): Promise<{claims:Ownership[]; partial:boolean}>
+  claims(repository:string): Promise<Ledger>
   stations(repository:string): Promise<Station[]>
 }
 
-async function sharedSources(repo:string, read:Readers) {
-  return Promise.allSettled([read.ready(repo),read.claims(repo),read.stations(repo),read.progress?.(repo)] as const)
+export function teamSources(repo:string, read:Pick<Readers,'claims'|'progress'>) {
+  const progress = read.progress?.(repo)
+  // Project stages and owners from the same ledger snapshot across a handoff.
+  const claims = progress ? progress.then(p=>p.ledger ?? read.claims(repo),()=>read.claims(repo)) : read.claims(repo)
+  return Promise.allSettled([claims,progress] as const)
 }
 
-function summary(task:DashboardTask): DashboardTask {
+async function sharedSources(repo:string, read:Readers) {
+  return Promise.all([Promise.allSettled([read.ready(repo),read.stations(repo)] as const),teamSources(repo,read)])
+}
+
+function summary(task:DashboardTask,repository:string): DashboardTask {
+  const pr = projectPull(task.pr,repository)
   return { id:display(task.id,128), issue:display(task.issue,28), title:display(task.title,140),
     state:display(task.state,72), stage:task.stage, retries:task.retries, validation:display(task.validation,180),
-    ...(task.pr && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*$/.test(task.pr) && task.pr.length<=300 ? {pr:task.pr} : {}),
+    ...(pr ? {pr} : {}),
     ...(task.agent ? {agent:display(task.agent,48)} : {}),
     ...(task.head && /^[a-f0-9]{40}$/.test(task.head) ? {head:task.head} : {}),
     ...(task.role ? {role:task.role} : {}),
@@ -34,6 +44,13 @@ export function observedTasks(tracked:DashboardTask[], ready:DashboardTask[], pr
   for (const task of ready) if (!tasks.has(task.issue)) tasks.set(task.issue,task)
   const shared = new Map(progress.map(task=>[task.issue,task]))
   const now = Date.now()
+  for (const claim of claims) {
+    const issue = '#'+claim.issue
+    const task = shared.get(issue)
+    if (claim.expiresAt<=now && task && task.stage!=='complete' && task.stage!=='blocked') {
+      shared.set(issue,{...task,stage:'blocked',state:'Lease expired',role:undefined,agent:undefined})
+    }
+  }
   const owners = new Map(claims.filter(claim=>claim.expiresAt>now).map(claim=>['#'+claim.issue,claim]))
   for (const [issue,owner] of owners) {
     if (shared.has(issue)) continue
@@ -44,7 +61,7 @@ export function observedTasks(tracked:DashboardTask[], ready:DashboardTask[], pr
   for (const [issue,task] of shared) {
     const existing = local.get(issue)
     const owner = owners.get(issue)
-    const peer = owner && localInstallation && owner.installation!==localInstallation
+    const peer = owner && owner.installation!==localInstallation
     // A local assignment owns its controls, including retries during post-merge cleanup.
     const ownsClaim = owner && owner.installation===localInstallation
     const superseded = peer || existing?.stage==='queue' || (task.stage==='complete' && existing?.stage!=='complete' && !ownsClaim)
@@ -73,20 +90,21 @@ export async function readOverview(profiles:{project:string;consent:string;mode:
     }
     let remote = shared.get(consent)
     if (!remote) { remote = sharedSources(consent,read); shared.set(consent,remote) }
-    const [tracked,installation,[ready,claims,stations,progress]] = await Promise.all([
+    const [tracked,installation,[[ready,stations],[claims,progress]]] = await Promise.all([
       read.tracked(project,consent).catch(()=>undefined),read.installation(project,consent).catch(()=>undefined),remote
     ])
     if (installation) { row.localInstallation = installation; bytes += 64 }
     const sharedProgress = progress.status==='fulfilled' ? progress.value : undefined
-    if (tracked && ready.status==='fulfilled' && sharedProgress && !sharedProgress.partial) row.sources.tasks = 'current'
-    else if (tracked || ready.status==='fulfilled' || sharedProgress) row.sources.tasks = 'partial'
+    if (tracked && ready.status==='fulfilled' && sharedProgress && !sharedProgress.partial &&
+        claims.status==='fulfilled' && !claims.value.partial) row.sources.tasks = 'current'
+    else if (tracked || ready.status==='fulfilled' || sharedProgress || claims.status==='fulfilled') row.sources.tasks = 'partial'
     if (ready.status==='fulfilled') {
       row.policy = {base:display(ready.value.base,120),branchProtection:ready.value.branchProtection,mode}
       bytes += Buffer.byteLength(JSON.stringify(row.policy)) + 16
     }
     const readyIssues = ready.status === 'fulfilled' ? ready.value.tasks : []
     const activeClaims = claims.status==='fulfilled' ? claims.value.claims.filter(c=>c.expiresAt>Date.now()) : []
-    const tasks = observedTasks(tracked ?? [],readyIssues,sharedProgress?.tasks ?? [],activeClaims,installation)
+    const tasks = observedTasks(tracked ?? [],readyIssues,sharedProgress?.tasks ?? [],claims.status==='fulfilled' ? claims.value.claims : [],installation)
     function append<T>(source:keyof OverviewProject['sources'], rows:T[], items:Iterable<T>) {
       for (const item of items) {
         const size = Buffer.byteLength(JSON.stringify(item)) + 2
@@ -95,7 +113,7 @@ export async function readOverview(profiles:{project:string;consent:string;mode:
         bytes += size
       }
     }
-    append('tasks',row.tasks,tasks.map(summary))
+    append('tasks',row.tasks,tasks.map(task=>summary(task,consent)))
     if (claims.status==='fulfilled') {
       row.sources.claims = claims.value.partial ? 'partial' : 'current'
       append('claims',row.claims,activeClaims)

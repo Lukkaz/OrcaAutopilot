@@ -33,12 +33,15 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
   let tracking = false
   let completed = false
   let inspections = 0
+  let unavailable = false
   let checks = ['tests']
   let installed = ['codex']
   const worker = await mountWorker({ default(orca) {
     runtime = register(orca, {
       presence: async (_node,own) => { samples.push(own); return own ? [own] : [] },
       ledger: async () => ({ claims: [], partial: false }), cliAgents: async () => installed,
+      sharedProgress: async () => ({partial:false,tasks:unavailable ? [{id:'3',issue:'#3',title:'Peer task',stage:'review',
+        state:'REVIEWING',validation:'Peer observation',retries:0,dependencies:[],activity:[],actions:[]}] : []}),
       origin: async () => origin,
       prepare: previewIssue,
       designate: async (repo,n,label,expected) => {
@@ -65,6 +68,7 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
           workflows: { available: true, value: [] }, instructions: { available: true, value: [] }
         } },
         async readyIssues(label) {
+          if (unavailable) throw new Error('ready issue source unavailable')
           calls.push('issues')
           assert.equal(label, 'team:ready')
           return mode === 'observe' ? [] : [{ number: 1, title: 'Example issue', body: '', url: '', labels: [] }]
@@ -75,8 +79,10 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
         start: async options => { assert.deepEqual(options, { autonomous: mode === 'automatic', supervised: mode === 'assisted' && guardedQueue }); calls.push('start') }, tick: async () => { calls.push('tick') },
         pause: async () => { calls.push('pause') }, stop: async () => { calls.push('stop') },
         action: async (number, action, head) => { if (action === 'approve') assert.equal(head, 'b'.repeat(40)); calls.push(action + number) },
-        tasks: async () => tracking ? [{ id: '1', issue: '#1', title: 'Example issue', workspace: 'ws', state: 'Queued',
-          stage: completed ? 'complete' : 'queue', validation: 'Verified', retries: 0, dependencies: [], activity: [], head: 'b'.repeat(40), actions: mode === 'assisted' && guardedQueue ? ['pause','approve'] : ['pause'] }] : []
+        tasks: async options => {
+          if (unavailable) { assert.deepEqual(options,{readOnly:true}); throw new Error('journal unavailable') }
+          return tracking ? [{ id: '1', issue: '#1', title: 'Example issue', workspace: 'ws', state: 'Queued',
+          stage: completed ? 'complete' : 'queue', validation: 'Verified', retries: 0, dependencies: [], activity: [], head: 'b'.repeat(40), actions: mode === 'assisted' && guardedQueue ? ['pause','approve'] : ['pause'] }] : [] }
       })
     })
   }, deactivate: () => runtime.close() }, { host })
@@ -219,8 +225,18 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
     assert.equal(stopped.repositoryId, 'p')
     assert.equal(stopped.status, 'Stopped')
     assert.equal(calls.filter(c=>c==='stop').length, 1)
+    unavailable=true
     const otherRestored = await worker.request('dashboard.action', {type:'selectRepository',repositoryId:'q'})
     assert.equal(otherRestored.status, 'Idle')
+    assert.equal(otherRestored.totals,undefined)
+    await runtime.discoverySettled()
+    const partial=await worker.request('dashboard.get')
+    assert.equal(partial.tasks[0].state,'REVIEWING')
+    assert.ok(partial.readiness.some(item=>item.label==='Local tasks' && item.detail==='journal unavailable'))
+    assert.ok(partial.readiness.some(item=>item.label==='Ready issues' && !item.ready))
+    assert.equal(partial.controls.includes('start'),false)
+    assert.equal(partial.totals,undefined)
+    assert.equal(partial.resources,undefined)
     assert.deepEqual(worker.refusals, [])
   } finally { await worker.deactivate() }
 })

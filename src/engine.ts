@@ -27,7 +27,14 @@ const stages: Record<PipelineTask['phase'],TaskStage> = {
 }
 const ttl = 20 * 60_000
 export function stopTargets(t:PipelineTask, workspace:string, agents:{terminalId:string|null;state:string}[]) {
-  const targets = agents.flatMap(a => a.terminalId && t.terminals.includes(a.terminalId) && a.state !== 'done' ? [a.terminalId] : [])
+  const reviews = t.reviewWorkspaces ?? []
+  const owned = new Set(t.terminals.filter(id => {
+    const native = t.nativeLaunches?.find(l => l.terminal === id)
+    if (native) return native.workspace === workspace && !native.closed
+    const review = reviews.find(r => r.terminal === id)
+    return (review?.workspace ?? t.workspace) === workspace
+  }))
+  const targets = [...new Set(agents.flatMap(a => a.terminalId && owned.has(a.terminalId) && a.state !== 'done' ? [a.terminalId] : []))]
   const launch = t.nativeLaunches?.find(l => l.assignment === t.assignment?.id && l.workspace === workspace)
   if (launch && !launch.closed && t.terminals.includes(launch.terminal) && !agents.some(a => a.terminalId === launch.terminal) &&
       !t.completedTerminals?.some(e => e.id === launch.terminal)) targets.push(launch.terminal)
@@ -79,16 +86,22 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
   const prefix = 'engine.v1.' + projectId + '.' + repository.toLowerCase().replace('/','.')
   const get = async <T>(key: string) => (await orca.storage.get(prefix + '.' + key)) as unknown as T | null
   const set = (key: string, value: unknown) => orca.storage.set(prefix + '.' + key, JSON.parse(JSON.stringify(value)) as JsonValue)
-  const gh = new GitHub(repository, args => { checkpoint(); return command('gh', args) })
+  const runGh = (args:string[]) => { checkpoint(); return command('gh', args) }
+  const gh = new GitHub(repository, runGh)
   const execution = createExecution(orca,undefined,undefined,checkpoint)
   async function context(config: PipelineConfig) {
     const ctx = await get<Context>('context')
     if (!ctx || ctx.runId !== config.id) throw new Error('Run metadata requires recovery')
     return ctx
   }
-  async function owned(t: PipelineTask) {
+  function matchesTask(claim:Claim|null, t:PipelineTask, ctx:Context): claim is Claim {
+    return !!claim && claim.issue === t.number && claim.repository === repository.toLowerCase() &&
+      claim.execution === ctx.runId + '-' + t.number && claim.branch === t.branch &&
+      claim.installation === ctx.installation && claim.developer === ctx.viewer
+  }
+  async function owned(t: PipelineTask, ctx:Context) {
     const claim = await get<Claim>('claim.' + t.number)
-    if (!claim) throw new Error('Missing local task claim')
+    if (!matchesTask(claim,t,ctx)) throw new Error('Local task claim identity changed')
     return gh.verify(claim)
   }
   async function authorized(c:PipelineConfig, live?:Awaited<ReturnType<typeof readAuthority>>, mergedCleanup = false) {
@@ -117,6 +130,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
     const mark = 'acquire.pending.' + id
     let claim = await get<Claim>(key)
     if (claim?.execution === id) {
+      if (!matchesTask(claim,t,ctx)) throw new Error('Local task claim identity changed')
       claim = await safeRead('Verify claim',() => gh.verify(claim!))
       if (claim.maxConcurrency !== undefined || Date.now() + ttl / 2 >= claim.expiresAt || (t.pr && claim.pr !== t.pr)) {
         await safeRead('Verify repository authority',() => authorized(c))
@@ -169,11 +183,12 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
     await set(mark,false)
   }
   async function reportStages(run:PipelineRun) {
+    const ctx = await context(run.config)
     for (const task of run.tasks) {
       if (task.paused || ['complete','cancelled'].includes(task.phase)) continue
       const key = 'claim.' + task.number
       const claim = await get<Claim>(key)
-      if (!claim || claim.state!=='active' || claim.execution!==run.config.id+'-'+task.number) continue
+      if (!matchesTask(claim,task,ctx) || claim.state!=='active') continue
       const stageKey = 'progress.' + task.number
       const prior = await get<StageAttempt>(stageKey)
       const sample = stageSample(run.config,task)
@@ -192,11 +207,10 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
     }
   }
   async function cleanupClaim(c:PipelineConfig,t:PipelineTask) {
+    const ctx = await context(c)
     const expected = await get<Claim>('claim.' + t.number)
     const remote = await gh.readClaim(t.number)
-    if (!expected || !remote || remote.repository !== repository.toLowerCase() || remote.issue !== t.number ||
-        remote.execution !== c.id + '-' + t.number || remote.installation !== expected.installation ||
-        remote.developer !== expected.developer || remote.generation !== expected.generation || remote.branch !== t.branch || remote.pr !== t.pr)
+    if (!matchesTask(expected,t,ctx) || !matchesTask(remote,t,ctx) || remote.generation !== expected.generation || remote.pr !== t.pr)
       throw new Error('Cleanup claim identity changed')
     return remote
   }
@@ -213,9 +227,10 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
     t.cleanupJournal = await get<PipelineTask['cleanupJournal']>(key) ?? t.cleanupJournal
     if (claim.state === 'released' && !fullyRemoved(t)) throw new Error('Claim released before verified cleanup')
     await execution.cleanup(c,t,async () => {
-      await cleanupClaim(c,t)
+      const latest = await cleanupClaim(c,t)
+      if (latest.state === 'released' && !fullyRemoved(t)) throw new Error('Claim released before verified cleanup')
       await set(key,t.cleanupJournal)
-    })
+    },async () => { await gh.verify(claim) })
   }
   async function release(c:PipelineConfig,t:PipelineTask) {
     await authorized(c,undefined,true)
@@ -236,8 +251,9 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
         if(last?.head===head && last.next>Date.now()) return
         await set(key,{head,next:Date.now()+60_000})
         const ctx=await get<Context>('context')
-        const claim=await owned(t)
-        if(!ctx || claim.pr!==prNumber || (await gh.findPr(claim.branch,ctx.base))?.number!==prNumber) return
+        if (!ctx) return
+        const claim=await owned(t,ctx)
+        if(claim.pr!==prNumber || (await gh.findPr(claim.branch,ctx.base))?.number!==prNumber) return
         const pr=await gh.checks(prNumber)
         if(pr.number!==prNumber || pr.headRefOid!==head || pr.state!=='OPEN') return
         const evidence=await ciEvidence(repository,pr,head,ctx.policy.requiredChecks)
@@ -245,20 +261,24 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
       })
     },
     async create(c,t) {
-      await verifyDesignation(repository,t.number,t,(await authorized(c)).policy.readyLabel)
-      await owned(t)
+      const ctx = await authorized(c)
+      await verifyDesignation(repository,t.number,t,ctx.policy.readyLabel)
+      await owned(t,ctx)
       return execution.create(c,t)
     },
     async launch(c,t,role,checkpoint) {
-      await verifyDesignation(repository,t.number,t,(await authorized(c)).policy.readyLabel)
-      await owned(t)
+      const ctx = await authorized(c)
+      await verifyDesignation(repository,t.number,t,ctx.policy.readyLabel)
+      await owned(t,ctx)
       return execution.launch(c,t,role,checkpoint)
     },
     async publish(c,t) {
-      await verifyDesignation(repository,t.number,t,(await authorized(c)).policy.readyLabel)
-      const claim = await owned(t)
-      await checkPublication(claim,t.baseSha ?? '',t.pr ? t.head : undefined,t.authoredHead ?? '',() => owned(t),args => command('gh',args))
-      return execution.publish!(c,t)
+      return execution.publish!(c,t,async () => {
+        const ctx = await authorized(c)
+        await verifyDesignation(repository,t.number,t,ctx.policy.readyLabel)
+        const claim = await owned(t,ctx)
+        await checkPublication(claim,t.baseSha ?? '',t.pr ? t.head : undefined,t.authoredHead ?? '',() => gh.verify(claim),runGh)
+      })
     },
     cleanup
   }, {
@@ -266,7 +286,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
     release,
     async pull(c,t) {
       const ctx = await authorized(c)
-      const claim = await owned(t)
+      const claim = await owned(t,ctx)
       await verifyDesignation(repository,t.number,t,ctx.policy.readyLabel)
       const remote = await githubRead<{object:{sha:string}}>(repository,'git/ref/heads/' + claim.branch)
       const head = remote.object.sha
@@ -285,7 +305,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
     },
     async inspect(c,t) {
       const ctx = await context(c)
-      const claim = await safeRead('Verify PR claim',() => owned(t))
+      const claim = await safeRead('Verify PR claim',() => owned(t,ctx))
       if (!t.pr || (await safeRead('Read claimed PR',() => gh.findPr(claim.branch,ctx.base)))?.number !== t.pr) throw new Error('PR identity changed')
       const pr = await safeRead('Read PR checks',() => gh.checks(t.pr!))
       if(pr.number!==t.pr) throw new Error('PR check identity changed')
@@ -296,7 +316,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
       const failed = failedChecks.length > 0
       const passed = checksPassed(pr,ctx.policy.requiredChecks)
       if (passed && !failed && pr.state==='OPEN' && pr.isDraft && t.approvedHead===pr.headRefOid) {
-        await authorized(c)
+        await verifyDesignation(repository,t.number,t,(await authorized(c)).policy.readyLabel)
         await gh.readyForReview(claim,ctx.base,pr.headRefOid,ctx.policy.requiredChecks)
       }
       await set('ci.' + t.number,{head:pr.headRefOid,detail})
@@ -308,7 +328,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
       const guarded = ctx.policy.guardedQueue
       if ((c.assisted !== false && !ctx.supervised) || !guarded || !t.pr) throw new Error('Manual GitHub merge required')
       const pr = t.pr
-      const claim = await owned(t)
+      const claim = await owned(t,ctx)
       await authorized(c)
       const verify = async () => {
         await gh.verify(claim)
@@ -362,8 +382,8 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
       const ctx = await get<Context>('context')
       if (!task || !actions(task,ctx?.supervised).includes(action)) throw new Error('Task action unavailable')
       if (run && task.pending === 'review' && action === 'retry') {
-        await authorized(run.config)
-        await owned(task)
+        const pin = await authorized(run.config)
+        await owned(task,pin)
         await execution.recoverReview!(run.config,task)
         delete task.pending
         delete task.reason
@@ -392,7 +412,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
       }
       if (action === 'approve') {
         const pin = await authorized(run!.config)
-        const claim = await owned(task)
+        const claim = await owned(task,pin)
         verifyApprovalTarget(task,claim,expectedHead,await gh.findPr(claim.branch,pin.base))
         await controller.action(number,'approve')
       } else if (action === 'queue') await controller.action(number,'resume')
@@ -456,7 +476,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
         for (const t of run.tasks.filter(t => t.pending === 'pull' && t.authoredHead && t.workspace)) {
           const marker = 'reconciled.publish.' + run.config.id + '.' + t.number + '.' + t.authoredHead
           const ctx = await context(run.config)
-          const claim = await owned(t)
+          const claim = await owned(t,ctx)
           // Reconcile by exact ref and PR. A normal push of the same verified object
           // is idempotent, and refuses to replace a newer divergent commit.
           const match = await command('git',['ls-remote','--heads','https://github.com/' + repository + '.git','refs/heads/' + claim.branch])
@@ -487,7 +507,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
         }
         for (const t of run.tasks.filter(t => t.pending === 'queued' && !t.workspace)) {
           const ctx = await context(run.config)
-          const claim = await owned(t)
+          const claim = await owned(t,ctx)
           const {workspaces,truncated} = await orca.host.call('workspace.list',{})
           const candidates = workspaces.filter(w => w.projectId === projectId && w.kind === 'worktree' &&
             w.hostId === 'local' && w.branch?.split('/').pop() === claim.branch)

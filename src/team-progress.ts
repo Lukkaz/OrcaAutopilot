@@ -27,12 +27,14 @@ function withOwnerReport(task:DashboardTask,claim:ProgressClaim,report?:SharedSt
   const stage=report && reportedStages[report.state]
   if (!report || !stage || claim.state!=='active' || claim.expiresAt<=Date.now() ||
       (task.head && task.head!==report.head)) return task
+  const hasRepair=['REMEDIATING','REMEDIATION_REQUIRED'].includes(report.state)
+  if (task.stage==='complete' || (task.stage==='blocked' && !(task.state==='CI failed' && hasRepair))) return task
+  if (!task.pr && ['review','ci','merge'].includes(stage)) return task
+  if (stage==='merge' && ['CI pending','Review required'].includes(task.state)) return task
   if (report.role) task.role=report.role
   if (report.provider) task.agent=report.provider
   task.retries=report.attempts
   task.activity.unshift(claim.developer+' reported '+report.state.toLowerCase().replace(/_/g,' ')+' at '+new Date(report.at).toISOString())
-  const hasRepair=['REMEDIATING','REMEDIATION_REQUIRED'].includes(report.state)
-  if (task.stage==='complete' || (task.stage==='blocked' && !(task.state==='CI failed' && hasRepair))) return task
   return observed(task,report.state,stage)
 }
 
@@ -53,7 +55,7 @@ export function projectIssue(repository:string, claim:ProgressClaim, issue:Issue
   }
   task.pr = 'https://github.com/'+repository+'/pull/'+pr.number
   task.head = pr.headRefOid
-  const head = pr.commits?.nodes?.find(node=>node.commit.oid===pr.headRefOid)
+  const head = pr.commits?.nodes?.find(node=>node?.commit?.oid===pr.headRefOid)
   const ci = head?.commit.statusCheckRollup?.state
   task.validation = ['PR #'+pr.number+' at '+pr.headRefOid.slice(0,8), ci ? 'Checks '+ci.toLowerCase() : 'No check result observed',
     pr.reviewDecision ? 'GitHub review '+pr.reviewDecision.toLowerCase().replace(/_/g,' ') : 'No GitHub review decision'].join(' · ')
@@ -86,9 +88,12 @@ export async function readTeamProgress(repository:string, gh:GhRunner) {
       (c.state==='active' ? ' s'+n+':object(expression:"refs/heads/'+coordinationBranch+':progress/'+c.issue+'.json"){... on Blob{byteSize isTruncated text}}' : '')+
       (c.pr ? ' p'+n+':pullRequest(number:'+c.pr+'){number state isCrossRepository headRefName headRefOid reviewDecision mergeable commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}}' : '')).join(' ')
     const query = 'query($owner:String!,$name:String!){repository(owner:$owner,name:$name){nameWithOwner '+fields+'}}'
-    const response = JSON.parse(await gh(['api','--hostname','github.com','graphql','-f','query='+query,'-f','owner='+owner,'-f','name='+name]))
-    const repo = response.data?.repository
-    if (repo?.nameWithOwner?.toLowerCase()!==repository.toLowerCase()) throw new Error('Shared repository identity unavailable')
+    let response
+    try {
+      response = JSON.parse(await gh(['api','--hostname','github.com','graphql','-f','query='+query,'-f','owner='+owner,'-f','name='+name]))
+    } catch { partial=true; continue }
+    const repo = response?.data?.repository
+    if (repo?.nameWithOwner?.toLowerCase()!==repository.toLowerCase()) { partial=true; continue }
     if (response.errors?.length) partial = true
     for (const [n,claim] of batch.entries()) {
       const issue = repo['i'+n]
@@ -103,11 +108,10 @@ export async function readTeamProgress(repository:string, gh:GhRunner) {
             report=parseSharedStage(JSON.parse(blob.text),{...claim,generation:claim.generation,execution:claim.execution})
           } catch { /* Malformed reports cannot supply a stage. */ }
         }
-        // A legacy client can renew the claim without updating the sidecar.
-        if (report?.at!==claim.heartbeatAt) report=undefined
+        if (!report) partial=true
       }
       tasks.push(withOwnerReport(row,claim,report))
     }
   }
-  return {tasks,partial}
+  return {tasks,partial,ledger}
 }

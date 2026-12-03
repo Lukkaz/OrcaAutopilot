@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { completion, createdBranch, createExecution, nativeLaunchReceipt, pushCommit } from './execution'
+import { completion, createdBranch, createExecution, nativeLaunchReceipt, pushCommit, verifySetupPane } from './execution'
 import { stopTargets } from './engine'
 import type { PipelineTask } from './pipeline'
 
@@ -228,6 +228,8 @@ test('publishes a prefixed local branch to the unprefixed claimed branch in a lo
     assert.equal(destination,'origin')
     return pushCommit(cwd,target,spec)
   })
+  await assert.rejects(() => isolated.publish!(f.config,f.task,async () => {throw new Error('Claim expired')}),/Claim expired/)
+  assert.equal(git(target,'for-each-ref','--format=%(refname)','refs/heads'),'')
   assert.equal(await isolated.publish!(f.config,f.task),f.task.authoredHead)
   assert.equal(git(target,'for-each-ref','--format=%(refname)','refs/heads'),'refs/heads/' + f.task.branch)
   git(path,'config','url.https://example.test/unrelated.git.pushInsteadOf','https://github.com/owner/repo.git')
@@ -256,6 +258,13 @@ test('stop covers a journaled launch before the host reports an agent', () => lo
   f.task.completedTerminals = [{id:'reader',stateStartedAt:42}]
   assert.deepEqual(stopTargets(f.task,'r',[foreign]),[])
 }))
+test('stop filters legacy terminal IDs by their recorded author or review workspace', () => {
+  const t:PipelineTask={number:1,title:'Task',dependsOn:[],phase:'reviewing',attempts:0,activity:[],
+    workspace:'w',terminals:['writer','reader'],reviewWorkspaces:[{workspace:'r',terminal:'reader',branch:'review',head:oid}]}
+  const agents=t.terminals.map(terminalId=>({terminalId,state:'working'}))
+  assert.deepEqual(stopTargets(t,'w',agents),['writer'])
+  assert.deepEqual(stopTargets(t,'r',agents),['reader'])
+})
 test('idle reviewer without a receipt requires inspection and resumes polling the same session', () => localReview(async f => {
   await f.launch()
   f.task.assignment!.startedAt = Date.now() - 91_000
@@ -306,6 +315,20 @@ for (const scenario of ['removed secret','removed outside scope','final outside 
     await assert.rejects(() => execution.publish!(f.config,f.task),/scope and security|linear commit history|submodule|outside the issue allowed paths/)
   }))
 }
+test('setup pane refusals identify the failed guard and omit terminal content', () => {
+  const pane = {handle:'term_7ca6e929-f3ed-48c9-9220-8ed841004ccc', title:'Terminal 1', orphaned:false,
+    incarnationId:'one',lastOutputAt:12}
+  const baseline = [{id:pane.handle,incarnation:'one',outputAt:12}]
+  verifySetupPane(pane,baseline)
+  assert.throws(() => verifySetupPane(pane), /absent from the recorded setup panes/)
+  assert.throws(() => verifySetupPane({...pane,incarnationId:'two'},baseline), /incarnation changed/)
+  assert.throws(() => verifySetupPane({...pane,lastOutputAt:13},baseline), /last output timestamp changed/)
+  assert.throws(() => verifySetupPane({...pane,orphaned:true},baseline), /pane as orphaned/)
+  assert.throws(() => verifySetupPane({...pane,handle:'private-handle',title:'private-title'},baseline),
+    new Error('Preserve or close unverified pane before retrying cleanup (the pane does not have the default setup title)'))
+  assert.throws(() => verifySetupPane({...pane,agentIdentity:'private-agent'},baseline),
+    new Error('Preserve or close unverified pane ' + pane.handle + ' before retrying cleanup (an agent is attached)'))
+})
 test('cleanup verifies both worktrees before removal and preserves unrelated panes and later waiting turns', () => localReview(async f => {
   await f.launch()
   await f.writeReceipt()
@@ -340,4 +363,14 @@ test('recovers a removed reviewer from a durable intent after an interrupted che
   f.task.cleanupJournal = durable
   await f.execution.cleanup(f.config,f.task)
   assert.deepEqual(f.removed,['r','w'])
+}))
+test('loss of ownership between removals preserves the remaining checkout', () => localReview(async f => {
+  await f.launch()
+  f.state.agent='done'
+  await assert.rejects(() => f.execution.cleanup(f.config,f.task,undefined,async () => {
+    if (f.removed.length) throw new Error('Claim generation changed')
+  }),/Claim generation changed/)
+  assert.deepEqual(f.removed,['r'])
+  assert.equal(f.task.cleanupJournal?.r.confirmed,true)
+  assert.equal(f.task.cleanupJournal?.w.confirmed,false)
 }))

@@ -18,6 +18,10 @@ In the sidebar's **Settings**, use **Inspect studio readiness** to compare the c
 
 The Windows fixture exercised real Codex authoring, independent review, failed CI, remediation, contested claims, coordinator restart and cleanup. On PR 22 both agents completed unattended and a human merged the reviewed head. Two native coordinators shared one GitHub login in contention testing. The two-operator guide gives the commands for acceptance under separate studio accounts. [Frozen pilot](docs/STUDIO-FROZEN.md) · [Second coordinator](docs/STUDIO-DUAL.md) · [Two-operator qualification](docs/STUDIO-QUALIFICATION.md)
 
+For a two-developer acceptance run, use the same plugin revision on both computers. Sign in separately, connect the disposable repository, then run the [two-operator qualification](docs/STUDIO-QUALIFICATION.md). It records the competing claim results, handoff and stale-owner checks.
+
+The project picker keeps **All** first. Type any part of a project name and select a suggestion, or press Enter for the first match. Typing leaves the current view and any running coordinator in place until you choose. The [adversarial review](docs/ADVERSARIAL-REVIEW.md) records the fixes and the boundary between the live fixture and the two-developer acceptance test.
+
 ## Develop
 
 With Orca CLI, Node.js 22.18 or newer, npm and Git on PATH, run these commands in a trusted checkout.

@@ -2,7 +2,7 @@ import { assert, test } from 'orca/testing'
 import { mergeEligible, type MergePolicy } from './merge'
 
 const head = 'a'.repeat(40)
-function fixture() {
+function fixture(beforeRead?: (path:string, data:{reviews:{state:string}[]})=>void) {
   const policy: MergePolicy = {mode:'queue',base:'main',checks:[{name:'test',appId:42}],
     humanReviewers:['reviewer'],sensitivePaths:['private'],reserveIntent:async()=>{
       if (log.includes('reserve')) return false
@@ -38,6 +38,7 @@ function fixture() {
       return JSON.stringify({data:{viewer:{login:'coordinator'},repository:{pullRequest:data.row}}})
     }
     const path=args[3]
+    beforeRead?.(path,data)
     if(path.includes('/rules/')) return JSON.stringify(data.rules)
     if(path.includes('/rulesets/')) return JSON.stringify(data.ruleset)
     if(path.includes('/files?')) return JSON.stringify(data.files)
@@ -63,6 +64,16 @@ test('unconfirmed durable intent suppresses a second enqueue',async()=>{
   await assert.rejects(f.attempt(),/unresolved/)
   await assert.rejects(f.attempt(),/unresolved/)
   assert.equal(f.log.filter(x=>x==='enqueue').length,1)
+})
+test('an allowed reviewer withdrawing approval during CI verification prevents queue reservation',async()=>{
+  const f=fixture((path,data)=>{
+    if (path.endsWith('/actions/jobs/20')) data.reviews[0].state='DISMISSED'
+  })
+  f.data.runs.check_runs[0].app.slug='github-actions'
+  f.policy.checks[0].workflowId=123
+  assert.equal(await f.attempt(),'waiting')
+  assert.ok(!f.log.includes('reserve'))
+  assert.ok(!f.log.includes('enqueue'))
 })
 test('GitHub Actions approval binds the actual job and workflow identity',async()=>{
   for(const substitution of ['none','workflow','job','trigger']){

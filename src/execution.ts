@@ -140,10 +140,26 @@ async function verifyHistory(path: string, base: string, tip: string, sensitiveP
   if (await run('git',['rev-parse',base + '^{tree}'],path) === await run('git',['rev-parse',tip + '^{tree}'],path))
     throw new Error('Implementation has no net changes')
 }
+type NativePane = {handle:string; ptyId:string; tabId:string; leafId:string; incarnationId:string;
+  recordedPaneKey?:string; lastOutputAt:number; agentIdentity?:string; worktreeId:string; title:string; orphaned:boolean}
+
+export function verifySetupPane(pane: Pick<NativePane,'handle'|'incarnationId'|'lastOutputAt'|'agentIdentity'|'title'|'orphaned'>,
+  baseline: NonNullable<PipelineTask['initialPanes']>[string] = []) {
+  const initial = baseline.find(record => record.id === pane.handle && record.incarnation === pane.incarnationId)
+  let reason: string
+  if (pane.agentIdentity) reason = 'an agent is attached'
+  else if (pane.orphaned) reason = 'Orca reports the pane as orphaned'
+  else if (pane.title !== 'Terminal 1') reason = 'the pane does not have the default setup title'
+  else if (!initial && baseline.some(record => record.id === pane.handle)) reason = 'the pane incarnation changed'
+  else if (!initial) reason = 'the pane was absent from the recorded setup panes'
+  else if (initial.outputAt !== pane.lastOutputAt) reason = 'the last output timestamp changed'
+  else return
+  const handle = /^term_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(pane.handle) ? ' ' + pane.handle : ''
+  throw new Error('Preserve or close unverified pane' + handle + ' before retrying cleanup (' + reason + ')')
+}
+
 export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwned, push = pushCommit, checkStop:()=>void = () => {}, launchAgent = nativeLaunch): PipelineExecution {
   const host = orca.host
-  type NativePane = {handle:string; ptyId:string; tabId:string; leafId:string; incarnationId:string;
-    recordedPaneKey?:string; lastOutputAt:number; agentIdentity?:string; worktreeId:string; title:string; orphaned:boolean}
   async function nativePanes(id:string): Promise<NativePane[]> {
     if (!id.includes('::') && !id.startsWith('identity:')) return []
     const cli = orcaExecutable()
@@ -312,6 +328,7 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
         ', completed=true, head (full final Git SHA), and detail (summary and test evidence). Then finish the turn.'
       t.assignment = {id, role:assignmentRole, startHead, workspace:w.id, startedAt:Date.now(), deadline:Date.now() + (c.agentTimeoutMs ?? 2 * 60 * 60_000)}
       const assignmentFile = file.replace(/\.json$/, '.txt')
+      checkStop()
       try {
         await writeFile(assignmentFile,prompt,{flag:'wx',mode:0o600})
       } catch (error) {
@@ -385,7 +402,7 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
       t.completedTerminals.push({id:terminal,stateStartedAt:agent.stateStartedAt})
       return {state:'done', ...report}
     },
-    async publish(c, t) {
+    async publish(c, t, beforePush) {
       const w = await workspace(t)
       const origin = await verifyOrigin(w.path, c.repository)
       const oid = await head(w.path, t.localBranch ?? t.branch)
@@ -394,11 +411,12 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
       await verifyHistory(w.path,t.baseSha,oid,c.sensitivePaths ?? [],metadata(t.body ?? '').allowedPaths ?? t.allowedPaths)
       const destination = await run('git',['remote','get-url','--push','--all','origin'],w.path)
       if (destination !== origin) throw new Error('Git rewrites the push destination; verify the selected repository')
+      await beforePush?.()
       checkStop()
       await push(w.path, 'origin', oid + ':refs/heads/' + t.branch)
       return oid
     },
-    async cleanup(c, t, checkpoint = async () => {}) {
+    async cleanup(c, t, checkpoint = async () => {}, beforeRemove) {
       if (!t.workspace || !t.approvedHead || t.approvedHead !== t.head) throw new Error('Missing approved cleanup identity')
       const reviews = t.reviewWorkspaces ?? []
       const owned = [...reviews, {workspace:t.workspace, branch:t.localBranch ?? t.branch, head:t.approvedHead}]
@@ -437,9 +455,7 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
         for (const pane of await nativePanes(w.id)) {
           const ids = paneIds(pane)
           if (ids.some(id => id && allowed.includes(id))) continue
-          const initial = t.initialPanes?.[w.id]?.find(p => p.id === pane.handle && p.incarnation === pane.incarnationId)
-          if (pane.agentIdentity || pane.orphaned || pane.title !== 'Terminal 1' || !initial || initial.outputAt !== pane.lastOutputAt)
-            throw new Error('Preserve or close unverified pane ' + pane.handle + ' before retrying cleanup')
+          verifySetupPane(pane,t.initialPanes?.[w.id])
           allowed.push(...ids.filter((id): id is string => !!id))
         }
         const {agents} = await host.call('agents.list', {workspaceId:w.id})
@@ -457,7 +473,11 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
       await checkpoint()
       for (const target of owned) {
         await verify(target)
-        if (!await absent(target.workspace)) { checkStop(); await removeWorkspace(target.workspace) }
+        if (!await absent(target.workspace)) {
+          await beforeRemove?.()
+          checkStop()
+          await removeWorkspace(target.workspace)
+        }
         if (!await absent(target.workspace)) throw new Error('Orca still lists removed worktree')
         journal[target.workspace].confirmed = true
         await checkpoint()

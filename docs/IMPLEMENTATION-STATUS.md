@@ -1,5 +1,9 @@
 # Implementation status
 
+## Studio review in 0.1.5
+
+The review covered distributed claims, guarded actions, team reporting, task visibility and the project picker. The evidence records the scoped code findings, disposable GitHub runs, and steps requiring a second developer. [Adversarial review](ADVERSARIAL-REVIEW.md) · [Two-machine procedure](STUDIO-QUALIFICATION.md)
+
 ## Team pipeline in 0.1.4
 
 On Windows with Orca 1.4.287, `orca plugin dev request . dashboard.overview` read the connected disposable repository and returned five issues with confirmed merges, including issue 21 at PR 22. The native sidebar showed the four pipeline counts, connected workstation reports and expandable issue rows in the default All view. The project directory was collapsed.
