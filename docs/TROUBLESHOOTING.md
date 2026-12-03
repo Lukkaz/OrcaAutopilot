@@ -24,4 +24,6 @@ For a fenced claim handoff, expired-claim inspection or a local CI workflow prev
 
 ## Reviewer opens with the prompt still in the terminal
 
+Version 0.1.2 uses the local Orca CLI launch receipt. Check the task's workspace and terminal if the startup grace period expires. **Retry** observes the same assignment. Installed providers come from `orca agent installed --environment local --json`. If a provider is missing, check its executable and enabled state in Orca Settings. [Native launch qualification](STUDIO-LAUNCH.md)
+
 On the Windows acceptance host, Orca occasionally opened the assigned Codex terminal with its original review prompt pasted but unsubmitted. Inspect the task's recorded reviewer workspace, terminal and HEAD. If that exact prompt is visibly waiting for submission and the agent has not begun it, submit it in the existing session. On a blocked observation, use the task's Retry control to reconcile. A new launch can duplicate an assignment. Completing review still requires the original nonce-bound receipt and the current commit. [Live operator record](LIVE-REMEDIATION.md)

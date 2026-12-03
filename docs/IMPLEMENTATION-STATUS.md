@@ -1,5 +1,13 @@
 # Implementation status
 
+## Studio pilot on 0.1.2
+
+On Windows with Orca 1.4.287 a frozen candidate handled issue 21 from designation through cleanup. Both Codex sessions completed unattended at head `8ddf18f1e23aea15e50d07ecd33e9cd0a7f1a895`. The operator merged that exact head after independent review and three passing Actions jobs. GitHub closed the issue. Autopilot removed both worktrees and released generation one. The recorded candidate fingerprint identifies the tested snapshot. Subsequent onboarding and readiness changes received separate package and panel verification. [Frozen run](STUDIO-FROZEN.md) · [PR 22](https://github.com/Lukkaz/orcaautopilot-live-20261203/pull/22)
+
+The read-only readiness handler ran through the native panel bridge on the same fixture at merge commit `119612f6a4e23f5b09e78795ea3097105a3a44ce`. It found the ready label and the configured check, and correctly reported missing default-branch protection, required human approval and enforced checks. The scheduler remained stopped.
+
+## Earlier fixture runs
+
 On December 3, 2026 the private live fixture exercised a two-client claim race and an assisted issue-to-PR run. The claim ledger used an expected branch commit so only one competing write succeeded.
 
 | Stage | Observed result |
@@ -26,7 +34,11 @@ Issue 8 exercised a failing Actions job on a real PR. The remediation agent adde
 
 ## Acceptance remaining
 
-The disposable repository's GitHub plan returned HTTP 403 for branch rules. Guarded queue submission with an independent GitHub approver has deterministic adapter and policy coverage. Live validation still requires an eligible repository. Other remaining qualifications include physically separate hosts, macOS and Linux, Claude Code, reviewer-requested repair, and prolonged provider outages. One installation runs one repository coordinator at a time and retains independent profiles for its other projects. [Acceptance matrix](TESTING.md)
+Two separate Orca coordinators on one Windows host shared one GitHub account during issue 16. One held the claim, the other restarted during contention and observed external completion after PR 19 merged. Both stopped without a duplicate author launch. The first author required one Enter before the pilot changed adapter revisions. Two isolated reviewers on the updated adapter subsequently completed without terminal input. Emergency stop closed the recorded working reviewer and preserved the setup shell. [Pilot](STUDIO-PILOT.md) · [Contender](STUDIO-DUAL.md) · [Agent launch and stop](STUDIO-LAUNCH.md)
+
+The isolated conflict fixture exercised a real negative review with green CI, a repair, fresh approval, a changed base and a verified conflict. A replacement PR passed CI and received a new review. Both test PRs closed unmerged. The engine-level conflict test used a simulated claim after repository capacity refused another live owner. [Conflict evidence](STUDIO-CONFLICT.md)
+
+Qualification with two independent developer accounts on physical hosts remains open. The two-operator guide reproduces simultaneous admission and handoff. Windows and Codex have live coverage. macOS, Linux, Claude Code and prolonged provider outages remain unqualified. The guarded autonomous queue stays mock-tested by studio choice. One installation runs one repository coordinator at a time and retains independent profiles for its other projects. [Claim qualification](STUDIO-QUALIFICATION.md) · [Presence](STUDIO-PRESENCE.md) · [Acceptance matrix](TESTING.md)
 
 ## Distribution
 

@@ -14,7 +14,9 @@ Inspect the access list and run the approval command printed by Orca. On Linux o
 
 Open the **Autopilot** sidebar, select a local Orca Git project, and finish setup. Open **Tasks** and use **Create issue** for a new task, enter its number under **Designate an issue ready**, review the full title and body, and confirm that exact revision. The task CLI also supports designation. Click **Start** to authorize the shared coordination branch and scheduling. Each developer uses their own credentials. Supervised runs can hand the verified PR to a human on GitHub. Autonomous admission requires a locally enabled, policy-protected merge queue. [Operator tools](docs/OPERATOR-TOOLS.md) / [Configuration](docs/CONFIGURATION.md)
 
-Three supervised fixture tasks reached merged, closed and cleaned-up state on Windows. The third exercised a real CI failure, an agent repair and a fresh independent review. Operators merged the exact reviewed heads. The live checks and interventions are recorded in the verification log. [Implementation status](docs/IMPLEMENTATION-STATUS.md)
+In the sidebar's **Settings**, use **Inspect studio readiness** to compare the checked-in configuration with GitHub's effective rules. A new run requires configured CI jobs and the coding agents selected by policy. Workstation presence is opt-in per repository. For a two-person rollout, choose **Supervised**, start at one slot per machine, and have the second developer review and merge the verified head on GitHub. [Team setup](docs/TEAM-SETUP.md)
+
+The Windows fixture exercised real Codex authoring, independent review, failed CI, remediation, contested claims, coordinator restart and cleanup. On PR 22 both agents completed unattended and a human merged the reviewed head. Two native coordinators shared one GitHub login in contention testing. The two-operator guide gives the commands for acceptance under separate studio accounts. [Frozen pilot](docs/STUDIO-FROZEN.md) · [Second coordinator](docs/STUDIO-DUAL.md) · [Two-operator qualification](docs/STUDIO-QUALIFICATION.md)
 
 ## Develop
 

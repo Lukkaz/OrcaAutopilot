@@ -1,5 +1,13 @@
 # Release smoke verification
 
+## Studio release 0.1.2
+
+The Windows source verification for 0.1.2 passed Orca manifest validation, 151 runner tests in 27 files, a separate invocation of the 12 operator CLI tests, native panel rendering (36 elements in the fresh scenario), and TypeScript. The two counts include overlapping CLI tests. The locked development install reported zero npm audit findings. The release source adds documentation to code commit `90b0f03`.
+
+The native readiness RPC was exercised on the disposable repository with its coordinator stopped. The frozen live pilot and the tested source fingerprints are recorded in [studio pilot verification](STUDIO-FROZEN.md). Compare the full revision and SHA-256 printed by `npm run build` when distributing the ZIP. Install the reviewed Git revision from the private repository for a consistent plugin key on both hosts.
+
+## Earlier release evidence
+
 On December 3, 2026, the Windows smoke test built commit `22ab5af1e5da6d37942be71443289966240330a9` from a clean, detached local clone. Concurrent working-tree edits were excluded. The toolchain was Orca 1.4.287, Git 2.56.0.windows.4, Node.js 26.12.1 and npm 11.20.0.
 
 | Check | Observed result |

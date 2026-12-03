@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.2
+
+- Added repository-scoped workstation presence and native agent inventory. Studio readiness checks display the current account, branch, ready label, CI configuration and visible GitHub rules.
+- Changed agent startup to native CLI prompt delivery and persisted the workspace, pane and operation receipts. Emergency stop verifies the exact pane before closing it.
+- Hardened claim renewal, PR identity checks and recovery. Added a two-operator qualification tool and recorded real claim races, restart, negative review, conflict and supervised merge tests. [Studio verification](docs/IMPLEMENTATION-STATUS.md)
+
 ## 0.1.1
 
 - Replaced the boxes icon with a linked workflow mark in the Orca tab and plugin listing.

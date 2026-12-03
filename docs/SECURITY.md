@@ -4,6 +4,8 @@ Autopilot runs a trusted Node.js worker under the Orca host user's operating-sys
 
 ## Who can authorize work
 
+On a studio host choose **Settings → Agents → Agent Permissions → Manual**, then inspect any customized Codex or Claude arguments. Orca documents that its defaults can permit commands without approval and that custom arguments override the global setting. Restrict host credentials to the intended repository, keep deployment credentials outside agent access, and use independent human review and protected CI for production changes. Interactive permission prompts can require a developer during a run. [Orca agent permissions](https://github.com/stablyai/orca/blob/275047f51cf02398b44c5f365947d0bab1ae4d0b/docs/site/content/docs/agents/supported.mdx)
+
 The operator selects a repository and starts a run. Team policy comes from a Git blob at a resolved default-branch commit. Issue designation requires a writer's digest comment and ready label for the selected issue content. Labels, issue text and review messages alone grant no additional permission. Administrators and writers able to modify the policy, coordination branch, repository rules or host account are trusted. Protect those resources and review changes to them.
 
 ## Where the guarantees end

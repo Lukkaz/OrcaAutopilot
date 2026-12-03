@@ -20,7 +20,7 @@ Orca 1.4.287 recognized the Autopilot sidebar and scheduler status item. The wor
 
 ## Which identity performs the work
 
-Orca's worker API creates local worktrees and launches agents. The plugin requests skipped project setup during worktree creation. Agent listing and terminal closure support assignment tracking and operator stop. Cleaned worktrees are removed using the local Orca CLI. Orca documents the version and permission requirements for each method. [Pinned host API reference](https://github.com/stablyai/orca/blob/275047f51cf02398b44c5f365947d0bab1ae4d0b/docs/reference/plugin-host-api.md)
+Orca's worker API creates local worktrees with project setup skipped. The worker discovers enabled agents with `orca agent installed` and launches through `orca agent launch --environment local --surface terminal`. It records the workspace, pane and operation returned by the CLI. Polling verifies the assignment receipt and exact Git head. The CLI also removes verified, clean worktrees. [Native launch and stop evidence](STUDIO-LAUNCH.md) · [Pinned host API reference](https://github.com/stablyai/orca/blob/275047f51cf02398b44c5f365947d0bab1ae4d0b/docs/reference/plugin-host-api.md)
 
 Git fetch and push use host Git credentials. Issue and policy reads, claim ledger mutations, PR creation, CI inspection and guarded merge queue requests use the authenticated GitHub CLI. GitHub separately enforces repository permissions. The manifest describes host API authority and the trusted execution profile. [Pinned manifest reference](https://github.com/stablyai/orca/blob/275047f51cf02398b44c5f365947d0bab1ae4d0b/docs/reference/plugin-manifest.md)
 

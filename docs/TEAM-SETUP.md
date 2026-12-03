@@ -17,6 +17,18 @@ orca plugin list
 
 Run `orca plugin install Lukkaz/OrcaAutopilot`. Append `@<ref>` to select a verified version tag, branch or commit. Code-bearing installs print an approval command. Review the source and privileges before running that command.
 
+In Orca, open **Settings → Plugins → Git URL**. Enter `https://github.com/Lukkaz/OrcaAutopilot` and review the requested access. To install exactly the studio-approved revision, use the commit-pinned CLI form above. The private Git repository serves the plugin directly. Give each teammate read access to it and write access to the separate work repository. Each person signs in to GitHub CLI and their coding agent on their own host. [Upstream distribution guide](https://github.com/stablyai/orca/blob/275047f51cf02398b44c5f365947d0bab1ae4d0b/docs/reference/plugin-authoring.md)
+
+## First shared repository
+
+1. Add a local Git checkout with a GitHub.com `origin` to Orca on each machine. Select it in Autopilot and finish onboarding.
+2. In **Settings → Inspect studio readiness**, check the reported repository, account and default branch. The report distinguishes visible approval and CI rules from missing or unreadable ones. The equivalent read-only command is `node scripts/studio-check.mjs OWNER/REPO`. Exit 3 means at least one item needs attention.
+3. Create the configured ready label if missing. If no configuration file exists, the panel previews one for a reviewed PR. Add the exact names from your repository's successful PR checks to `requiredChecks`. Where CI is absent, the [operator tools](OPERATOR-TOOLS.md) generate a local workflow proposal. Have a maintainer review and merge it and confirm the jobs run. Confirm the default branch requires your expected checks and human review.
+4. Choose **Supervised** and set local concurrency to one on each machine for your first shared task. Check agent permissions under **Orca Settings → Agents**. Worktree sessions use the developer's host account.
+5. Enable workstation presence on each host if you want idle machines visible. Start both coordinators and designate one small issue. One machine should own its lease. Have the other developer inspect the changed files, head and passing CI before approving on GitHub. Check issue closure, lease release and cleanup in Autopilot.
+
+The disposable test procedure also covers simultaneous acquisition, handoff and stale-writer rejection. Use it with both accounts when the second machine is available. [Qualification commands](STUDIO-QUALIFICATION.md)
+
 ## Update and removal
 
 Use the actual installed key from `orca plugin list` in `orca plugin update <plugin-key>` or `orca plugin uninstall <plugin-key>`. Folder updates re-copy the source folder, so keep it accessible and replace its contents with the reviewed release first. Git branch installs follow that branch, version-tag installs track newer version tags and commit pins stay fixed. An update requesting more access requires renewed approval. Remove a development copy with `orca plugin dev unload .` from its root.
