@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { completion, createdBranch, createExecution, nativeLaunchReceipt, pushCommit } from './execution'
+import { completion, createdBranch, createExecution, nativeLaunchReceipt, pushCommit, verifySetupPane } from './execution'
 import { stopTargets } from './engine'
 import type { PipelineTask } from './pipeline'
 
@@ -315,6 +315,20 @@ for (const scenario of ['removed secret','removed outside scope','final outside 
     await assert.rejects(() => execution.publish!(f.config,f.task),/scope and security|linear commit history|submodule|outside the issue allowed paths/)
   }))
 }
+test('setup pane refusals identify the failed guard and omit terminal content', () => {
+  const pane = {handle:'term_7ca6e929-f3ed-48c9-9220-8ed841004ccc', title:'Terminal 1', orphaned:false,
+    incarnationId:'one',lastOutputAt:12}
+  const baseline = [{id:pane.handle,incarnation:'one',outputAt:12}]
+  verifySetupPane(pane,baseline)
+  assert.throws(() => verifySetupPane(pane), /absent from the recorded setup panes/)
+  assert.throws(() => verifySetupPane({...pane,incarnationId:'two'},baseline), /incarnation changed/)
+  assert.throws(() => verifySetupPane({...pane,lastOutputAt:13},baseline), /last output timestamp changed/)
+  assert.throws(() => verifySetupPane({...pane,orphaned:true},baseline), /pane as orphaned/)
+  assert.throws(() => verifySetupPane({...pane,handle:'private-handle',title:'private-title'},baseline),
+    new Error('Preserve or close unverified pane before retrying cleanup (the pane does not have the default setup title)'))
+  assert.throws(() => verifySetupPane({...pane,agentIdentity:'private-agent'},baseline),
+    new Error('Preserve or close unverified pane ' + pane.handle + ' before retrying cleanup (an agent is attached)'))
+})
 test('cleanup verifies both worktrees before removal and preserves unrelated panes and later waiting turns', () => localReview(async f => {
   await f.launch()
   await f.writeReceipt()
