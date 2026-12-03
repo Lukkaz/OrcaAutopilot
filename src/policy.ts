@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { promisify } from 'node:util'
 
 const execute = promisify(execFile)
@@ -20,20 +21,28 @@ export async function githubRead<T>(repository: string, path: string): Promise<T
   return JSON.parse(await command('gh', ['api', '--hostname', 'github.com', 'repos/' + repository + '/' + path]))
 }
 
-type Issue = { number: number; title: string; body: string | null; state: string; updated_at: string; labels: {name: string}[] }
-type LabelEvent = { event: string; label?: { name: string }; created_at: string; actor: { login: string } | null }
-export async function verifyDesignation(repository: string, number: number, expected: { title: string; body?: string }, label = 'ai:ready') {
+type Issue = { id: number; number: number; pull_request?: unknown; title: string; body: string | null; state: string; updated_at: string; labels: {name: string}[] }
+type LabelEvent = { event: string; label?: { name: string }; created_at: string; actor?: { login: string } | null; user?: { login: string }; updated_at?: string; body?: string }
+export async function verifyDesignation(repository: string, number: number, expected: { title: string; body?: string }, label = 'ai:ready', read = githubRead) {
   if (!Number.isSafeInteger(number) || number < 1) throw new Error('Invalid issue')
   const [issue, events] = await Promise.all([
-    githubRead<Issue>(repository, 'issues/' + number),
-    githubRead<LabelEvent[]>(repository, 'issues/' + number + '/timeline?per_page=100')
+    read<Issue>(repository, 'issues/' + number),
+    read<LabelEvent[]>(repository, 'issues/' + number + '/timeline?per_page=100')
   ])
   if (events.length >= 100) throw new Error('Task history exceeds verification limit')
   const last = events.filter(e => ['labeled','unlabeled'].includes(e.event) && e.label?.name === label).pop()
-  if (issue.state !== 'open' || !issue.labels.some(l => l.name === label) || last?.event !== 'labeled' ||
+  if (issue.number !== number || !Number.isSafeInteger(issue.id) || issue.pull_request || issue.state !== 'open' || !issue.labels.some(l => l.name === label) || last?.event !== 'labeled' ||
       !last.actor || issue.updated_at > last.created_at || issue.title !== expected.title ||
       (issue.body ?? '') !== (expected.body ?? '')) throw new Error('A maintainer must renew the ready designation for this issue revision')
-  const actor = await githubRead<{permission: string}>(repository, 'collaborators/' + encodeURIComponent(last.actor.login) + '/permission')
+  const digest = createHash('sha256').update(JSON.stringify([repository.toLowerCase(), number, issue.id, issue.title, issue.body ?? ''])).digest('hex')
+  const before = events.slice(0, events.indexOf(last))
+  const previous = before.reduce((index, e, i) => e.label?.name === label && ['labeled','unlabeled'].includes(e.event) ? i : index, -1)
+  const login = last.actor.login
+  if (!before.slice(previous + 1).some(e => e.event === 'commented' && e.user?.login === login &&
+      e.body === 'Autopilot ready v1 ' + digest && e.updated_at === e.created_at && e.created_at <= last.created_at)) {
+    throw new Error('Ready designation requires an unedited digest comment by the labeling maintainer for the current issue content')
+  }
+  const actor = await read<{permission: string}>(repository, 'collaborators/' + encodeURIComponent(login) + '/permission')
   if (!['admin','maintain','write'].includes(actor.permission)) throw new Error('Ready label requires repository write permission')
 }
 

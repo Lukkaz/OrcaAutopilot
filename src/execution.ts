@@ -1,14 +1,55 @@
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { PipelineExecution, PipelineTask } from './pipeline'
+import type { PipelineExecution, PipelineTask, ReviewFinding } from './pipeline'
 import { checkPaths } from './policy'
 import { execFile } from 'node:child_process'
 import { lstat, readFile } from 'node:fs/promises'
 import { env, platform } from 'node:process'
+import { join, resolve } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { devNull } from 'node:os'
+
+function branchName(value: string | null) { return value?.replace(/^refs\/heads\//, '') }
+export function createdBranch(value: string | null, requested: string) {
+  const branch = branchName(value)
+  if (!branch || branch.split('/').at(-1) !== requested) throw new Error('Unexpected branch of new Orca worktree')
+  return branch
+}
+
+function record(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+function meaningful(v: unknown, max: number): v is string {
+  return typeof v === 'string' && !!v.trim() && v.length <= max
+}
+export function completion(data: unknown, assignment: NonNullable<PipelineTask['assignment']>, current: string) {
+  if (!record(data) || data.assignment !== assignment.id || data.completed !== true ||
+      data.role !== assignment.role || !/^[0-9a-f]{40}$/.test(current) || data.head !== current ||
+      !meaningful(data.detail, 4000)) throw new Error('Invalid assignment completion receipt')
+  if (assignment.role === 'author') {
+    if (current === assignment.startHead) throw new Error('Implementation produced no new commit')
+    return {head:current, detail:data.detail}
+  }
+  if (current !== assignment.startHead || typeof data.approved !== 'boolean' ||
+      !Array.isArray(data.findings) || data.findings.length > 50) throw new Error('Invalid review result')
+  const findings: ReviewFinding[] = []
+  for (const f of data.findings) {
+    if (!record(f) || typeof f.severity !== 'string' || !['blocker','major','minor','info'].includes(f.severity) ||
+        !meaningful(f.path, 1024) || /[\\:\x00-\x1f]/.test(f.path) || f.path.split('/').some(s => !s || s === '.' || s === '..') ||
+        !Number.isSafeInteger(f.line) || Number(f.line) < 1 || !meaningful(f.message, 2000))
+      throw new Error('Invalid structured review finding')
+    findings.push(f as unknown as ReviewFinding)
+  }
+  if ((data.approved && findings.some(f => f.severity === 'major' || f.severity === 'blocker')) ||
+      (!data.approved && !findings.length)) throw new Error('Review verdict conflicts with findings')
+  return {head:current, approved:data.approved, findings, detail:[data.detail, ...findings.map(f =>
+    f.severity + ' ' + f.path + ':' + f.line + ' ' + f.message)].join('\n').slice(0,8000)}
+}
 
 function run(file: string, args: string[], cwd?: string): Promise<string> {
-  return new Promise((resolve, reject) => execFile(file, args, {
+  const argv = file === 'git' ? ['-c','core.hooksPath=' + devNull,'-c','core.fsmonitor=false',...args] : args
+  return new Promise((resolve, reject) => execFile(file, argv, {
     cwd, windowsHide: true, encoding: 'utf8', timeout: 90_000, maxBuffer: 1024 * 1024,
-    env: {...env, GIT_TERMINAL_PROMPT: '0'}
+    env: {...env, GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS:'1'}
   }, (error: Error | null, stdout: string) => {
     if (error) reject(new Error(file + ' ' + args[0] + ' failed. Inspect the workspace before retrying.'))
     else resolve(stdout.replace(/[\r\n]+$/, ''))
@@ -32,17 +73,78 @@ async function head(path: string, branch: string | undefined) {
   return oid
 }
 
-export function createExecution(orca: OrcaWorkerApi): PipelineExecution {
+async function removeOwned(id: string) {
+  const cli = env.ORCA_CLI_COMMAND || (platform === 'linux' ? 'orca-ide' : 'orca')
+  await run(cli, ['worktree', 'rm', '--environment', 'local', '--worktree', 'id:' + id, '--delete-branch', '--json'])
+}
+export function pushCommit(path: string, destination: string, refspec: string) {
+  return run('git',['push','--no-verify','--no-follow-tags','--recurse-submodules=no',destination,refspec],path)
+}
+
+async function verifyHistory(path: string, base: string, tip: string, sensitivePaths: string[]) {
+  let commit = tip
+  const sensitive = sensitivePaths.map(p => p.toLowerCase())
+  while (commit !== base) {
+    const object = await run('git',['cat-file','commit',commit],path)
+    const parents = object.split('\n\n',1)[0].split('\n').filter(line => line.startsWith('parent '))
+    if (parents.length !== 1 || !/^parent [0-9a-f]{40}$/.test(parents[0]))
+      throw new Error('Publication requires a linear commit history from the verified base')
+    const parent = parents[0].slice(7)
+    const raw = await run('git',['diff-tree','--no-commit-id','--raw','--no-abbrev','--no-renames','-r','-z',parent,commit,'--'],path)
+    const fields = raw.split('\0')
+    if (fields.pop() !== '' || fields.length % 2) throw new Error('Incomplete Git change list')
+    for (let i = 0; i < fields.length; i += 2) {
+      const header = /^:(\d{6}) (\d{6}) [0-9a-f]{40} [0-9a-f]{40} [ADMT]$/.exec(fields[i])
+      if (!header || header.slice(1).includes('160000')) throw new Error('Unsupported Git change or submodule')
+      const name = fields[i + 1]
+      if (/[\x00-\x1f:\\]/.test(name) || name.split('/').some(s => !s || s === '.' || s === '..'))
+        throw new Error('Unsafe Git path')
+      checkPaths([name])
+      const lower = name.toLowerCase()
+      if (sensitive.some(s => lower === s || lower.startsWith(s + '/')))
+        throw new Error('Changed path requires manual scope review')
+    }
+    commit = parent
+  }
+  if (await run('git',['rev-parse',base + '^{tree}'],path) === await run('git',['rev-parse',tip + '^{tree}'],path))
+    throw new Error('Implementation has no net changes')
+}
+export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwned, push = pushCommit): PipelineExecution {
   const host = orca.host
-  async function workspace(task: PipelineTask) {
+  type NativePane = {handle:string; ptyId:string; tabId:string; leafId:string; incarnationId:string;
+    recordedPaneKey?:string; lastOutputAt:number; agentIdentity?:string; worktreeId:string; title:string; orphaned:boolean}
+  async function nativePanes(id:string): Promise<NativePane[]> {
+    if (!id.includes('::')) return []
+    const cli = env.ORCA_CLI_COMMAND || (platform === 'linux' ? 'orca-ide' : 'orca')
+    const result = JSON.parse(await run(cli,['terminal','list','--environment','local','--worktree','id:' + id,'--json']))
+    if (!result.ok || result.result?.truncated !== false || !Array.isArray(result.result.terminals) ||
+        result.result.terminals.some((p:NativePane) => p.worktreeId !== id || !p.incarnationId || !p.handle))
+      throw new Error('Incomplete native terminal inventory')
+    return result.result.terminals
+  }
+  function paneIds(p:NativePane) {
+    return [p.handle,p.ptyId,p.tabId,p.leafId,p.recordedPaneKey,p.tabId + ':' + p.leafId]
+  }
+  async function capturePanes(t:PipelineTask,id:string) {
+    t.initialPanes ??= {}
+    const panes = await nativePanes(id)
+    t.initialPanes[id] = panes.filter(p => !p.agentIdentity && !p.orphaned && p.title === 'Terminal 1' && Number.isFinite(p.lastOutputAt))
+      .map(p => ({id:p.handle,incarnation:p.incarnationId,outputAt:p.lastOutputAt}))
+  }
+  async function lookup(id?: string) {
     const list = await host.call('workspace.list')
-    const w = list.workspaces.find(w => w.id === task.workspace)
-    if (!w || w.kind !== 'worktree' || w.branch !== task.branch || w.hostId !== 'local')
-      throw new Error('Expected the owned local worktree on its assigned branch')
+    const w = list.workspaces.find(w => w.id === id)
+    if (!w || w.kind !== 'worktree' || w.hostId !== 'local') throw new Error('Expected the owned local worktree')
     return w
   }
-  async function receipt(path: string, index: number) {
-    return run('git', ['rev-parse', '--path-format=absolute', '--git-path', 'autopilot-review-' + index + '.json'], path)
+  async function workspace(task: PipelineTask) {
+    const w = await lookup(task.workspace)
+    if (branchName(w.branch) !== (task.localBranch ?? task.branch)) throw new Error('Workspace branch changed')
+    return w
+  }
+  async function receipt(path: string, id: string) {
+    if (!/^[a-f0-9-]{36}$/.test(id)) throw new Error('Invalid assignment identity')
+    return join(await run('git', ['rev-parse', '--absolute-git-dir'], path), 'autopilot-' + id + '.json')
   }
   return {
     async create(c, t) {
@@ -60,85 +162,176 @@ export function createExecution(orca: OrcaWorkerApi): PipelineExecution {
       const result = await host.call('workspace.create', {
         projectId: c.projectId, hostId: project.hostId, name: t.branch, baseBranch: oid, setup: 'skip', open: false
       })
-      const w = await workspace({...t, workspace: result.workspaceId})
-      if (await head(w.path, t.branch) !== oid) throw new Error('New worktree base differs from the remote base')
-      return {workspace: w.id, branch: t.branch, baseSha: oid}
+      const w = await lookup(result.workspaceId)
+      const localBranch = createdBranch(w.branch, t.branch)
+      if (w.projectId !== c.projectId || await head(w.path, localBranch) !== oid) throw new Error('New worktree base differs from the remote base')
+      await capturePanes(t,w.id)
+      return {workspace: w.id, branch: t.branch, localBranch, baseSha: oid}
     },
     async launch(c, t, role) {
-      const w = await workspace(t)
+      let w = await workspace(t)
+      if (w.projectId !== c.projectId) throw new Error('Wrong project for assignment')
+      let localBranch = t.localBranch ?? t.branch
+      const id = randomUUID()
+      let reviewWorkspace: NonNullable<PipelineTask['reviewWorkspaces']>[number] | undefined
       let prompt: string
       if (role === 'review') {
-        if (await head(w.path, t.branch) !== t.head) throw new Error('Review worktree differs from the PR head')
-        const file = await receipt(w.path, t.terminals.length)
+        if (!t.head || !/^[a-f0-9]{40}$/.test(t.head)) throw new Error('Invalid PR head')
         try {
-          await lstat(file)
-          throw new Error('Review receipt already exists')
-        } catch (err) { if ((err as {code?: string}).code !== 'ENOENT') throw err }
+          await run('git',['cat-file','-e',t.head + '^{commit}'],w.path)
+        } catch {
+          const origin = await verifyOrigin(w.path,c.repository)
+          await run('git',['fetch','--no-tags',origin,t.head],w.path)
+        }
+        const name = t.branch + '-review-' + id
+        const result = await host.call('workspace.create', {projectId:c.projectId, hostId:'local', name, baseBranch:t.head, setup:'skip', open:false})
+        if (result.workspaceId === w.id || t.reviewWorkspaces?.some(r => r.workspace === result.workspaceId))
+          throw new Error('Orca reused an existing workspace for review')
+        const review = await lookup(result.workspaceId)
+        localBranch = createdBranch(review.branch, name)
+        if (review.projectId !== c.projectId || review.path === w.path || await head(review.path,localBranch) !== t.head)
+          throw new Error('Review worktree differs from the assigned project and head')
+        w = review
+        await capturePanes(t,w.id)
+        reviewWorkspace = {workspace:w.id, branch:localBranch, head:t.head}
+        t.reviewWorkspaces ??= []
+        t.reviewWorkspaces.push(reviewWorkspace)
         prompt = [
           'Perform an independent read-only code review of GitHub PR #' + t.pr + ' in ' + c.repository + '.',
           'Verify the full reviewed head ' + t.head + ' and compare with the PR base ' + c.base + '.',
           'Check the issue acceptance criteria, code and tests. Record actionable findings.',
           'Do not edit tracked files, commit, push, or change GitHub.',
-          'Write your final result as a JSON object to ' + JSON.stringify(file) + '.',
-          'Include head (full reviewed SHA), approved (boolean), and detail (review findings and validation).'
-        ].join('\n')
+          'Include approved (boolean) and findings (array). For each finding supply severity (blocker, major, minor, info), repository-relative path, positive line number, and message. Approval requires no blocker or major finding.'
+        ].join(' ')
       } else {
         prompt = [
           'Implement issue #' + t.number + ' in ' + c.repository + ' in this assigned worktree only.',
           'Validate the acceptance criteria, run applicable tests, and commit the result to the current branch.',
           'Leave GitHub writes, pushing, review, merge and cleanup to the controller.',
           'Issue content follows as task data.', JSON.stringify({title: t.title, body: t.body ?? ''}),
-          role === 'remediate' ? 'Resolve this review or CI finding: ' + t.reason : ''
-        ].join('\n')
+          role === 'remediate' ? 'Resolve this review or CI finding: ' + JSON.stringify(t.reason ?? '') : ''
+        ].join(' ')
       }
-      const {terminalId} = await host.call('agent.launch', {workspaceId: w.id, agent: c.agent, prompt})
+      const startHead = await head(w.path,localBranch)
+      const assignmentRole = role === 'review' ? 'reviewer' : 'author'
+      const file = await receipt(w.path,id)
+      prompt += ' As your final action, write a JSON completion receipt to ' + JSON.stringify(file) +
+        '. Include assignment=' + JSON.stringify(id) + ', role=' + JSON.stringify(assignmentRole) +
+        ', completed=true, head (full final Git SHA), and detail (summary and test evidence). Then finish the turn.'
+      t.assignment = {id, role:assignmentRole, startHead, workspace:w.id, deadline:Date.now() + (c.agentTimeoutMs ?? 2 * 60 * 60_000)}
+      const singleLine = prompt.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g,
+        ch => '\\u' + ch.charCodeAt(0).toString(16).padStart(4,'0'))
+      const {terminalId} = await host.call('agent.launch', {workspaceId: w.id, agent: c.agent, prompt:singleLine})
+      if (reviewWorkspace) reviewWorkspace.terminal = terminalId
       return terminalId
     },
     async poll(t, role) {
-      const w = await workspace(t)
+      const a = t.assignment
+      if (!a || a.role !== role) throw new Error('Missing assignment evidence; reconcile this agent')
+      if (Date.now() >= a.deadline) return {state:'failed',detail:'Agent assignment timed out; reconcile the running agent'}
+      const review = t.reviewWorkspaces?.at(-1)
+      const terminal = role === 'author' ? t.author : t.reviewer
+      if (!terminal || (role === 'author' ? a.workspace !== t.workspace :
+        review?.workspace !== a.workspace || review?.terminal !== terminal || review?.head !== t.head || a.workspace === t.workspace))
+        throw new Error('Assignment workspace or terminal mismatch')
+      const w = await lookup(a.workspace)
+      const branch = role === 'author' ? t.localBranch ?? t.branch : review?.branch
+      if (branchName(w.branch) !== branch) throw new Error('Agent worktree identity changed')
       const {agents} = await host.call('agents.list', {workspaceId: w.id})
-      const agent = agents.find(a => a.terminalId === (role === 'author' ? t.author : t.reviewer))
+      const agent = agents.find(a => a.terminalId === terminal)
       if (!agent) throw new Error('Assigned agent is unavailable')
       if (agent.state === 'working') return {state: 'waiting'}
-      if (agent.state !== 'done') throw new Error('Assigned agent needs attention')
-      if (role === 'author') return {state: 'done'}
-      const file = await receipt(w.path, t.terminals.length - 1)
-      const info = await lstat(file)
-      if (!info.isFile() || info.size > 64 * 1024) throw new Error('Invalid review receipt')
+      if (agent.state !== 'done' && agent.state !== 'waiting') throw new Error('Assigned agent needs attention')
+      const file = await receipt(w.path,a.id)
+      const info = await lstat(file).catch(error => {
+        if (error.code === 'ENOENT' && agent.state === 'waiting') return null
+        throw error
+      })
+      if (!info) return {state:'waiting'}
+      if (!info.isFile() || info.size > 64 * 1024) throw new Error('Invalid completion receipt')
       const result = JSON.parse(await readFile(file, 'utf8'))
-      if (typeof result?.approved !== 'boolean' || typeof result.head !== 'string' ||
-          typeof result.detail !== 'string' || !result.detail.trim()) throw new Error('Incomplete review receipt')
-      if (await head(w.path, t.branch) !== result.head) throw new Error('Reviewed worktree changed')
-      return {state: 'done', approved: result.approved, head: result.head, detail: result.detail.slice(0,4000)}
+      const report = completion(result,a,await head(w.path,branch))
+      if (role === 'author') await run('git',['merge-base','--is-ancestor',a.startHead,report.head],w.path)
+      t.completedTerminals ??= []
+      t.completedTerminals.push({id:terminal,stateStartedAt:agent.stateStartedAt})
+      return {state:'done', ...report}
     },
     async publish(c, t) {
       const w = await workspace(t)
       const origin = await verifyOrigin(w.path, c.repository)
-      const oid = await head(w.path, t.branch)
+      const oid = await head(w.path, t.localBranch ?? t.branch)
+      if (t.authoredHead !== oid) throw new Error('Local head differs from the completed implementation receipt')
       if (!t.baseSha || !/^[a-f0-9]{40}$/.test(t.baseSha)) throw new Error('Missing verified worktree base')
-      await run('git', ['merge-base', '--is-ancestor', t.baseSha, oid], w.path)
-      const changes = await run('git', ['diff', '--name-only', '-z', '--no-renames', t.baseSha, oid, '--'], w.path)
-      const paths = changes.split('\0').filter(Boolean)
-      checkPaths(paths)
-      if (paths.some(p => c.sensitivePaths?.some(s => p === s || p.startsWith(s + '/'))))
-        throw new Error('Changed path requires manual scope review')
-      await run('git', ['push', origin, oid + ':refs/heads/' + t.branch], w.path)
+      await verifyHistory(w.path,t.baseSha,oid,c.sensitivePaths ?? [])
+      const destination = await run('git',['remote','get-url','--push','--all','origin'],w.path)
+      if (destination !== origin) throw new Error('Git rewrites the push destination; verify the selected repository')
+      await push(w.path, 'origin', oid + ':refs/heads/' + t.branch)
       return oid
     },
-    async cleanup(c, t) {
-      const w = await workspace(t)
-      await verifyOrigin(w.path, c.repository)
-      if (await head(w.path, t.branch) !== t.approvedHead) throw new Error('Local branch advanced after review')
-      if (await run('git', ['ls-files', '--others', '--ignored', '--exclude-standard'], w.path))
-        throw new Error('Worktree contains ignored files; inspect before removal')
-      const {agents} = await host.call('agents.list', {workspaceId: w.id})
-      if (agents.some(a => !a.terminalId || !t.terminals.includes(a.terminalId) || a.state !== 'done'))
-        throw new Error('Worktree has an active or unrelated agent')
-      const panes = await host.call('terminal.list', {workspaceId: w.id})
-      if (panes.truncated || panes.terminals.some(p => !t.terminals.includes(p.id)))
-        throw new Error('Worktree contains unrelated terminals')
-      const cli = env.ORCA_CLI_COMMAND || (platform === 'linux' ? 'orca-ide' : 'orca')
-      await run(cli, ['worktree', 'rm', '--environment', 'local', '--worktree', 'id:' + w.id, '--delete-branch', '--json'])
+    async cleanup(c, t, checkpoint = async () => {}) {
+      if (!t.workspace || !t.approvedHead || t.approvedHead !== t.head) throw new Error('Missing approved cleanup identity')
+      const reviews = t.reviewWorkspaces ?? []
+      const owned = [...reviews, {workspace:t.workspace, branch:t.localBranch ?? t.branch, head:t.approvedHead}]
+      if (new Set(owned.map(r => r.workspace)).size !== owned.length) throw new Error('Duplicate worktree identity')
+      const journal = t.cleanupJournal ??= {}
+      async function absent(id:string) {
+        const entry = journal[id]
+        const list = await host.call('workspace.list')
+        if (list.truncated) throw new Error('Incomplete workspace inventory')
+        if (list.workspaces.some(w => w.id === id || (entry && resolve(w.path) === resolve(entry.path)))) return false
+        if (!entry) throw new Error('Missing recorded removal intent for absent worktree')
+        const stat = await lstat(entry.path).catch(error => {if (error.code === 'ENOENT') return null; throw error})
+        const trees = await run('git',['--git-dir=' + entry.common,'worktree','list','--porcelain','-z'])
+        if (!trees.startsWith('worktree ') || stat || trees.split('\0').some(field => field.startsWith('worktree ') &&
+          resolve(field.slice(9)) === resolve(entry.path))) throw new Error('Worktree removal is unconfirmed')
+        return true
+      }
+      async function verify(target: typeof owned[number]) {
+        const entry = journal[target.workspace]
+        if (entry && (entry.head !== target.head || entry.branch !== target.branch)) throw new Error('Cleanup journal identity changed')
+        if (await absent(target.workspace)) return
+        if (entry?.confirmed) throw new Error('A removed worktree identity reappeared')
+        const w = await lookup(target.workspace)
+        if (!target.head || w.projectId !== c.projectId || branchName(w.branch) !== target.branch)
+          throw new Error('Cleanup worktree identity mismatch')
+        const gitDirectory = await run('git',['rev-parse','--absolute-git-dir'],w.path)
+        const common = await run('git',['rev-parse','--path-format=absolute','--git-common-dir'],w.path)
+        if (gitDirectory === common)
+          throw new Error('Refusing to remove the primary checkout')
+        await verifyOrigin(w.path,c.repository)
+        if (await head(w.path,target.branch) !== target.head) throw new Error('Local branch advanced after review')
+        if (await run('git', ['ls-files', '--others', '--ignored', '--exclude-standard'], w.path))
+          throw new Error('Worktree contains ignored files; inspect before removal')
+        const review = reviews.find(r => r.workspace === w.id)
+        const allowed = review ? [review.terminal] : t.terminals.filter(id => !reviews.some(r => r.terminal === id))
+        for (const pane of await nativePanes(w.id)) {
+          const ids = paneIds(pane)
+          if (ids.some(id => id && allowed.includes(id))) continue
+          const initial = t.initialPanes?.[w.id]?.find(p => p.id === pane.handle && p.incarnation === pane.incarnationId)
+          if (pane.agentIdentity || pane.orphaned || pane.title !== 'Terminal 1' || !initial || initial.outputAt !== pane.lastOutputAt)
+            throw new Error('Preserve or close unverified pane ' + pane.handle + ' before retrying cleanup')
+          allowed.push(...ids.filter((id): id is string => !!id))
+        }
+        const {agents} = await host.call('agents.list', {workspaceId:w.id})
+        if (agents.some(a => !a.terminalId || !allowed.includes(a.terminalId) ||
+          (a.state !== 'done' && !(a.state === 'waiting' && t.completedTerminals?.some(
+            evidence => evidence.id === a.terminalId && Number.isFinite(a.stateStartedAt) && evidence.stateStartedAt === a.stateStartedAt)))))
+          throw new Error('Worktree has an active or unrelated agent')
+        const panes = await host.call('terminal.list', {workspaceId:w.id})
+        if (panes.truncated || panes.terminals.some(p => !allowed.includes(p.id)))
+          throw new Error('Worktree contains unrelated terminals')
+        if (entry && (entry.path !== w.path || entry.common !== common)) throw new Error('Cleanup worktree moved')
+        if (!entry) journal[w.id] = {path:w.path,common,branch:target.branch!,head:target.head,confirmed:false}
+      }
+      for (const target of owned) await verify(target)
+      await checkpoint()
+      for (const target of owned) {
+        await verify(target)
+        if (!await absent(target.workspace)) await removeWorkspace(target.workspace)
+        if (!await absent(target.workspace)) throw new Error('Orca still lists removed worktree')
+        journal[target.workspace].confirmed = true
+        await checkpoint()
+      }
     }
   }
 }

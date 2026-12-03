@@ -1,9 +1,11 @@
-# Roadmap
+﻿# Roadmap
 
-1. Verify read-only issue discovery and explain each issue's eligibility.
-2. Exercise competing claims, renewal, expiry and restart recovery on two hosts.
-3. Verify a single isolated worktree and coding session per claim. Exercise recovery after an ambiguous launch.
-4. Gather independent review and CI evidence on the current commit. Bound remediation and surface stop reasons.
-5. Exercise policy-controlled merge and cleanup with stale heads, dirty worktrees and interrupted writes.
+| Remaining acceptance work | Evidence needed |
+| --- | --- |
+| Unattended review startup | A multiline assignment reaches a separate reviewer and produces a receipt without operator submission. |
+| Recovery without operator intervention | Interrupt the worker at each external write and observe one owned outcome after restart. The assisted fixture required reload recovery. |
+| Live guarded merge queue | An eligible repository enforces the pinned CI and reviewer policy, admits the exact head and reports the final merge. |
+| End-of-run cleanup | Record released lease and disposition of every owned worktree and terminal. Preserve unrelated and dirty workspaces. |
+| Multi-host recovery | Exercise expiry and fencing across independent Orca hosts. The live two-client race verifies competing claim writes. |
 
-These milestones describe acceptance targets. See [implementation status](IMPLEMENTATION-STATUS.md) for verified results.
+See [implementation status](IMPLEMENTATION-STATUS.md) for the completed fixture and outstanding evidence.

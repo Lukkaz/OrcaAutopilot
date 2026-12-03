@@ -13,5 +13,25 @@ The worker-facing interface is `readConfig(repository, baseSha): Promise<TeamCon
 | maxConcurrency | 3 | Integer 1–30. |
 | maxRemediations | 1 | Integer 0–3. Zero disables automatic repair. |
 | agent | codex | codex or claude. |
+| guardedQueue | absent | Trusted check identities and designated human reviewers for optional GitHub merge queue submission. |
 
 Lists accept up to 100 distinct entries. Sensitive paths accept letters, digits, spaces, dots, underscores and hyphens within path components. Globs, negations, empty components and traversal are rejected. Config cannot override lease ownership, authorization, independent review, branch protection or cleanup safety. Keep the config under maintainer review and pin the run's policy to its trusted base revision.
+
+## Guarded merge queue
+
+The normal run uses supervised merge. To permit automated queue submission, maintainers can add a policy like the following to the trusted default branch. Replace the example login, check name, app ID and workflow ID with the repository's values. A developer must also select autonomous mode locally when starting the run.
+
+```json
+{
+  "guardedQueue": {
+    "humanReviewers": ["example-maintainer"],
+    "checks": [{ "name": "test", "appId": 15368, "workflowId": 123456 }]
+  }
+}
+```
+
+List the check-run names and enforcing app IDs from the branch's active required-status-check rules. For GitHub Actions, provide the numeric workflow ID and use a successful pull-request workflow. Each configured check must resolve to exactly one successful run on the approved head. Queue entries also rely on the team's merge-group CI. Autopilot cannot provision these checks or rules.
+
+The base must have a merge queue and active rulesets that enforce check identities, dismiss stale approvals and require approval of the last push. The caller must be able to see each ruleset's empty bypass list. A designated reviewer with a GitHub user account must approve the exact head independently of the PR author and coordinator. Sensitive changes require manual merge. A run pauses queue submission when its trusted policy changes. Missing approval leaves it polling.
+
+The worker verifies its lease, reserves the PR and head on the coordination branch using compare-and-swap, then asks GitHub to enqueue that head. Queue acceptance starts observation. Cleanup requires the approved head to be observed as merged. After an ambiguous result, inspect the queue and the retained `merge-intents/<pr>/<head>.json` record. A repeated reservation suppresses another enqueue. A human can complete a verified PR through the repository's normal review process.

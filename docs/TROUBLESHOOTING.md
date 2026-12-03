@@ -9,3 +9,11 @@
 | Missing edits from ZIP | Compare the working tree with HEAD. Build at the intended committed revision. |
 | Stale panel | Check the installed key and version with `orca plugin list`. Inspect `orca plugin logs <plugin-key>`. For development use `orca plugin dev reload .`. |
 | Uncertain run ownership or outcome | Inspect the issue, PR, proposed commit, session and worktree before retry, merge or cleanup. Preserve evidence. |
+
+## Local diagnostic report
+
+From the trusted plugin checkout run `node scripts/doctor.mjs`. For a redacted JSON export, run `node scripts/doctor.mjs --json > autopilot-diagnostic.json`. Shell redirection writes the chosen local file. The diagnostic itself only reads local state and invokes Git revision lookup and Orca manifest validation.
+
+The report contains a numeric plugin version, executable presence for Node, Git, GitHub CLI, Orca, Codex and Claude, manifest validation status and local package presence. Presence does not verify authentication or agent readiness. A package marked present is a nonempty regular file with the expected name for the current commit and working manifest version. Use the packaging guide to verify its contents. Unknown means the lookup could not establish a result. Paths, repository names, commit hashes, hostnames, command output, credentials and terminal logs are excluded. No report is submitted automatically.
+
+Run `node --test scripts/diagnostics.test.mjs` to check the export field allowlist and redaction behavior.

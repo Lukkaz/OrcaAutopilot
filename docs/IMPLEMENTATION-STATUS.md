@@ -1,13 +1,15 @@
-# Implementation status
+﻿# Implementation status
 
-## Verified baseline
+On December 3, 2026 the private live fixture exercised a two-client claim race and an assisted issue-to-PR run. The claim ledger used an expected branch commit so only one competing write succeeded.
 
-At commit `87fa0ab119f8`, Orca 1.4.287 accepted the starter manifest, passed both counter tests and rendered the fresh and counted panel scenarios. TypeScript 5.9.3 found JSON payload and result typing errors in the starter panel, panel test and worker.
+| Stage | Observed result |
+| --- | --- |
+| Implementation | An Orca coding session implemented issue 2 in a dedicated worktree. PR 3 changed only `greeting.txt`. |
+| Review | A separate Orca reviewer ran. The multiline review prompt needed the operator to submit it. The run also needed reload recovery. |
+| CI | Two GitHub Actions jobs named `contract` passed on head `201d6261847fd9955ed9f3bdc6c226c5b2addade`. |
+| Merge | The operator merged PR 3 at 21:03:01 UTC. Guarded queue submission has local test coverage and still needs a live acceptance run. |
+| Cleanup | Final worktree, terminal and lease cleanup evidence is pending. |
 
-Two builds of that commit produced identical ZIP SHA-256 `11214adc966a5e2c8448a3faaaa6b1f33fb560879b577a546bc7cb152405c215`. The archive contains only the baseline's committed files. Repeat at the release commit to include subsequent changes.
+The fixture is private. [Issue 2](https://github.com/Lukkaz/orcaautopilot-live-20261203/issues/2) · [PR 3](https://github.com/Lukkaz/orcaautopilot-live-20261203/pull/3) · [First contract job](https://github.com/Lukkaz/orcaautopilot-live-20261203/actions/runs/47201808093/job/144595219701) · [Second contract job](https://github.com/Lukkaz/orcaautopilot-live-20261203/actions/runs/47201824726/job/144595280672)
 
-## Live operations
-
-On the development checkout Orca 1.4.287 also recognized the replacement manifest's six capabilities, sidebar and status item. The extracted baseline release ZIP passed manifest validation. The [dashboard](panel-api.md), [pipeline](pipeline-api.md) and [GitHub adapter](github-api.md) documents describe the in-development interfaces.
-
-The baseline verification exercised no live issue claim, coding-session launch, reviewer dispatch, CI mutation, remediation, merge or cleanup. Each needs evidence at a named revision before operators rely on it. Installation, update and uninstall instructions follow the installed CLI's help. A live private-host installation was outside this verification.
+The source also includes digest-bound issue authorization, default-branch policy reads, dependency scheduling, bounded remediation, head-bound reviewer receipts, guarded queue checks, local diagnostics and committed-source packaging. Use the [testing guide](TESTING.md) to verify the revision being installed. Live evidence above applies to that fixture run.

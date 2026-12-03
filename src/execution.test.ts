@@ -1,39 +1,257 @@
-import { test, assert } from 'orca/testing'
+import { assert, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { execFileSync } from 'node:child_process'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createExecution } from './execution'
+import { completion, createdBranch, createExecution, pushCommit } from './execution'
 import type { PipelineTask } from './pipeline'
 
-test('local Git and Orca adapter accepts a completed reviewer receipt only for a clean exact checkout', async () => {
-  const path = await mkdtemp(join(tmpdir(), 'autopilot-review-'))
-  const git = (...args: string[]) => execFileSync('git', args, {cwd:path, encoding:'utf8', windowsHide:true}).trim()
-  try {
-    git('init', '-q', '-b', 'autopilot-1-local-test')
-    git('-c','user.email=test@example.test','-c','user.name=Test','-c','commit.gpgSign=false',
-        'commit','-q','--allow-empty','-m','Initial')
-    const head = git('rev-parse','HEAD')
-    const branch = git('branch','--show-current')
-    const task: PipelineTask = {number:1, title:'Example', dependsOn:[], phase:'review', attempts:0, activity:[],
-      workspace:'w', branch, head, author:'writer', terminals:['writer'], pr:2}
-    const orca = {host:{async call(method: string) {
-      if (method === 'workspace.list') return {workspaces:[{id:'w',kind:'worktree',hostId:'local',branch,path}]}
-      if (method === 'agent.launch') return {terminalId:'reader'}
-      if (method === 'agents.list') return {agents:[{terminalId:'reader',state:'done'}]}
-      throw new Error('Unexpected host call ' + method)
-    }}} as unknown as OrcaWorkerApi
-    const execution = createExecution(orca)
-    const config = {id:'local-test', repository:'owner/repo', base:'main', projectId:'p', agent:'codex', maxRemediations:1}
-    task.reviewer = await execution.launch(config, task, 'review')
-    task.terminals.push(task.reviewer)
-    const file = git('rev-parse','--path-format=absolute','--git-path','autopilot-review-1.json')
-    await writeFile(file, JSON.stringify({approved:true,head,detail:'Read diff and tests'}))
-    assert.equal((await execution.poll(task,'reviewer')).head,head)
-    await writeFile(join(path,'untracked'),'uncommitted')
-    await assert.rejects(() => execution.poll(task,'reviewer'), /uncommitted changes/)
-  } finally {
-    await rm(path,{recursive:true,force:true})
-  }
+const oid = 'a'.repeat(40)
+const assignment = {id:'id', role:'reviewer' as const, startHead:oid, deadline:10, workspace:'r'}
+const good = {assignment:'id', role:'reviewer', completed:true, head:oid, detail:'Validated tests', approved:true, findings:[]}
+const finding = {severity:'minor', path:'src/file.ts', line:1, message:'Handle empty input'}
+const invalid: [string, unknown][] = [
+  ['null',null], ['array',[]], ['stale nonce',{...good,assignment:'old'}],
+  ['wrong role',{...good,role:'author'}], ['unfinished',{...good,completed:false}],
+  ['missing flag',{...good,completed:undefined}], ['incorrect head',{...good,head:'b'.repeat(40)}],
+  ['partial SHA',{...good,head:oid.slice(0,12)}], ['missing detail',{...good,detail:null}],
+  ['empty detail',{...good,detail:' '}], ['oversized detail',{...good,detail:'x'.repeat(4001)}],
+  ['untyped verdict',{...good,approved:'yes'}], ['missing findings',{...good,findings:null}],
+  ['excessive findings',{...good,findings:Array(51).fill(finding)}],
+  ['unsupported severity',{...good,findings:[{...finding,severity:'unknown'}]}],
+  ['missing file',{...good,findings:[{...finding,path:''}]}],
+  ['absolute file',{...good,findings:[{...finding,path:'/usr/file'}]}],
+  ['path traversal',{...good,findings:[{...finding,path:'src/../secrets'}]}],
+  ['Windows drive',{...good,findings:[{...finding,path:'C:/Users'}]}],
+  ['unknown line',{...good,findings:[{...finding,line:0}]}],
+  ['fractional line',{...good,findings:[{...finding,line:1.5}]}],
+  ['missing message',{...good,findings:[{...finding,message:''}]}],
+  ['approved blocker',{...good,findings:[{...finding,severity:'blocker'}]}],
+  ['approved major',{...good,findings:[{...finding,severity:'major'}]}],
+  ['rejected without evidence',{...good,approved:false}]
+]
+for (const [name,value] of invalid) {
+  test('rejects review receipt with ' + name, () => assert.throws(() => completion(value,assignment,oid)))
+}
+test('retains structured findings and actionable remediation feedback', () => {
+  const result = completion({...good,approved:false,findings:[finding]},assignment,oid)
+  assert.deepEqual(result.findings,[finding])
+  assert.match(result.detail,/src\/file.ts:1/)
 })
+test('requires an author receipt for a new committed head', () => {
+  const author = {...assignment,role:'author' as const}
+  assert.throws(() => completion({...good,role:'author'},author,oid),/no new commit/)
+  const next = 'b'.repeat(40)
+  assert.equal(completion({...good,role:'author',head:next},author,next).head,next)
+})
+test('Orca branch prefixes are normalized without accepting similar branch names', () => {
+  const name = 'autopilot-1-run'
+  assert.equal(createdBranch('refs/heads/Lukkaz/' + name,name),'Lukkaz/' + name)
+  assert.equal(createdBranch(name,name),name)
+  assert.throws(() => createdBranch('other/x' + name,name))
+})
+
+type AgentState = 'working' | 'waiting' | 'done' | 'blocked'
+type Workspace = {id:string; kind:string; projectId:string; hostId:string; branch:string; path:string}
+function git(cwd: string, ...args: string[]) {
+  return execFileSync('git',args,{cwd,encoding:'utf8',windowsHide:true,stdio:['ignore','pipe','pipe']}).trim()
+}
+async function localReview(runTest: (f: Awaited<ReturnType<typeof setup>>) => Promise<void>) {
+  const temp = await mkdtemp(join(tmpdir(),'autopilot-review-'))
+  try { await runTest(await setup(temp)) }
+  finally { await rm(temp,{force:true,recursive:true}) }
+}
+async function setup(temp: string) {
+  const root = join(temp,'root')
+  const path = join(temp,'writer')
+  git(temp,'init','-q','-b','main',root)
+  git(root,'-c','user.email=test@example.test','-c','user.name=Test','-c','commit.gpgSign=false','commit','-q','--allow-empty','-m','Initial')
+  git(root,'remote','add','origin','https://github.com/owner/repo.git')
+  const branch = 'autopilot-1-local'
+  const localBranch = 'user/' + branch
+  git(root,'worktree','add','-q','-b',localBranch,path,'HEAD')
+  const head = git(path,'rev-parse','HEAD')
+  const author: Workspace = {id:'w',kind:'worktree',projectId:'p',hostId:'local',branch:'refs/heads/' + localBranch,path}
+  const workspaces = [author]
+  const state = {agent:'waiting' as AgentState, reviewerStartedAt:5, foreign:false, sameWorkspace:false}
+  const removed: string[] = []
+  const prompts: string[] = []
+  const host = {async call(method: string, input: Record<string,string>) {
+    if (method === 'workspace.list') return {workspaces}
+    if (method === 'workspace.create') {
+      if (state.sameWorkspace) return {workspaceId:'w'}
+      assert.equal(input.baseBranch,head)
+      const reviewPath = join(temp,'reader'), reviewBranch = 'user/' + input.name
+      git(root,'worktree','add','-q','-b',reviewBranch,reviewPath,input.baseBranch)
+      workspaces.push({...author,id:'r',path:reviewPath,branch:reviewBranch})
+      return {workspaceId:'r'}
+    }
+    if (method === 'agent.launch') {
+      prompts.push(input.prompt)
+      return {terminalId:input.workspaceId === 'r' ? 'reader' : 'writer'}
+    }
+    if (method === 'agents.list') return {agents:input.workspaceId === 'r' ?
+      [{terminalId:'reader',state:state.agent,stateStartedAt:state.reviewerStartedAt}] : [{terminalId:'writer',state:state.agent,stateStartedAt:1}]}
+    if (method === 'terminal.list') return {truncated:false,terminals:input.workspaceId === 'r' ?
+      [{id:state.foreign ? 'unrelated' : 'reader'}] : [{id:'writer'}]}
+    throw new Error('Unexpected host call ' + method)
+  }}
+  const config = {id:'local',repository:'owner/repo',base:'main',projectId:'p',agent:'codex',maxRemediations:1}
+  const task: PipelineTask = {number:1,title:'Example',dependsOn:[],phase:'review',attempts:0,activity:[],workspace:'w',
+    branch,localBranch,head,approvedHead:head,author:'writer',terminals:['writer'],pr:2}
+  const orca = {host} as unknown as OrcaWorkerApi
+  const execution = createExecution(orca, async id => {
+    const i = workspaces.findIndex(w => w.id === id)
+    if (i < 0) throw new Error('Fixture workspace missing')
+    git(root,'worktree','remove',workspaces[i].path)
+    workspaces.splice(i,1)
+    removed.push(id)
+  })
+  async function launch() {
+    task.reviewer = await execution.launch(config,task,'review')
+    task.terminals.push(task.reviewer)
+  }
+  async function writeReceipt() {
+    const file = join(git(workspaces[1].path,'rev-parse','--absolute-git-dir'),'autopilot-' + task.assignment!.id + '.json')
+    await writeFile(file,JSON.stringify({...good,head,assignment:task.assignment!.id}))
+  }
+  return {task,config,state,execution,launch,writeReceipt,removed,workspaces,orca,prompts}
+}
+test('isolates review and accepts a waiting reviewer only with matching receipt and clean Git state', () => localReview(async f => {
+  await f.launch()
+  assert.notEqual(f.task.assignment!.workspace,f.task.workspace)
+  assert.equal((await f.execution.poll(f.task,'reviewer')).state,'waiting')
+  await f.writeReceipt()
+  f.state.agent = 'working'
+  assert.equal((await f.execution.poll(f.task,'reviewer')).state,'waiting')
+  f.state.agent = 'waiting'
+  assert.equal((await f.execution.poll(f.task,'reviewer')).state,'done')
+  await writeFile(join(f.workspaces[1].path,'untracked'),'local changes')
+  await assert.rejects(() => f.execution.poll(f.task,'reviewer'),/uncommitted/)
+}))
+test('refuses reuse of the writer workspace for independent review', () => localReview(async f => {
+  f.state.sameWorkspace = true
+  await assert.rejects(f.launch,/reused/)
+}))
+test('all Orca launch prompts submit one physical line including the completion receipt', () => localReview(async f => {
+  f.task.title = 'Example\r\nsecond'
+  f.task.body = 'example\ncontrol\u001b\u2028end'
+  f.task.reason = 'review\r\nfindings'
+  await f.execution.launch(f.config,f.task,'implement')
+  await f.execution.launch(f.config,f.task,'remediate')
+  await f.launch()
+  assert.equal(f.prompts.length,3)
+  for (const prompt of f.prompts) {
+    assert.ok(!/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(prompt))
+    assert.match(prompt,/completion receipt/)
+    assert.match(prompt,/completed=true/)
+  }
+}))
+test('waiting author requires a completed matching receipt and committed descendant before publication', () => localReview(async f => {
+  await f.execution.launch(f.config,f.task,'implement')
+  assert.equal((await f.execution.poll(f.task,'author')).state,'waiting')
+  const path = f.workspaces[0].path
+  git(path,'-c','user.email=test@example.test','-c','user.name=Test','-c','commit.gpgSign=false','commit','-q','--allow-empty','-m','Implement')
+  const head = git(path,'rev-parse','HEAD')
+  const file = join(git(path,'rev-parse','--absolute-git-dir'),'autopilot-' + f.task.assignment!.id + '.json')
+  await writeFile(file,JSON.stringify({role:'author',assignment:f.task.assignment!.id,completed:true,head,detail:'Tests passed'}))
+  assert.equal((await f.execution.poll(f.task,'author')).head,head)
+  f.task.authoredHead = f.task.baseSha
+  await assert.rejects(() => f.execution.publish!(f.config,f.task),/differs from the completed implementation/)
+}))
+test('publishes a prefixed local branch to the unprefixed claimed branch in a local bare repository', () => localReview(async f => {
+  const path = f.workspaces[0].path
+  const target = join(path,'..','remote.git')
+  git(path,'init','-q','--bare',target)
+  git(path,'config','protocol.https.allow','never')
+  git(path,'config','protocol.file.allow','always')
+  f.task.baseSha = git(path,'rev-parse','HEAD')
+  await writeFile(join(path,'feature.txt'),'feature')
+  git(path,'add','feature.txt')
+  git(path,'-c','user.email=test@example.test','-c','user.name=Test','-c','commit.gpgSign=false','commit','-q','-m','Implement')
+  f.task.authoredHead = git(path,'rev-parse','HEAD')
+  const hooks = join(target,'fixture-hooks')
+  await mkdir(hooks)
+  await writeFile(join(hooks,'pre-push'),'#!/bin/sh\nexit 17\n',{mode:0o755})
+  git(path,'config','core.hooksPath',hooks)
+  const isolated = createExecution(f.orca,undefined,async (cwd,destination,spec) => {
+    assert.equal(destination,'origin')
+    return pushCommit(cwd,target,spec)
+  })
+  assert.equal(await isolated.publish!(f.config,f.task),f.task.authoredHead)
+  assert.equal(git(target,'for-each-ref','--format=%(refname)','refs/heads'),'refs/heads/' + f.task.branch)
+  git(path,'config','url.https://example.test/unrelated.git.pushInsteadOf','https://github.com/owner/repo.git')
+  await assert.rejects(() => isolated.publish!(f.config,f.task),/rewrites the push destination/)
+}))
+test('expires a persisted assignment without rerunning or terminating its agent', () => localReview(async f => {
+  await f.launch()
+  f.task.assignment!.deadline = 1
+  assert.equal((await f.execution.poll(f.task,'reviewer')).state,'failed')
+  assert.deepEqual(f.removed,[])
+}))
+
+for (const scenario of ['removed secret','merge','submodule'] as const) {
+  test('blocks publication of history containing ' + scenario, () => localReview(async f => {
+    const path = f.workspaces[0].path
+    const commit = (subject: string) => git(path,'-c','user.email=test@example.test','-c','user.name=Test',
+      '-c','commit.gpgSign=false','commit','-q','--allow-empty','-m',subject)
+    f.task.baseSha = git(path,'rev-parse','HEAD')
+    if (scenario === 'removed secret') {
+      await writeFile(join(path,'.env'),'private fixture')
+      git(path,'add','.env')
+      commit('Intermediate commit')
+      git(path,'rm','-q','.env')
+    } else if (scenario === 'submodule') {
+      git(path,'update-index','--add','--cacheinfo','160000,' + f.task.baseSha + ',vendor')
+      commit('Add gitlink')
+      git(path,'update-index','--force-remove','vendor')
+    } else {
+      git(path,'switch','-q','-c','side')
+      commit('Side branch')
+      git(path,'switch','-q',f.task.localBranch!)
+      git(path,'-c','user.email=test@example.test','-c','user.name=Test','-c','commit.gpgSign=false','merge','--no-ff','side','-m','Merge')
+    }
+    await writeFile(join(path,'feature.txt'),'ordinary final diff')
+    git(path,'add','feature.txt')
+    commit('Final implementation')
+    f.task.authoredHead = git(path,'rev-parse','HEAD')
+    const execution = createExecution(f.orca,undefined,async () => {throw new Error('Unexpected push')})
+    await assert.rejects(() => execution.publish!(f.config,f.task),/scope and security|linear commit history|submodule/)
+  }))
+}
+test('cleanup verifies both worktrees before removal and preserves unrelated panes and later waiting turns', () => localReview(async f => {
+  await f.launch()
+  await f.writeReceipt()
+  await f.execution.poll(f.task,'reviewer')
+  f.task.completedTerminals!.push({id:'writer',stateStartedAt:1})
+  f.state.foreign = true
+  await assert.rejects(() => f.execution.cleanup(f.config,f.task),/unrelated terminals/)
+  f.state.foreign = false
+  f.state.reviewerStartedAt++
+  await assert.rejects(() => f.execution.cleanup(f.config,f.task),/active or unrelated agent/)
+  assert.deepEqual(f.removed,[])
+  f.state.reviewerStartedAt--
+  await f.execution.cleanup(f.config,f.task)
+  assert.deepEqual(f.removed,['r','w'])
+  assert.ok(f.task.cleanupJournal?.r.confirmed)
+  assert.ok(f.task.cleanupJournal?.w.confirmed)
+  await f.execution.cleanup(f.config,f.task)
+  assert.deepEqual(f.removed,['r','w'])
+}))
+
+test('recovers a removed reviewer from a durable intent after an interrupted checkpoint', () => localReview(async f => {
+  await f.launch()
+  await f.writeReceipt()
+  await f.execution.poll(f.task,'reviewer')
+  f.task.completedTerminals!.push({id:'writer',stateStartedAt:1})
+  let durable: PipelineTask['cleanupJournal']
+  await assert.rejects(() => f.execution.cleanup(f.config,f.task,async () => {
+    if (f.removed.length) throw new Error('lost checkpoint')
+    durable = structuredClone(f.task.cleanupJournal)
+  }),/lost checkpoint/)
+  assert.deepEqual(f.removed,['r'])
+  f.task.cleanupJournal = durable
+  await f.execution.cleanup(f.config,f.task)
+  assert.deepEqual(f.removed,['r','w'])
+}))

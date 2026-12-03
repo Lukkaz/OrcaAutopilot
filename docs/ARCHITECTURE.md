@@ -1,11 +1,13 @@
-# Architecture
+﻿# Architecture
 
-The manifest selects the worker and sidebar entry points. Orca transpiles them on load. In the starter checkout the panel sends requests with `plugin.request`. The worker registers handlers with `orca.panels.handle`, stores values with `orca.storage` and broadcasts changes with `orca.panels.post`. Worker memory can disappear on reload.
+The right-sidebar panel sends typed dashboard requests to the worker. The worker discovers repository readiness, accepts operator actions and persists run state in Orca storage. The scheduler advances one durable operation per eligible task. A pending operation after reload requires reconciliation before retry. [Dashboard protocol](panel-api.md) · [Pipeline interface](pipeline-api.md)
 
-## Intended orchestration boundary
+| Component | Responsibility |
+| --- | --- |
+| Policy and configuration | Read the selected default-branch commit, verify the issue designation and resolve dependencies. |
+| GitHub adapter | Store renewable issue claims on the coordination branch using expected-head writes. Correlate the execution branch, PR and head. |
+| Execution adapter | Create local worktrees, launch author and reviewer sessions and validate completion receipts against assignment ID, role and commit. |
+| Pipeline and engine | Dispatch eligible work, inspect review and CI, enforce repair limits and record intervention or completion. |
+| Merge and cleanup | Check guarded queue policy and exact-head evidence before queue submission. Verify merged identity and local workspace state before removal. |
 
-The panel presents state and relays operator intent. The worker should validate requests and reconcile ownership before effects. GitHub supplies issue, PR, review and CI evidence. Orca supplies worktrees and coding sessions. A durable run record should correlate repository, issue, lease owner, session, worktree, PR and proposed commit.
-
-After restart or an uncertain write, reconcile external evidence before retrying. A local state transition cannot establish that a competing host released its claim or that a merge succeeded.
-
-The current interfaces describe [dashboard requests and snapshots](panel-api.md), [pipeline state and execution adapters](pipeline-api.md) and [GitHub claim and PR operations](github-api.md). The proposed ledger uses an expected branch commit to reject conflicting writes. A successful lease check and a subsequent host action occur on separate systems.
+A lease check and an Orca action occur on different systems. Recovery reconciles selected interrupted worktree and publication steps against observed host and GitHub state. An ambiguous effect can still require operator inspection. [GitHub adapter](github-api.md) · [Security boundaries](SECURITY.md)

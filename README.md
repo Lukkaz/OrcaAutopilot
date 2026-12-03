@@ -1,6 +1,8 @@
-# Orca Autopilot
+﻿# Orca Autopilot
 
-Autopilot is an Orca sidebar plugin for coordinating authorized GitHub issues. The product goal is a leased claim, isolated coding session, independent review, CI and policy-controlled merge. Check [implementation status](docs/IMPLEMENTATION-STATUS.md) for verified behavior.
+Autopilot coordinates authorized GitHub issues from the Orca sidebar. It claims work in GitHub, launches isolated coding and review sessions, tracks CI and supports guarded merge queue admission. The private live fixture produced a reviewed PR with two passing Actions jobs. An operator submitted the multiline review prompt, recovered the run after reload and merged the PR. [Implementation status](docs/IMPLEMENTATION-STATUS.md)
+
+The private source repository is [Lukkaz/OrcaAutopilot](https://github.com/Lukkaz/OrcaAutopilot).
 
 ## Develop
 

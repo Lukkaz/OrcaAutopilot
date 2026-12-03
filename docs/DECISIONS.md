@@ -1,9 +1,10 @@
-# Decisions
+﻿# Decisions
 
 | Decision | Reason |
 | --- | --- |
-| Ship Orca-loadable TypeScript at the ZIP root | The host transpiles the manifest entry points. |
-| Archive a resolved commit | Version, sources and artifact identity refer to one immutable tree. |
-| Generate TypeScript declarations with the target CLI | Type checking should reflect the host being tested. |
-| Record separate mock and live evidence | Mock success cannot establish credentials, remote permissions or cross-host lease behavior. |
-| Require independent review and current CI before policy merge | Coding sessions cannot approve their own changes, and the proposed commit can change. |
+| Keep claims in GitHub and local execution state in Orca | Two clients can arbitrate a claim through an expected branch commit. Host-specific terminal and worktree IDs stay local. |
+| Bind designation to an issue digest and policy to a default-branch commit | Operators can identify the authorized content and configuration even if a PR changes them. |
+| Give the reviewer a separate worktree and assignment | Review evidence must refer to the proposed head. Worktrees still share host privileges. |
+| Preserve ambiguous pending operations | Retrying a write after a disconnect can duplicate a session or conflict with a remote result. |
+| Use GitHub's guarded merge queue for autonomous integration | The queue enforces repository rules at integration time. An operator can separately merge through GitHub under repository policy. |
+| Archive committed TypeScript at the ZIP root | Orca transpiles the manifest entry points. A resolved Git commit identifies the files distributed. |

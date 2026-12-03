@@ -1,3 +1,4 @@
+import type { MergeIntent } from './merge'
 export type GhRunner = (args: string[]) => Promise<string>
 export const coordinationBranch = 'autopilot/coordination'
 
@@ -15,6 +16,7 @@ export interface Claim extends ClaimOwner {
   heartbeatAt: number
   expiresAt: number
   state: 'active' | 'released'
+  maxConcurrency?: number
   pr?: number
 }
 export interface ReadyIssue {
@@ -25,6 +27,7 @@ export interface ReadyIssue {
   labels: { name: string }[]
 }
 export interface PullRequest {
+  isDraft: boolean
   number: number
   url: string
   headRefOid: string
@@ -51,7 +54,12 @@ async function observe<T>(read: Promise<T>): Promise<Observation<T>> {
   catch (error) { return { available: false, reason: String(error).slice(0, 500) } }
 }
 const oidPattern = /^[a-f0-9]{40}$/
-const pullFields = 'number,url,headRefOid,state'
+const claimFields = new Set(['installation','developer','execution','branch','repository','issue','generation','claimedAt','heartbeatAt','expiresAt','state','pr','maxConcurrency'])
+const pullFields = 'number,url,headRefOid,state,isDraft'
+export function checksPassed(pr: PullChecks, required: string[]) {
+  return required.length>0 && required.every(name=>pr.statusCheckRollup.some(x=>(x.name ?? x.context)===name)) &&
+    pr.statusCheckRollup.every(x=>x.conclusion==='SUCCESS' || x.state==='SUCCESS')
+}
 const ledgerPath = (issue: number) => `claims/${issue}.json`
 const queryHeader = 'query($owner:String!,$name:String!,$ref:String!'
 const lookup = queryHeader + '){repository(owner:$owner,name:$name){defaultBranchRef{name target{oid}} ref(qualifiedName:$ref){target{oid}}}}'
@@ -61,7 +69,16 @@ function integer(n: unknown): n is number {
   return typeof n === 'number' && Number.isSafeInteger(n) && n > 0
 }
 function validOwner(owner: ClaimOwner) {
-  return [owner.installation, owner.developer, owner.execution, owner.branch].every(x => typeof x === 'string' && x.length > 0)
+  return [owner.installation, owner.developer, owner.execution, owner.branch].every(x => typeof x === 'string' && x.length > 0 && x.length<=1024)
+}
+function parseClaim(blob: {isTruncated?: boolean; text?: string}, repository: string, issue: number): Claim {
+  if (blob?.isTruncated!==false || typeof blob.text!=='string' || blob.text.length>16384) throw new Error('Unreadable claim')
+  const c: Claim = JSON.parse(blob.text)
+  if (!c || Object.keys(c).some(key=>!claimFields.has(key)) || !validOwner(c) || c.repository!==repository.toLowerCase() || c.issue!==issue || !integer(c.generation) ||
+    !integer(c.claimedAt) || !integer(c.heartbeatAt) || !integer(c.expiresAt) || c.heartbeatAt<c.claimedAt || c.expiresAt<=c.heartbeatAt ||
+    (c.maxConcurrency!==undefined && (!integer(c.maxConcurrency) || c.maxConcurrency>30)) ||
+    (c.pr!==undefined && !integer(c.pr)) || !['active','released'].includes(c.state)) throw new Error('Invalid stored claim')
+  return c
 }
 function sameOwner(a: Claim, b: Claim) {
   return a.repository === b.repository && a.issue === b.issue && a.generation === b.generation &&
@@ -136,22 +153,15 @@ export class GitHub {
     const response = JSON.parse(raw.slice(separator.index + separator[0].length))
     const repo = response.data?.repository
     if (response.errors || !Number.isFinite(now) || !repo || !('object' in repo)) throw new Error('Coordination record or server time unavailable')
-    let claim: Claim | null = null
-    if (repo.object !== null) {
-      const blob = repo.object
-      if (blob?.isTruncated !== false || typeof blob.text !== 'string') throw new Error('Unreadable claim')
-      const c: Claim = JSON.parse(blob.text)
-      if (!c || !validOwner(c) || c.repository !== this.repository.toLowerCase() || c.issue !== issue || !integer(c.generation) ||
-        !integer(c.claimedAt) || !integer(c.heartbeatAt) || !integer(c.expiresAt) || c.heartbeatAt < c.claimedAt || c.expiresAt <= c.heartbeatAt ||
-        (c.pr !== undefined && !integer(c.pr)) || !['active','released'].includes(c.state)) throw new Error('Invalid stored claim')
-      claim = c
-    }
+    const claim = repo.object===null ? null : parseClaim(repo.object,this.repository,issue)
     return { oid: oid as string, now, claim }
   }
   async readClaim(issue: number) { return (await this.snapshot(issue)).claim }
   private async commit(claim: Claim, oid: string) {
+    const record=JSON.stringify(claim)
+    if (!integer(claim.generation) || new TextEncoder().encode(record).length>16384) throw new Error('Invalid or oversized claim write')
     const response = JSON.parse(await this.graphql(write, {repo:this.repository, branch:coordinationBranch, oid, path:ledgerPath(claim.issue),
-      content: encode(JSON.stringify(claim)), message: `Autopilot claim #${claim.issue} generation ${claim.generation}`}))
+      content: encode(record), message: `Autopilot claim #${claim.issue} generation ${claim.generation}`}))
     if (response.errors || !oidPattern.test(response.data?.createCommitOnBranch?.commit?.oid)) throw new Error('Claim write unconfirmed')
     return claim
   }
@@ -159,13 +169,59 @@ export class GitHub {
     if (!integer(ttlMs) || ttlMs < 1000 || !Number.isSafeInteger(now + ttlMs)) throw new Error('Invalid lease duration')
     return now + ttlMs
   }
-  async acquire(issue: number, owner: ClaimOwner, ttlMs: number, recovered?: Claim) {
+  // Scan existing issue files, including records written before repository admission limits.
+  // Trees, blobs and the mutation precondition all refer to the same immutable snapshot.
+  private async activeIssues(head: string) {
+    const {owner,name} = this.variables()
+    const lookupTree = 'query($owner:String!,$name:String!,$expr:String!){repository(owner:$owner,name:$name){object(expression:$expr){__typename oid}}}'
+    const result = JSON.parse(await this.graphql(lookupTree,{owner,name,expr:head+':claims'}))
+    const repo=result.data?.repository
+    if (result.errors || !repo || !('object' in repo)) throw new Error('Incomplete claim directory lookup')
+    const active=new Set<number>()
+    let activeLimit=30
+    if (repo.object===null) return {active,activeLimit,total:0}
+    if (repo.object.__typename!=='Tree' || !oidPattern.test(repo.object.oid)) throw new Error('Invalid claim directory')
+    const tree = await this.json<{sha:string;truncated:boolean;tree:{path:string;mode:string;type:string;sha:string;size:number}[]}>(
+      this.api('repos/'+this.repository+'/git/trees/'+repo.object.oid))
+    if (tree.sha!==repo.object.oid || tree.truncated!==false || !Array.isArray(tree.tree) || tree.tree.length>1024)
+      throw new Error('Incomplete or oversized claim directory')
+    const issues=new Set<number>()
+    const entries=tree.tree.map(entry=>{
+      const issue=Number(/^([1-9]\d*)\.json$/.exec(entry.path)?.[1])
+      if (!integer(issue) || issues.has(issue) || entry.type!=='blob' || entry.mode!=='100644' ||
+        !oidPattern.test(entry.sha) || !integer(entry.size) || entry.size>16384) throw new Error('Invalid claim directory entry')
+      issues.add(issue)
+      return {issue,sha:entry.sha,size:entry.size}
+    })
+    for (let start=0;start<entries.length;start+=25) {
+      const batch=entries.slice(start,start+25)
+      const fields=batch.map(({sha},i)=>`c${i}:object(oid:"${sha}"){... on Blob{oid byteSize text isTruncated}}`).join(' ')
+      const response=JSON.parse(await this.graphql('query($owner:String!,$name:String!){repository(owner:$owner,name:$name){'+fields+'}}',{owner,name}))
+      if (response.errors || !response.data?.repository) throw new Error('Incomplete claim batch')
+      for (const [i,entry] of batch.entries()) {
+        const blob=response.data.repository['c'+i]
+        if (blob?.oid!==entry.sha || blob.byteSize!==entry.size) throw new Error('Incomplete claim blob')
+        const claim=parseClaim(blob,this.repository,entry.issue)
+        if (claim.state==='active') {
+          active.add(entry.issue)
+          activeLimit=Math.min(activeLimit,claim.maxConcurrency ?? 30)
+        }
+      }
+    }
+    return {active,activeLimit,total:entries.length}
+  }
+  async acquire(issue: number, owner: ClaimOwner, ttlMs: number, recovered?: Claim, maxConcurrency=1) {
     if (!validOwner(owner)) throw new Error('Invalid claim identity')
+    if (!integer(maxConcurrency) || maxConcurrency>30) throw new Error('Invalid repository concurrency limit')
     const {claim, oid, now} = await this.snapshot(issue)
     if (claim && (claim.execution === owner.execution || claim.branch === owner.branch)) throw new Error('Use a new execution and branch for each acquisition')
     if (claim?.state === 'active' && (claim.expiresAt > now || !recovered || !sameOwner(claim,recovered) || claim.expiresAt !== recovered.expiresAt))
       throw new Error('Claim held or recovery requires confirmed prior execution shutdown')
-    return this.commit({...owner, repository:this.repository.toLowerCase(), issue, generation:(claim?.generation ?? 0)+1,
+    const {active,activeLimit,total}=await this.activeIssues(oid)
+    if (!claim && total>=1024) throw new Error('Claim directory capacity reached')
+    if (active.has(issue)!==(claim?.state==='active')) throw new Error('Inconsistent claim snapshot')
+    if (!active.has(issue) && active.size>=Math.min(maxConcurrency,activeLimit)) throw new Error('Repository concurrency limit reached')
+    return this.commit({...owner, repository:this.repository.toLowerCase(), issue, maxConcurrency, generation:(claim?.generation ?? 0)+1,
       claimedAt:now, heartbeatAt:now, expiresAt:this.expiry(now,ttlMs), state:'active'},oid)
   }
   private async owned(expected: Claim, allowExpired = false) {
@@ -176,6 +232,22 @@ export class GitHub {
     return {...snapshot, claim}
   }
   async verify(expected: Claim) { return (await this.owned(expected)).claim }
+  async reserveMergeIntent(expected: Claim, intent: MergeIntent): Promise<boolean> {
+    const {claim,oid,now} = await this.owned(expected)
+    if (intent.repository!==claim.repository || intent.pr!==claim.pr || !integer(intent.pr) ||
+        !intent.base || !oidPattern.test(intent.head)) throw new Error('Merge intent does not match the owned PR')
+    const path = `merge-intents/${intent.pr}/${intent.head}.json`
+    const {owner,name} = this.variables()
+    const existing = JSON.parse(await this.graphql(read,{owner,name,expr:oid + ':' + path}))
+    const repo = existing.data?.repository
+    if (existing.errors || !repo || !('object' in repo)) throw new Error('Merge intent lookup unconfirmed')
+    if (repo.object!==null) return false
+    const record = {...intent,issue:claim.issue,generation:claim.generation,execution:claim.execution,reservedAt:now}
+    const result = JSON.parse(await this.graphql(write,{repo:this.repository,branch:coordinationBranch,oid,path,
+      content:encode(JSON.stringify(record)),message:`Reserve merge for PR #${intent.pr} at ${intent.head}`}))
+    if (result.errors || !oidPattern.test(result.data?.createCommitOnBranch?.commit?.oid)) throw new Error('Merge reservation unconfirmed')
+    return true
+  }
   async renew(expected: Claim, ttlMs: number, pr?: number) {
     if (pr !== undefined && !integer(pr)) throw new Error('Invalid PR number')
     const {claim, now, oid} = await this.owned(expected)
@@ -188,14 +260,14 @@ export class GitHub {
   async findPr(head: string, base: string): Promise<PullRequest | null> {
     const rows = await this.json<(PullRequest & {isCrossRepository:boolean;headRefName:string;baseRefName:string})[]>(['pr','list','-R','github.com/' + this.repository,
       '--head',head,'--base',base,'--state','all','--json',pullFields + ',isCrossRepository,headRefName,baseRefName'])
-    return rows.find(r => !r.isCrossRepository && r.headRefName === head && r.baseRefName === base) ?? null
+    return rows.find(r => r.isCrossRepository===false && r.headRefName === head && r.baseRefName === base) ?? null
   }
   async createPr(claim: Claim, base: string, title: string, body: string) {
     const existing = await this.findPr(claim.branch,base)
     if (existing) return existing
     await this.verify(claim)
     try {
-      await this.gh(this.api('repos/' + this.repository + '/pulls','-X','POST','-f','head=' + claim.branch,'-f','base=' + base,'-f','title=' + title,'-f','body=' + body))
+      await this.gh(this.api('repos/' + this.repository + '/pulls','-X','POST','-F','draft=true','-f','head=' + claim.branch,'-f','base=' + base,'-f','title=' + title,'-f','body=' + body))
     } catch (error) {
       const found = await this.findPr(claim.branch,base)
       if (found) return found
@@ -210,5 +282,30 @@ export class GitHub {
     const row = await this.json<PullChecks>(['pr','view',String(pr),'-R','github.com/' + this.repository,'--json',pullFields + ',reviewDecision,mergeStateStatus,statusCheckRollup'])
     if (!Array.isArray(row.statusCheckRollup) || row.statusCheckRollup.length >= 100) throw new Error('Check rollup may be incomplete')
     return row
+  }
+  async readyForReview(claim: Claim, base: string, approvedHead: string, required: string[]) {
+    const current=await this.verify(claim)
+    if (!integer(current.pr) || !oidPattern.test(approvedHead)) throw new Error('Missing claimed PR or reviewed head')
+    const number=current.pr
+    const checkIdentity=async()=>{
+      const pr=await this.findPr(current.branch,base)
+      if (!pr || pr.number!==number || pr.state!=='OPEN' || pr.headRefOid!==approvedHead || typeof pr.isDraft!=='boolean')
+        throw new Error('PR no longer matches the reviewed head')
+      return pr
+    }
+    const pr=await checkIdentity()
+    if (!pr.isDraft) return
+    const evidence=await this.checks(number)
+    if (evidence.headRefOid!==approvedHead || evidence.state!=='OPEN' || !checksPassed(evidence,required))
+      throw new Error('Reviewed head lacks successful checks')
+    await this.verify(current)
+    if (!(await checkIdentity()).isDraft) return
+    // gh pr ready has no head precondition. Re-read identity after delivery and fail closed on drift.
+    try { await this.gh(['pr','ready',String(number),'-R','github.com/'+this.repository]) }
+    catch (error) {
+      if ((await checkIdentity()).isDraft) throw error
+      return
+    }
+    if ((await checkIdentity()).isDraft) throw new Error('PR review readiness unconfirmed')
   }
 }

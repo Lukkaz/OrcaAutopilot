@@ -66,3 +66,17 @@ test('rejects unknown schema, overrides, malformed lists and unsafe bounds', () 
   }
   assert.equal(parseConfig({ maxRemediations: 0 }).maxRemediations, 0)
 })
+
+test('guarded queue policy pins all checks and requires explicitly named reviewers',()=>{
+  const guardedQueue = {humanReviewers:['Maintainer'],checks:[{name:'ci',appId:15368,workflowId:123}]}
+  const config = parseConfig({guardedQueue})
+  assert.deepEqual(config.requiredChecks,['ci'])
+  assert.deepEqual(config.guardedQueue?.humanReviewers,['maintainer'])
+  for(const q of [
+    {...guardedQueue,humanReviewers:[]},{...guardedQueue,humanReviewers:['A','a']},
+    {...guardedQueue,checks:[]},{...guardedQueue,checks:[{name:'ci',appId:15368}]},
+    {...guardedQueue,checks:[{name:'ci',appId:0}]},{...guardedQueue,admin:true}
+  ]) assert.throws(()=>parseConfig({guardedQueue:q}),/Invalid/)
+  assert.throws(()=>parseConfig({guardedQueue,requiredChecks:['security']}),/Invalid/)
+  assert.equal(parseConfig({}).guardedQueue,undefined)
+})

@@ -9,6 +9,7 @@ export interface PipelineConfig {
   concurrency?: number
   assisted?: boolean
   sensitivePaths?: string[]
+  agentTimeoutMs?: number
 }
 
 export interface PipelineIssue {
@@ -17,6 +18,7 @@ export interface PipelineIssue {
   body?: string
   dependsOn: number[]
 }
+export interface ReviewFinding {severity: 'blocker' | 'major' | 'minor' | 'info'; path: string; line: number; message: string}
 
 export type Phase = 'queued' | 'implement' | 'working' | 'pull' | 'review' | 'reviewing' |
   'checks' | 'approval' | 'merge' | 'remediate' | 'cleanup' | 'complete' | 'blocked' | 'cancelled'
@@ -26,6 +28,13 @@ export interface PipelineTask extends PipelineIssue {
   activity: string[]
   workspace?: string
   branch?: string
+  localBranch?: string
+  initialPanes?: Record<string,{id:string; incarnation:string; outputAt:number}[]>
+  cleanupJournal?: Record<string,{path:string;common:string;branch:string;head:string;confirmed:boolean}>
+  reviewWorkspaces?: {workspace: string; branch: string; head: string; terminal?: string}[]
+  assignment?: {id: string; startHead: string; deadline: number; workspace: string; role: 'author' | 'reviewer'}
+  completedTerminals?: {id: string; stateStartedAt: number}[]
+  authoredHead?: string
   baseSha?: string
   author?: string
   reviewer?: string
@@ -34,6 +43,8 @@ export interface PipelineTask extends PipelineIssue {
   url?: string
   head?: string
   approvedHead?: string
+  submittedHead?: string
+  findings?: ReviewFinding[]
   reason?: string
   pending?: Phase
   paused?: boolean
@@ -49,12 +60,12 @@ export interface PipelineStore {
   save(run: PipelineRun): Promise<void>
 }
 export interface PipelineExecution {
-  create(config: PipelineConfig, task: PipelineTask): Promise<{workspace: string; branch: string; baseSha?: string}>
+  create(config: PipelineConfig, task: PipelineTask): Promise<{workspace: string; branch: string; localBranch?: string; baseSha?: string}>
   launch(config: PipelineConfig, task: PipelineTask, role: 'implement' | 'review' | 'remediate'): Promise<string>
   poll(task: PipelineTask, role: 'author' | 'reviewer'): Promise<{
-    state: 'waiting' | 'done' | 'failed'; head?: string; approved?: boolean; detail?: string
+    state: 'waiting' | 'done' | 'failed'; head?: string; approved?: boolean; detail?: string; findings?: ReviewFinding[]
   }>
-  cleanup(config: PipelineConfig, task: PipelineTask): Promise<void>
+  cleanup(config: PipelineConfig, task: PipelineTask, checkpoint?: () => Promise<void>): Promise<void>
   publish?(config: PipelineConfig, task: PipelineTask): Promise<string>
 }
 export interface PipelineGithub {
@@ -65,15 +76,21 @@ export interface PipelineGithub {
   inspect(config: PipelineConfig, task: PipelineTask): Promise<{
     head: string; merged: boolean; checks: 'pending' | 'passed' | 'failed'; detail?: string
   }>
-  merge(config: PipelineConfig, task: PipelineTask, expectedHead: string): Promise<void>
+  merge(config: PipelineConfig, task: PipelineTask, expectedHead: string): Promise<'waiting' | 'queued' | 'merged' | void>
 }
 const sha = /^[0-9a-f]{40}$/i
 const settled = (phase: Phase) => ['complete', 'cancelled', 'blocked'].includes(phase)
+function occupiesSlot(t: PipelineTask) {
+  if (t.phase !== 'blocked') return !settled(t.phase) && t.phase !== 'queued'
+  const terminal = t.assignment?.role === 'author' ? t.author : t.reviewer
+  return !!(t.pending || (t.assignment && !t.completedTerminals?.some(e => e.id === terminal)))
+}
 
 function validate(config: PipelineConfig, issues: PipelineIssue[]) {
   if (!/^[a-zA-Z0-9-]{1,100}$/.test(config.id) || !config.projectId || !config.agent || !config.base ||
       !/^[\w.-]+\/[\w.-]+$/.test(config.repository) ||
       !Number.isSafeInteger(config.maxRemediations) || config.maxRemediations < 0 ||
+      (config.agentTimeoutMs !== undefined && (!Number.isSafeInteger(config.agentTimeoutMs) || config.agentTimeoutMs < 1)) ||
       !Number.isSafeInteger(config.concurrency ?? 1) || (config.concurrency ?? 1) < 1)
     throw new Error('Invalid pipeline configuration')
   const deps = new Map(issues.map(i => [i.number, i.dependsOn]))
@@ -108,6 +125,7 @@ function recordHead(t: PipelineTask, head: string) {
   if (!sha.test(head)) throw new Error('GitHub did not provide a full head SHA')
   t.head = head
   delete t.approvedHead
+  delete t.submittedHead
 }
 
 export class PipelineController {
@@ -146,7 +164,7 @@ export class PipelineController {
     return this.edit(run => {
       const t = run.tasks.find(t => t.number === number)
       if (!t || t.pending) throw new Error('Task needs reconciliation')
-      if (action === 'approve' && t.phase === 'approval' && t.head === t.approvedHead) transition(t, 'merge')
+      if (action === 'approve' && t.phase === 'approval' && !t.submittedHead && t.head === t.approvedHead) transition(t, 'merge')
       else if (action === 'pause' && !settled(t.phase)) t.paused = true
       else if (action === 'resume' && t.paused) t.paused = false
       else if (action === 'cancel' && t.phase === 'queued' && !t.workspace) transition(t, 'cancelled')
@@ -169,7 +187,7 @@ export class PipelineController {
         if (t.phase === 'queued') {
           const deps = run.tasks.filter(d => t.dependsOn.includes(d.number))
           if (deps.some(d => d.phase !== 'complete')) continue
-          const active = run.tasks.filter(d => !settled(d.phase) && d.phase !== 'queued')
+          const active = run.tasks.filter(occupiesSlot)
           if (active.length >= (run.config.concurrency ?? 1)) continue
         }
         const phase = t.phase
@@ -196,6 +214,7 @@ export class PipelineController {
         await this.store.save(run)
       }
       if (run.tasks.every(t => t.phase === 'complete' || t.phase === 'cancelled')) run.status = 'complete'
+      else if (run.tasks.filter(t => t.phase === 'blocked' && occupiesSlot(t)).length >= (run.config.concurrency ?? 1)) run.status = 'blocked'
       else if (run.tasks.every(t => settled(t.phase) || (t.phase === 'queued' &&
         t.dependsOn.some(n => run.tasks.find(d => d.number === n)?.phase !== 'complete'))) &&
         run.tasks.some(t => t.phase === 'blocked' || t.phase === 'cancelled')) run.status = 'blocked'
@@ -220,9 +239,13 @@ export class PipelineController {
         const report = await this.execution.poll(t, review ? 'reviewer' : 'author')
         if (report.state === 'waiting') return
         if (report.state === 'failed') return transition(t, 'blocked', report.detail || 'Agent failed')
-        if (!review) return transition(t, 'pull')
+        if (!review) {
+          t.authoredHead = report.head
+          return transition(t, 'pull', report.detail)
+        }
         if (report.head !== t.head || !t.head || t.author === t.reviewer)
           return transition(t, 'blocked', 'Review did not identify the assigned head and independent reviewer')
+        t.findings = report.findings
         if (report.approved !== true) return remediate(t, c, report.detail || 'Reviewer requested changes')
         t.approvedHead = t.head
         return transition(t, 'checks', report.detail)
@@ -246,12 +269,21 @@ export class PipelineController {
         }
         if (!t.approvedHead || t.approvedHead !== pr.head) return transition(t, 'review')
         if (pr.merged) return transition(t, 'cleanup')
+        if (t.submittedHead === pr.head) {
+          if (pr.checks === 'failed') transition(t, 'blocked', 'Checks failed after queue submission; reconcile the queue entry')
+          return
+        }
         if (pr.checks === 'failed') return remediate(t, c, pr.detail || 'Required checks failed')
         if (pr.checks !== 'passed') return t.phase === 'merge' ? transition(t, 'checks') : undefined
         if (t.phase === 'approval') return
         if (t.phase === 'checks') return transition(t, c.assisted !== false ? 'approval' : 'merge')
-        await this.github.merge(c, t, t.approvedHead)
-        return transition(t, 'cleanup')
+        const result = await this.github.merge(c, t, t.approvedHead)
+        if (result === 'waiting') {
+          t.reason = 'Waiting for merge requirements'
+          return
+        }
+        t.submittedHead = t.approvedHead
+        return transition(t, 'approval', result === 'queued' ? 'Queued for merge' : 'Waiting for remote merge confirmation')
       }
       case 'cleanup': {
         const pr = await this.github.inspect(c, t)

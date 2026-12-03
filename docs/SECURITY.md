@@ -1,13 +1,20 @@
-# Security model
+﻿# Security model
 
-A trusted worker runs Node.js code with the host user's OS access. Review sources and dependencies before executing tests, rendering panels or approving installation. Check the publisher, source, revision and access behind the displayed approval fingerprint. Use host-managed Git credentials and keep them out of URLs, prompts, logs and archives.
+Autopilot runs a trusted Node.js worker under the Orca host user's operating-system account. The worker can invoke local Git, GitHub CLI and Orca CLI. GitHub operations use the credentials available to those tools on that host. Orca's manifest permissions govern host API calls. They do not constrain direct filesystem access, subprocesses or the host account's network access. Approving an installation therefore trusts its source and dependencies with that account's access. [Orca plugin authoring](https://github.com/stablyai/orca/blob/275047f51cf02398b44c5f365947d0bab1ae4d0b/docs/reference/plugin-authoring.md) · [Manifest reference](https://github.com/stablyai/orca/blob/275047f51cf02398b44c5f365947d0bab1ae4d0b/docs/reference/plugin-manifest.md)
 
-## Requirements for live actions
+## Who can authorize work
 
-- Bind authorization to a repository and issue. Treat issue text, PR contents, comments and agent output as data that cannot expand authority.
-- Revalidate lease ownership before mutations. Plugin-local storage alone cannot enforce exclusion between hosts.
-- Bind independent review and CI to the proposed commit. Re-evaluate both after any new commit. Keep branch protection in force.
-- Cap retries and remediation. Record stop reasons and require intervention on uncertain outcomes.
-- Before cleanup verify resource ownership, canonical path, outstanding edits and final disposition. Preserve ambiguous resources for recovery.
+The operator selects a repository and starts a run. Team policy comes from a Git blob at a resolved default-branch commit. Issue designation requires a writer's digest comment and ready label for the selected issue content. Labels, issue text and review messages alone grant no additional permission. Administrators and writers able to modify the policy, coordination branch, repository rules or host account are trusted. Protect those resources and review changes to them.
 
-See [implementation status](IMPLEMENTATION-STATUS.md) for enforcement evidence.
+## Where the guarantees end
+
+| Control | Boundary |
+| --- | --- |
+| Claim | GitHub serializes ledger updates using an expected branch commit. Lease verification and external effects are separate operations. Expiry alone never proves an agent stopped. |
+| Agent isolation | Implementation and independent review use separate worktrees, sessions and head-bound receipts. Worktrees share Git storage and run under the host account. A review prompt requesting read-only behavior is an instruction to the agent. Host-level sandboxing and credential separation depend on the installed agent and host configuration. |
+| Publication | Built-in and configured sensitive paths are policy checks on changed paths. They cannot identify secrets embedded in otherwise permitted files. Git publication transfers commit history. |
+| Merge | Autonomous enqueue requires local opt-in, configured guarded queue policy, current head, trusted checks, organization-controlled rules and approval from an allowed independent human. GitHub's queue owns final integration. Operator actions in GitHub remain subject to the repository's own rules. |
+| Stop | Pausing suspends scheduling. Emergency stop also attempts to close recorded live agent terminals. It cannot undo prior pushes, recall a submitted merge or discover every subprocess an agent may have started. Inspect the host and GitHub before releasing an uncertain claim. |
+| Cleanup | Cleanup verifies ownership, merged head, workspace identity, local changes, ignored files and recorded terminals. Verification and removal are separate host operations. Preserve uncertain resources for inspection. |
+
+Use a dedicated host account and GitHub identity with access limited to the intended repositories. Keep credentials out of issue bodies, completion receipts, source and logs. See [GitHub coordination](github-api.md), [team setup](TEAM-SETUP.md) and [implementation status](IMPLEMENTATION-STATUS.md).

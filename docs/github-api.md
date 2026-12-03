@@ -17,6 +17,8 @@ The ledger stores one JSON document per issue on the coordination branch. Every 
 
 Repository writers are trusted. Protect the coordination branch against deletion, force-push and manual rewrites. The ledger cannot fence administrators or an agent with independent write credentials.
 
+The `reserveMergeIntent(claim, intent)` method verifies current ownership and PR binding, then atomically creates a permanent record under `merge-intents/<pr>/<head>.json`. An existing record returns false. An ambiguous write throws and prevents enqueue. Renewing or releasing the lease preserves intent records.
+
 ## Live verification
 
 On December 3, 2026, two Windows Node clients invoked this adapter with separate `gh` subprocesses against issue 2 in the authorized disposable repository `Lukkaz/orcaautopilot-live-20261203`. Both read the same coordination head before either submitted its mutation.

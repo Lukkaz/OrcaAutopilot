@@ -5,9 +5,17 @@ export type DashboardAction =
   | { type: 'selectRepository'; repositoryId: string }
   | { type: 'finishOnboarding' | 'start' | 'pause' | 'emergencyStop' }
   | { type: 'setMode'; mode: AutomationMode }
-  | { type: 'task'; taskId: string; action: TaskAction }
+  | { type: 'setConcurrency'; maxConcurrency: number }
+  | { type: 'task'; taskId: string; action: Exclude<TaskAction, 'approve'> }
+  | { type: 'task'; taskId: string; action: 'approve'; expectedHead: string; repository: TaskRepository }
+
+export type TaskRepository = { projectId: string; fullName: string; nodeId: string }
+export type NewIssue = { repository: TaskRepository; title: string; body: string }
+
+export type Ownership = { issue: number; installation: string; developer: string; execution: string; heartbeatAt: number; expiresAt: number }
 
 export interface DashboardTask {
+  role?: 'author' | 'reviewer'
   id: string
   title: string
   issue: string
@@ -15,6 +23,7 @@ export interface DashboardTask {
   state: string
   agent?: string
   workspace?: string
+  head?: string
   pr?: string
   dependencies: string[]
   validation: string
@@ -24,11 +33,19 @@ export interface DashboardTask {
 }
 
 export interface DashboardSnapshot {
+  ledger?: { status: 'current' | 'stale' | 'unknown' | 'partial'; observedAt?: number; claims: Ownership[] }
+  resources?: { memoryPercent?: number; cliAgents?: string[]; assigned: number; preferredAgent?: string }
+  omittedTasks?: number
   revision: number
   repositories: { id: string; name: string }[]
+  issueRepository?: TaskRepository
+  canOpenWorkspace?: boolean
+  guardedQueueEligible?: boolean
   repositoryId: string | null
   onboarded: boolean
   mode: AutomationMode
+  maxConcurrency: number
+  settingsEditable: boolean
   status: string
   readiness: { label: string; ready: boolean; detail: string }[]
   permissions: { label: string; granted: boolean; detail: string }[]
@@ -42,6 +59,9 @@ export interface DashboardSnapshot {
 declare module 'orca' {
   interface PluginRequests {
     'dashboard.get': { output: DashboardSnapshot }
+    'dashboard.createIssue': { input: NewIssue; output: { number: number } }
+    'dashboard.openWorkspace': { input: { repository: TaskRepository; taskId: string }; output: { opened: boolean } }
+    'dashboard.tick': { output: DashboardSnapshot }
     'dashboard.action': { input: DashboardAction; output: DashboardSnapshot }
   }
   interface PluginPanelEvents {

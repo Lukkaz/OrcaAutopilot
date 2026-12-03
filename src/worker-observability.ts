@@ -1,0 +1,106 @@
+﻿import { Buffer } from 'node:buffer'
+import { freemem, totalmem } from 'node:os'
+import { access, stat } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { delimiter, isAbsolute, join } from 'node:path'
+import type { DashboardSnapshot, DashboardTask, Ownership } from './protocol'
+import { coordinationBranch, type GhRunner } from './github'
+
+export async function readLedger(repository: string, gh: GhRunner) {
+  const [owner, name] = repository.split('/')
+  async function query(fields: string) {
+    const source = 'query($owner:String!,$name:String!){repository(owner:$owner,name:$name){' + fields + '}}'
+    const result = JSON.parse(await gh(['api','--hostname','github.com','graphql','-f','query=' + source,'-f','owner=' + owner,'-f','name=' + name]))
+    if (result.errors || !result.data?.repository) throw new Error('Ledger unavailable')
+    return result.data.repository
+  }
+  const tree = await query('object(expression:"refs/heads/' + coordinationBranch + ':claims"){__typename ... on Tree {entries{name oid type}}}')
+  if (tree.object === null) return { claims: [], partial: false }
+  if (tree.object?.__typename !== 'Tree' || !Array.isArray(tree.object.entries)) throw new Error('Ledger directory unavailable')
+  const files = tree.object.entries as {name:string; oid:string; type:string}[]
+  let partial = files.length > 100
+  const claims: Ownership[] = []
+  for (let i = 0; i < Math.min(files.length,100); i += 25) {
+    const batch = files.slice(i,i+25).filter(f => /^[1-9]\d*\.json$/.test(f.name) && /^[0-9a-f]{40}$/.test(f.oid) && f.type === 'blob')
+    if (batch.length !== Math.min(25,files.length-i)) partial = true
+    if (!batch.length) continue
+    const fields = batch.map((f,n) => 'c' + n + ':object(oid:"' + f.oid + '"){... on Blob {oid byteSize isTruncated text}}')
+    const data = await query(fields.join(' '))
+    for (const [n,file] of batch.entries()) {
+      try {
+        const blob = data['c' + n]
+        if (blob?.oid !== file.oid || blob.isTruncated !== false || blob.byteSize > 16384 || typeof blob.text !== 'string') throw new Error()
+        const c = JSON.parse(blob.text)
+        if (c.repository !== repository || String(c.issue) + '.json' !== file.name || !Number.isSafeInteger(c.issue) ||
+            !['active','released'].includes(c.state) || !['installation','developer','execution'].every(k => typeof c[k] === 'string' && c[k].length > 0) ||
+            ![c.heartbeatAt,c.expiresAt].every(x=>Number.isSafeInteger(x) && x > 0 && x < 8640000000000000) || c.heartbeatAt >= c.expiresAt) throw new Error()
+        if (c.state === 'active') claims.push({ issue:c.issue, installation: display(c.installation,80), developer:display(c.developer,50),
+          execution:display(c.execution,96), heartbeatAt:c.heartbeatAt, expiresAt:c.expiresAt })
+      } catch { partial = true }
+    }
+  }
+  return { claims, partial }
+}
+
+export async function availableAgents() {
+  const dirs = (process.env.PATH ?? '').split(delimiter).filter(isAbsolute)
+  const found: string[] = []
+  for (const name of ['codex','claude']) {
+    const files = process.platform === 'win32' ? [name+'.exe',name+'.cmd',name+'.bat'] : [name]
+    outer: for (const dir of dirs) for (const file of files) {
+      try {
+        const path = join(dir,file)
+        if (!(await stat(path)).isFile()) continue
+        await access(path,constants.X_OK)
+        found.push(name)
+        break outer
+      } catch { /* Missing or inaccessible on this PATH. */ }
+    }
+  }
+  return found
+}
+
+export function memory() {
+  const total = totalmem()
+  return total > 0 ? Math.round((1 - freemem()/total) * 100) : undefined
+}
+
+function display(value: string, length: number) {
+  // Redact before truncating so a token straddling the display limit cannot leak its prefix.
+  return value.slice(0,4096)
+    .replace(/-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*/gi,'[redacted]')
+    .replace(/(?:https?:\/\/)[^\s/@]+:[^\s/@]+@[^\s]+/gi,'[redacted URL]')
+    .replace(/\b(?:github_pat_|gh[pousr]_|sk-|AKIA|ASIA)[a-zA-Z0-9_=-]+/g,'[redacted]')
+    .replace(/\b(?:authorization|bearer|token|password|secret|api[_-]?key)\s*[:= ]\s*[^\n]*/gi,'[redacted]')
+    .replace(/[\u0000-\u001f\u007f]/g,' ').slice(0,length)
+}
+
+// Apply the same budget to RPC replies and panel events, including cold and failed discovery.
+export function boundDashboard(view: DashboardSnapshot) {
+  const clean = (a: string[], count: number, width: number) => a.slice(0,count).map(v=>display(v,width))
+  view.activity = clean(view.activity,24,128)
+  view.audit = clean(view.audit,24,128)
+  view.readiness = view.readiness.slice(0,32).map(r=>({...r,label:display(r.label,60),detail:display(r.detail,220)}))
+  view.permissions = view.permissions.slice(0,16).map(r=>({...r,label:display(r.label,60),detail:display(r.detail,120)}))
+  view.repositories = view.repositories.filter(r => r.id.length <= 512).slice(0,60).map(r=>({...r,name:display(r.name,80)}))
+  const tasks = view.tasks
+  view.tasks = []
+  let bytes = Buffer.byteLength(JSON.stringify(view)) + 256
+  for (const task of tasks) {
+    if (view.tasks.length >= 100 || task.id.length > 128) continue
+    const item: DashboardTask = { id:task.id,title:display(task.title,140),issue:display(task.issue,28),stage:task.stage,
+      state:display(task.state,72),validation:display(task.validation,180),retries:task.retries,
+      dependencies:clean(task.dependencies,10,20),activity:clean(task.activity,3,96),actions:task.actions.slice(0,6) }
+    if (task.agent) item.agent = display(task.agent,48)
+    if (task.role) item.role = task.role
+    if (task.workspace && task.workspace.length <= 256 && display(task.workspace,256) === task.workspace) item.workspace = task.workspace
+    if (task.pr && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*$/i.test(task.pr) && task.pr.length<=300) item.pr = task.pr
+    if (task.head && /^[a-f0-9]{40}$/.test(task.head)) item.head = task.head
+    const size = Buffer.byteLength(JSON.stringify(item))+1
+    if (bytes + size > 160 * 1024) break
+    bytes += size
+    view.tasks.push(item)
+  }
+  view.omittedTasks = tasks.length - view.tasks.length
+  return view
+}

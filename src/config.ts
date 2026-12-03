@@ -1,8 +1,12 @@
 import { Buffer } from 'node:buffer'
 import { TextDecoder } from 'node:util'
 import { githubRead } from './policy'
+import type { MergePolicy } from './merge'
+
+type GuardedQueue = Pick<MergePolicy,'checks'|'humanReviewers'>
 
 export interface TeamConfig {
+  guardedQueue?: GuardedQueue
   readyLabel: string
   requiredChecks: string[]
   sensitivePaths: string[]
@@ -13,7 +17,7 @@ export interface TeamConfig {
 
 const oid = /^[a-f0-9]{40}$/
 const maxBytes = 16 * 1024
-const keys = new Set(['schemaVersion', 'readyLabel', 'requiredChecks', 'sensitivePaths', 'maxConcurrency', 'maxRemediations', 'agent'])
+const keys = new Set(['schemaVersion', 'readyLabel', 'requiredChecks', 'sensitivePaths', 'maxConcurrency', 'maxRemediations', 'agent','guardedQueue'])
 
 function invalid(field: string): never {
   throw new Error('Invalid .autopilot/config.json ' + field)
@@ -43,6 +47,26 @@ function integer(value: unknown, min: number, max: number, field: string): numbe
   return value
 }
 
+function queueConfig(value: unknown, requiredChecks: string[]): GuardedQueue {
+  const q = object(value)
+  if (Object.keys(q).some(k=>!['checks','humanReviewers'].includes(k))) invalid('guardedQueue property')
+  const humanReviewers = names(q.humanReviewers,'guardedQueue.humanReviewers').map(n=>n.toLowerCase())
+  if (!humanReviewers.length || new Set(humanReviewers).size!==humanReviewers.length ||
+      humanReviewers.some(n=>!/^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/.test(n))) invalid('guardedQueue.humanReviewers')
+  if (!Array.isArray(q.checks) || !q.checks.length || q.checks.length>100) invalid('guardedQueue.checks')
+  const checks = q.checks.map(raw=>{
+    const check = object(raw)
+    if (Object.keys(check).some(k=>!['name','appId','workflowId'].includes(k))) invalid('guardedQueue.checks property')
+    const appId = integer(check.appId,1,Number.MAX_SAFE_INTEGER,'guardedQueue.checks.appId')
+    if (appId===15368 && check.workflowId===undefined) invalid('GitHub Actions requires workflowId')
+    return {name:name(check.name,'guardedQueue.checks.name',255),appId,
+      ...(check.workflowId===undefined ? {} : {workflowId:integer(check.workflowId,1,Number.MAX_SAFE_INTEGER,'guardedQueue.checks.workflowId')})}
+  })
+  const trusted = new Set(checks.map(c=>c.name))
+  if (trusted.size!==checks.length || requiredChecks.some(n=>!trusted.has(n))) invalid('guardedQueue.checks must identify each required check')
+  return {checks,humanReviewers}
+}
+
 export function parseConfig(input: unknown): TeamConfig {
   const data = object(input)
   if (Object.keys(data).some(k => !keys.has(k))) invalid('unknown property')
@@ -55,9 +79,12 @@ export function parseConfig(input: unknown): TeamConfig {
   }
   const agent = data.agent === undefined ? 'codex' : data.agent
   if (agent !== 'codex' && agent !== 'claude') invalid('agent')
+  const requiredChecks = names(data.requiredChecks, 'requiredChecks')
+  const queue = data.guardedQueue === undefined ? undefined : queueConfig(data.guardedQueue,requiredChecks)
   return {
+    ...(queue ? {guardedQueue:queue} : {}),
     readyLabel: name(data.readyLabel === undefined ? 'ai:ready' : data.readyLabel, 'readyLabel', 50),
-    requiredChecks: names(data.requiredChecks, 'requiredChecks'),
+    requiredChecks: queue ? queue.checks.map(c=>c.name) : requiredChecks,
     sensitivePaths,
     maxConcurrency: integer(data.maxConcurrency === undefined ? 3 : data.maxConcurrency, 1, 30, 'maxConcurrency'),
     maxRemediations: integer(data.maxRemediations === undefined ? 1 : data.maxRemediations, 0, 3, 'maxRemediations'),

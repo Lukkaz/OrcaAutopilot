@@ -97,3 +97,50 @@ test('dependency cycles cannot provision a workspace', async () => {
   await assert.rejects(() => f.controller().start(config,[{...issue, dependsOn:[1]}]), /cyclic/)
   assert.equal(await f.controller().get(), null)
 })
+
+test('30 simulated authors and 30 independent reviewers resume through verified merge and cleanup', async () => {
+  const f = fixture()
+  const issues = Array.from({length:30},(_,i) => ({...issue,number:i+1}))
+  const head = (n: number) => n.toString(16).padStart(40,'0')
+  const merged = new Set<number>()
+  f.github.pull = async (_c,t) => ({number:100+t.number,url:'https://example.test/' + t.number,head:head(t.number)})
+  f.github.inspect = async (_c,t) => ({head:head(t.number),merged:merged.has(t.number),checks:'passed'})
+  f.github.merge = async (_c,t,expected) => {assert.equal(expected,head(t.number)); merged.add(t.number)}
+  await f.controller().start({...config,concurrency:30,assisted:false},issues)
+  const authors = await f.tick(2)
+  assert.equal(authors.tasks.filter(t => t.phase === 'working').length,30)
+  const reviews = await f.tick(3)
+  assert.equal(new Set(reviews.tasks.flatMap(t => t.terminals)).size,60)
+  const result = await f.tick(5)
+  assert.equal(result.status,'complete')
+  assert.equal(merged.size,30)
+  assert.equal(f.events.filter(e => e === 'cleanup').length,30)
+  assert.equal(f.events.filter(e => e === 'release').length,30)
+})
+
+test('polls an enqueued head across restarts without repeat submission or premature cleanup', async () => {
+  const f = fixture()
+  let submits = 0
+  f.github.merge = async () => {submits++; return 'queued'}
+  await f.controller().start({...config,assisted:false},[issue])
+  const waiting = await f.tick(12)
+  assert.equal(waiting.tasks[0].submittedHead,first)
+  assert.equal(submits,1)
+  assert.ok(!f.events.includes('cleanup'))
+  await assert.rejects(() => f.controller().action(1,'approve'),/unavailable/)
+  f.remote.merged = true
+  assert.equal((await f.tick(2)).status,'complete')
+  assert.equal(submits,1)
+})
+
+test('waiting for a human review keeps the approved head eligible for a later queue submission', async () => {
+  const f = fixture()
+  f.github.merge = async () => 'waiting'
+  await f.controller().start({...config,assisted:false},[issue])
+  const waiting = await f.tick(8)
+  assert.equal(waiting.tasks[0].phase,'merge')
+  assert.equal(waiting.tasks[0].submittedHead,undefined)
+  assert.equal(waiting.tasks[0].pending,undefined)
+  f.github.merge = async () => 'queued'
+  assert.equal((await f.tick(1)).tasks[0].submittedHead,first)
+})

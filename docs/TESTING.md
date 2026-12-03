@@ -1,15 +1,15 @@
-# Testing and packaging
+﻿# Testing and packaging
 
-The baseline used Orca 1.4.287, Node.js 26.12.1 and npm 11.20.0. From a trusted checkout, run `npm ci` then `npm run verify`. The latter stops at the first failing stage.
+The development environment used Orca 1.4.287, Node.js 26.12.1 and npm 11.20.0. From a trusted checkout, run `npm ci` then `npm run verify`. The latter stops at the first failing stage.
 
 | Command | What it checks |
 | --- | --- |
 | `npm run validate` | Orca accepts the manifest. |
-| `npm test` | Node runs the plugin's mock-host tests. |
+| `npm test` | Orca runs the repository tests, including mock host, policy, Git fixture and CLI tests. |
 | `npm run check` | Orca renders the panel scenarios. |
 | `npm run typecheck` | Orca generates SDK declarations and the pinned compiler checks the sources. |
 
-Mock tests cover only the assertions they execute. Record live integration results separately with the host version, revision and observed effects.
+For live acceptance, record both contenders in a claim race, author and reviewer assignments, PR head, Actions jobs, merge actor and cleanup evidence. Record every operator intervention. The completed assisted run required manual submission of a multiline review prompt and reload recovery. [Fixture evidence](IMPLEMENTATION-STATUS.md)
 
 ## Package the committed revision
 
