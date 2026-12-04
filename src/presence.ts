@@ -1,7 +1,7 @@
 import { Buffer } from 'node:buffer'
 import type { GhRunner } from './github'
 import type { Station } from './protocol'
-import { workstationName } from './worker-observability'
+import { displayBranch, workstationName } from './worker-observability'
 
 export const presenceInterval = 10 * 60_000
 const branch = 'refs/heads/autopilot/presence'
@@ -9,12 +9,32 @@ const path = '.orca-autopilot-presence-v2.json'
 const legacyPath = '.orca-autopilot-presence-v1.json'
 const namePath = '.orca-autopilot-workstation-names-v1.json'
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/
+type Branch = {branch:string; provider:string}
+type ReportedStation = Station & {branches?:Branch[]}
+export const maxPresenceBranches = 16
+export function validPresenceBranch(value:unknown): value is Branch {
+  if (!value || typeof value!=='object') return false
+  const {branch,provider}=value as Branch
+  return Object.keys(value).every(k=>k==='branch' || k==='provider') &&
+    typeof branch==='string' && displayBranch(branch).branch===branch &&
+    !/(?:^|\/)\.|\.lock(?:\/|$)|\.$|^-|^@$|[\p{C}]/u.test(branch) &&
+    workstationName(provider) && provider.length<=48
+}
+function validBranches(value:unknown): value is Branch[] {
+  return Array.isArray(value) && value.length<=maxPresenceBranches && value.every(validPresenceBranch) &&
+    new Set(value.map(v=>JSON.stringify([v.branch,v.provider]))).size===value.length
+}
+
+// Separate files bound each writer's commit and keep legacy readers' two files unchanged in format.
+const branchesPath=(id:string)=>'.orca-autopilot-branches-v1/'+id+'.json'
+
 export function recentPresence(at:number, now=Date.now()) {
   return Number.isSafeInteger(at) && at>0 && at<=now && now-at<3*presenceInterval
 }
 
-export function currentNames(rows:Station[], now=Date.now()):Station[] {
-  return rows.map(({name,...row})=>workstationName(name) && recentPresence(row.at,now) ? {...row,name} : row)
+export function currentNames(rows:ReportedStation[], now=Date.now()):ReportedStation[] {
+  return rows.map(({name,branches,...row})=>workstationName(name) && recentPresence(row.at,now)
+    ? {...row,name,...(validBranches(branches) ? {branches} : {})} : row)
 }
 function validStation(row: Station, now: number) {
   return row && typeof row.id === 'string' && uuid.test(row.id) && Number.isSafeInteger(row.assigned) && row.assigned >= 0 &&
@@ -54,11 +74,12 @@ function samples(blob: PresenceBlob, legacy: boolean): Station[] {
   return result
 }
 
-export async function syncPresence(gh: GhRunner, repositoryId: string, own?: Station) {
+export async function syncPresence(gh: GhRunner, repositoryId: string, own?: ReportedStation, expectedViewerId?:string) {
   const name=own?.name
   if (own) {
-    const {name:reportedName,...anonymous}=own
-    if (!validStation(anonymous,Date.now()) || (reportedName!==undefined && !workstationName(reportedName)))
+    const {name:reportedName,branches,...anonymous}=own
+    if (!validStation(anonymous,Date.now()) || (reportedName!==undefined && !workstationName(reportedName)) ||
+        (branches!==undefined && (!reportedName || !recentPresence(own.at) || !validBranches(branches))))
       throw new Error('Invalid workstation sample')
   }
   async function query(source: string, fields: Record<string,string>) {
@@ -67,52 +88,107 @@ export async function syncPresence(gh: GhRunner, repositoryId: string, own?: Sta
     if (result.errors || !result.data) throw new Error('Presence request failed')
     return result.data
   }
-  const {node} = await query('query($repo:ID!,$ref:String!){node(id:$repo){... on Repository{id viewerPermission defaultBranchRef{name target{oid}} ref(qualifiedName:$ref){id target{oid}}}}}', {repo:repositoryId,ref:branch})
-  if (node?.id!==repositoryId) throw new Error('Presence repository changed')
-  if (own && !['ADMIN','MAINTAIN','WRITE'].includes(node.viewerPermission)) throw new Error('Presence write permission unavailable')
-  if (!node?.defaultBranchRef || 'refs/heads/'+node.defaultBranchRef.name === branch) throw new Error('Presence branch unavailable')
+  async function lookup() {
+    const {viewer,node} = await query('query($repo:ID!,$ref:String!){viewer{id} node(id:$repo){... on Repository{id viewerPermission defaultBranchRef{name target{oid}} ref(qualifiedName:$ref){id target{oid}}}}}', {repo:repositoryId,ref:branch})
+    if (node?.id!==repositoryId) throw new Error('Presence repository changed')
+    if (expectedViewerId!==undefined && (!expectedViewerId || viewer?.id!==expectedViewerId)) throw new Error('Presence account changed')
+    if (own && !['ADMIN','MAINTAIN','WRITE'].includes(node.viewerPermission)) throw new Error('Presence write permission unavailable')
+    if (!node.defaultBranchRef || 'refs/heads/'+node.defaultBranchRef.name === branch) throw new Error('Presence branch unavailable')
+    return node
+  }
+  const node=await lookup()
   let ref = node.ref
   if (ref === null) {
     if (!own) return []
-    const data = await query('mutation($repo:ID!,$ref:String!,$oid:GitObjectID!){createRef(input:{repositoryId:$repo,name:$ref,oid:$oid}){ref{id target{oid}}}}',
-      {repo:repositoryId,ref:branch,oid:node.defaultBranchRef.target.oid})
-    ref = data.createRef.ref
-  }
-  if (!ref?.id || !/^[a-f0-9]{40}$/.test(ref.target?.oid)) throw new Error('Presence branch unreadable')
-  const fields = '{__typename ... on Blob{text isTruncated byteSize}}'
-  const result = await query('query($repo:ID!,$expr:String!,$legacy:String!,$names:String!){node(id:$repo){... on Repository{object(expression:$expr)'+fields+' legacy:object(expression:$legacy)'+fields+' names:object(expression:$names)'+fields+'}}}',
-    {repo:repositoryId,expr:ref.target.oid+':'+path,legacy:ref.target.oid+':'+legacyPath,names:ref.target.oid+':'+namePath})
-  const older = samples(result.node.legacy,true)
-  let rows = samples(result.node.object,false)
-  let reports:NamedReport[]=[]
-  try { reports=namedReports(result.node.names,repositoryId) }
-  catch (error) { if (name) throw error } // Anonymous coordination survives an unreadable optional name file.
-  function visible() {
-    const stations = new Map(older.map(s => [s.id,s]))
-    for (const row of rows) {
-      if ((stations.get(row.id)?.at ?? 0) <= row.at) stations.set(row.id,row)
+    try {
+      const data = await query('mutation($repo:ID!,$ref:String!,$oid:GitObjectID!){createRef(input:{repositoryId:$repo,name:$ref,oid:$oid}){ref{id target{oid}}}}',
+        {repo:repositoryId,ref:branch,oid:node.defaultBranchRef.target.oid})
+      ref = data.createRef.ref
+      if (!ref?.id) throw new Error('Presence branch creation unconfirmed')
+    } catch (error) {
+      ref=(await lookup()).ref
+      if (!ref) throw error
     }
-    return currentNames([...stations.values()].map(row=>{
-      const report=reports.find(r=>r.id===row.id && r.at===row.at)
-      return report ? {...row,name:report.name} : row
-    }))
   }
-  if (!own) return visible()
-  const previous = rows.find(row=>row.id === own.id)
-  if (previous && own.at - previous.at < presenceInterval) return visible()
-  rows = rows.filter(row => row.id !== own.id && own.at - row.at < 7 * 86400_000)
-  if (rows.length >= 32) throw new Error('Presence file full')
-  rows.push({id:own.id,assigned:own.assigned,at:own.at})
-  const variables:Record<string,string>={ref:ref.id,oid:ref.target.oid,path,content:Buffer.from(JSON.stringify(rows)).toString('base64')}
-  if (name) {
-    reports=reports.filter(r=>r.id!==own.id && recentPresence(r.at) && rows.some(row=>row.id===r.id && row.at===r.at))
-    reports.push({id:own.id,at:own.at,name})
-    variables.namesPath=namePath
-    variables.names=Buffer.from(JSON.stringify({repositoryId,reports})).toString('base64')
+  const fields = '{__typename ... on Blob{text isTruncated byteSize}}'
+  async function snapshot(ref:{id:string;target:{oid:string}}, retry:boolean):Promise<ReportedStation[]> {
+    if (!ref?.id || !/^[a-f0-9]{40}$/.test(ref.target?.oid)) throw new Error('Presence branch unreadable')
+    const result = await query('query($repo:ID!,$expr:String!,$legacy:String!,$names:String!){node(id:$repo){... on Repository{object(expression:$expr)'+fields+' legacy:object(expression:$legacy)'+fields+' names:object(expression:$names)'+fields+'}}}',
+      {repo:repositoryId,expr:ref.target.oid+':'+path,legacy:ref.target.oid+':'+legacyPath,names:ref.target.oid+':'+namePath})
+    const older = samples(result.node.legacy,true)
+    let rows = samples(result.node.object,false)
+    let reports:NamedReport[]=[]
+    try { reports=namedReports(result.node.names,repositoryId) }
+    catch (error) { if (name) throw error } // Anonymous coordination survives an unreadable optional name file.
+    const details=new Map<string,Branch[]>()
+    const named=rows.filter(row=>recentPresence(row.at) && reports.some(r=>r.id===row.id && r.at===row.at))
+    let ownDetailsRead=!named.some(row=>row.id===own?.id)
+    if (named.length) {
+      const paths=named.map((r,i)=>'b'+i+':object(expression:"'+ref.target.oid+':'+branchesPath(r.id)+'")'+fields)
+      const blobs=await query('query($repo:ID!){node(id:$repo){... on Repository{'+paths.join(' ')+'}}}',{repo:repositoryId})
+        .catch(()=>null) // Keep the heartbeat and name usable when optional details are unavailable.
+      named.forEach((row,i)=>{
+        const blob=blobs?.node?.['b'+i]
+        if (row.id===own?.id && blob!==undefined) ownDetailsRead=true
+        if (!blob || blob.__typename!=='Blob' || blob.isTruncated!==false || !Number.isSafeInteger(blob.byteSize) ||
+            blob.byteSize<0 || blob.byteSize>16384 || typeof blob.text!=='string' || Buffer.byteLength(blob.text)>16384) return
+        try {
+          const data=JSON.parse(blob.text)
+          if (data?.repositoryId===repositoryId && data.id===row.id && data.at===row.at && validBranches(data.branches))
+            details.set(row.id,data.branches)
+        } catch { /* An invalid optional sidecar cannot identify work. */ }
+      })
+    }
+    function visible() {
+      const stations = new Map(older.map(s => [s.id,s]))
+      for (const row of rows) {
+        if ((stations.get(row.id)?.at ?? 0) <= row.at) stations.set(row.id,row)
+      }
+      return currentNames([...stations.values()].map(row=>{
+        const report=reports.find(r=>r.id===row.id && r.at===row.at)
+        const branches=rows.includes(row) && details.get(row.id)
+        return report ? {...row,name:report.name,...(branches ? {branches} : {})} : row
+      }))
+    }
+    if (!own) return visible()
+    const previous = rows.find(row=>row.id === own.id)
+    // A newly consented sample, including a confirmed empty list, spends one early write.
+    const enrich=previous && own.at>=previous.at && own.branches!==undefined && ownDetailsRead && !details.has(own.id)
+    if (previous && own.at - previous.at < presenceInterval && !enrich) return visible()
+    rows = rows.filter(row => row.id !== own.id && own.at - row.at < 7 * 86400_000)
+    if (rows.length >= 32) throw new Error('Presence file full')
+    rows.push({id:own.id,assigned:own.assigned,at:own.at})
+    const variables:Record<string,string>={ref:ref.id,oid:ref.target.oid,path,content:Buffer.from(JSON.stringify(rows)).toString('base64')}
+    if (name) {
+      reports=reports.filter(r=>r.id!==own.id && recentPresence(r.at) && rows.some(row=>row.id===r.id && row.at===r.at))
+      reports.push({id:own.id,at:own.at,name})
+      variables.namesPath=namePath
+      variables.names=Buffer.from(JSON.stringify({repositoryId,reports})).toString('base64')
+    }
+    let extraVariables=name ? ',$names:Base64String!,$namesPath:String!' : ''
+    let extraFile=name ? ',{path:$namesPath,contents:$names}' : ''
+    details.delete(own.id)
+    if (own.branches!==undefined) {
+      details.set(own.id,own.branches)
+      variables.branchesPath=branchesPath(own.id)
+      variables.branches=Buffer.from(JSON.stringify({repositoryId,id:own.id,at:own.at,branches:own.branches})).toString('base64')
+      extraVariables+=',$branches:Base64String!,$branchesPath:String!'
+      extraFile+=',{path:$branchesPath,contents:$branches}'
+    }
+    try {
+      const written = await query('mutation($ref:ID!,$oid:GitObjectID!,$content:Base64String!,$path:String!'+extraVariables+'){createCommitOnBranch(input:{branch:{id:$ref},expectedHeadOid:$oid,message:{headline:"Update workstation presence [skip ci]"},fileChanges:{additions:[{path:$path,contents:$content}'+extraFile+']}}){commit{oid}}}', variables)
+      if (!written.createCommitOnBranch?.commit?.oid) throw new Error('Presence update unconfirmed')
+    } catch (error) {
+      // Only a changed head on this same ref warrants replay against a fresh snapshot.
+      if (retry) {
+        const latest=(await lookup()).ref
+        if (latest?.id===ref.id && latest.target?.oid!==ref.target.oid) {
+          return snapshot(latest,false)
+        }
+      }
+      throw error
+    }
+    return visible()
   }
-  const extraVariables=name ? ',$names:Base64String!,$namesPath:String!' : ''
-  const extraFile=name ? ',{path:$namesPath,contents:$names}' : ''
-  const written = await query('mutation($ref:ID!,$oid:GitObjectID!,$content:Base64String!,$path:String!'+extraVariables+'){createCommitOnBranch(input:{branch:{id:$ref},expectedHeadOid:$oid,message:{headline:"Update workstation presence [skip ci]"},fileChanges:{additions:[{path:$path,contents:$content}'+extraFile+']}}){commit{oid}}}', variables)
-  if (!written.createCommitOnBranch?.commit?.oid) throw new Error('Presence update unconfirmed')
-  return visible()
+  return snapshot(ref,true)
 }
