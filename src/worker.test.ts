@@ -225,6 +225,7 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
     installed = []
     const other = await worker.request('dashboard.action', { type: 'selectRepository', repositoryId: 'q' })
     assert.equal(other.onboarded, false)
+    assert.ok(!other.audit.some(line=>line.endsWith(' · selectRepository')))
     assert.equal(other.mode, 'assisted')
     await runtime.discoverySettled()
     await worker.request('dashboard.action', { type: 'finishOnboarding' })

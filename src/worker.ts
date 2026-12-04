@@ -245,9 +245,9 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     tail = next.then(() => {}, () => {})
     return next
   }
-  async function save(s: State, note: string) {
+  async function save(s: State, note?: string) {
     s.revision = Math.max(Date.now(), lastRevision + 1, s.revision + 1)
-    s.audit = [new Date().toISOString() + ' · ' + note, ...s.audit].slice(0, 50)
+    if (note) s.audit = [new Date().toISOString() + ' · ' + note, ...s.audit].slice(0, 50)
     await orca.storage.set(KEY, storedState(s))
     activeScope = ['Running','Paused','Blocked'].includes(s.status) ? {project:s.project,consent:s.consent,status:s.status} : undefined
   }
@@ -595,7 +595,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         s.status = 'Running'
       }
     }
-    await save(s, note)
+    await save(s, input.type === 'selectRepository' ? undefined : note)
     if (requestedScope && s.status === 'Stopped') {
       await interlock.finish(requestedScope)
       activeScope = undefined
