@@ -1,0 +1,90 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { pullGoalForecast } from './pull-goal.ts'
+
+const repository='team/repo', ref={nameWithOwner:repository}, now=Date.UTC(2026,11,4,15)
+const minute=60_000
+const iso=(value:number)=>new Date(value).toISOString()
+const one=<T>(node:T)=>({totalCount:1,nodes:[node]})
+function pull(number:number, duration?:number, lead=90) {
+  const opened=now-(duration===undefined ? 10:1440)*minute
+  const closed=duration===undefined ? null:iso(opened+duration*minute)
+  const issue={number:100+number,repository:ref,createdAt:iso(opened-lead*minute),closedAt:closed,
+    state:closed ? 'CLOSED':'OPEN',stateReason:closed ? 'COMPLETED':null,
+    subIssuesSummary:{total:0},issueDependenciesSummary:{blockedBy:0},
+    closing:one({number,repository:ref}),changes:closed ?
+      one({__typename:'ClosedEvent',closer:{__typename:'PullRequest',number,repository:ref}}):{totalCount:0,nodes:[]}}
+  return {number,repository:ref,createdAt:iso(opened),state:closed ? 'MERGED':'OPEN',
+    isCrossRepository:false,baseRefName:'main',updatedAt:iso(opened),mergedAt:closed,goalIssue:one(issue)}
+}
+const history=()=>[8,20,30,40].map((duration,i)=>pull(i+2,duration))
+const forecast=(p:unknown=pull(1),merged:unknown=history(),eligible=true,at=now)=>
+  pullGoalForecast(repository,'main',p,merged,at,eligible)
+
+test('uses whole issue age and conditional times through actual parent closure',()=>{
+  // The 8-minute PR had already finished by the current PR age of 10 minutes.
+  // The remaining durations are 10, 20 and 30 minutes. The parent is 100 minutes old.
+  const result=forecast()!
+  assert.deepEqual(result,{percentComplete:83,eta:now+20*minute,etaLow:now+15*minute,etaHigh:now+25*minute,samples:3})
+  assert.equal(forecast(pull(1,undefined,60))?.percentComplete,77)
+  const delayed=history()
+  for (const p of delayed) p.goalIssue.nodes[0].closedAt=iso(Date.parse(p.mergedAt!)+4*minute)
+  assert.equal(forecast(pull(1),delayed)?.eta,now+19*minute)
+})
+
+test('requires an unambiguous, open, same-repository issue and a usable unblocked PR',()=>{
+  const change=(edit:(p:ReturnType<typeof pull>)=>void)=>{
+    const p=pull(1)
+    edit(p)
+    assert.equal(forecast(p),undefined)
+  }
+  change(p=>{p.goalIssue.totalCount=2})
+  change(p=>{p.goalIssue.nodes[0].closing.totalCount=2})
+  change(p=>{p.goalIssue.nodes[0].closing.nodes[0].number++})
+  change(p=>{p.goalIssue.nodes[0].closing.nodes[0].repository={nameWithOwner:'another/repo'}})
+  change(p=>{p.goalIssue.nodes[0].repository={nameWithOwner:'another/repo'}})
+  change(p=>{p.goalIssue.nodes[0].issueDependenciesSummary.blockedBy=1})
+  change(p=>{p.goalIssue.nodes[0].subIssuesSummary.total=2})
+  change(p=>{p.goalIssue.nodes[0].changes.totalCount=2})
+  change(p=>{p.goalIssue.nodes[0].createdAt=iso(now)})
+  change(p=>{p.baseRefName='stacked'})
+  change(p=>{p.isCrossRepository=true})
+  assert.equal(forecast(pull(1),history(),false),undefined)
+})
+
+test('requires independent, recent, comparable successful closures by their exact PR',()=>{
+  const rejected=(edit:(p:ReturnType<typeof pull>)=>void)=>{
+    const rows=history()
+    edit(rows[1])
+    assert.equal(forecast(pull(1),rows),undefined)
+  }
+  rejected(p=>{p.goalIssue.nodes[0].stateReason='NOT_PLANNED'})
+  rejected(p=>{p.goalIssue.nodes[0].changes.totalCount=3})
+  rejected(p=>{p.goalIssue.nodes[0].changes.nodes[0].closer.__typename='Commit'})
+  rejected(p=>{p.goalIssue.nodes[0].changes.nodes[0].closer.number++})
+  rejected(p=>{p.goalIssue.nodes[0].changes.nodes[0].closer.repository={nameWithOwner:'team/other'}})
+  rejected(p=>{p.goalIssue.nodes[0].closedAt=iso(Date.parse(p.mergedAt!)-minute)})
+  rejected(p=>{p.goalIssue.nodes[0].createdAt=iso(Date.parse(p.createdAt)-12*60*minute)})
+  rejected(p=>{p.goalIssue.nodes[0].closedAt=iso(now+minute)})
+  const duplicate=history()
+  assert.equal(forecast(pull(1),[...duplicate,duplicate[1]]),undefined)
+  assert.equal(forecast(pull(1),[null,{},...history().slice(0,3)]),undefined)
+})
+
+test('withholds after inactivity, overlong outcomes or an unsupported tail',()=>{
+  assert.equal(forecast(pull(1),history(),true,now+25*60*minute),undefined)
+  const rows=history()
+  rows.push(...Array.from({length:12},(_,i)=>pull(20+i,5)))
+  assert.equal(forecast(pull(1),rows),undefined)
+  assert.equal(forecast(pull(1),history(),true,now+30*minute),undefined)
+  const old=history()
+  for (const p of old) {
+    const shift=(date:string)=>iso(Date.parse(date)-31*24*60*minute)
+    const issue=p.goalIssue.nodes[0]
+    p.createdAt=shift(p.createdAt)
+    p.mergedAt=shift(p.mergedAt!)
+    issue.createdAt=shift(issue.createdAt)
+    issue.closedAt=shift(issue.closedAt!)
+  }
+  assert.equal(forecast(pull(1),old),undefined)
+})
