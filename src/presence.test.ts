@@ -163,6 +163,24 @@ function presenceRepo() {
   return {gh,files,get commits(){return commits}}
 }
 
+test('two readers see scoped estimates and a paused issue while old readers see working branches only',async()=>{
+  const remote=presenceRepo(), now=Date.now()
+  const at=now-62_000
+  const forecast={observedAt:at,finishAt:now+90_000,percentRemaining:36,samples:7}
+  const own={id,at,assigned:1,name:'Studio',branches:[{...branches[0],issue:8,forecast}]}
+  await syncPresence(remote.gh,repo.id,own)
+  assert.deepEqual((await syncPresence(remote.gh,repo.id))[0].branches,own.branches)
+  const path='.orca-autopilot-branches-v1/'+id+'.json'
+  assert.deepEqual((remote.files.get(path) as {branches:unknown}).branches,branches)
+  const stopped={...own,at:now,branches:[{...branches[0],issue:8,state:'waiting' as const}]}
+  await syncPresence(remote.gh,repo.id,stopped)
+  assert.deepEqual((remote.files.get(path) as {branches:unknown}).branches,[])
+  assert.deepEqual((await syncPresence(remote.gh,repo.id))[0].branches,stopped.branches)
+  const blob=remote.files.get(path) as {activity:unknown}
+  remote.files.set(path,{...blob,activity:[{...own.branches[0],forecast:{...forecast,privateNote:'untrusted'}}]})
+  assert.deepEqual((await syncPresence(remote.gh,repo.id))[0].branches,[])
+})
+
 test('explicit consent enriches a name-only heartbeat immediately and at most once per interval, even for an empty observation',async()=>{
   const now=Date.now()
   const own={id,assigned:0,name:'Studio',at:now-2000}

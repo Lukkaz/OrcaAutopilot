@@ -1,5 +1,19 @@
 # Implementation status
 
+## 0.1.16 progress and branch collection
+
+On Windows with Orca Desktop 1.4.287, the desktop renderer displayed an assignment with 38% of its work remaining and a separate native turn with a 25% estimated remaining duration. Each had its own labeled finish time. The 360-pixel screenshot in the README uses fictional projects and controlled observations. Mounted regressions cover a newer waiting report superseding a live ETA on a second workstation.
+
+In a private disposable GitHub repository, a developer-authored PR merged after the collector's baseline. Three real CI checks passed. The production collector verified the unchanged head, removed its local and remote source branch, then ran again. The second pass deleted zero refs. Full ref snapshots preserved all unrelated branches. The pilot used one Windows machine and one GitHub account. [Cleanup verification](BRANCH-CLEANUP.md#verification)
+
+The integrated 0.1.16 candidate based on `c5c0746` passed `npm ci` and `npm run verify` on Windows with Orca 1.4.287. The run passed 421 plugin tests, 18 script tests, five panel render checks and TypeScript. A separate read-only GitHub check produced an issue forecast for a 6-of-10 checklist with steady closures and retained the count alone for a 4-of-10 checklist with irregular closures. These observations verify when the dashboard offers an estimate. Its prediction error was not measured in this check.
+
+## Native turn timing on Windows
+
+At 20:30 UTC on December 4, 2026, the issue 23 worktree was based on `c5c0746`. On Orca Desktop 1.4.287 with Node 26.12.1, `orca plugin dev request local.native-turn-read-88b11396 probe.inventory --environment local --json` selected this visible local Git worktree through `project.list` and `workspace.list`, then called `agents.list` once. The six rows contained five working agents and one done agent. Every `stateStartedAt` was an integer Unix timestamp in milliseconds, 64 to 487 seconds before the read. All six `sessionId` values were distinct UUID strings and every `terminalId` was null. The temporary probe used workspace and agent read access and was unloaded after the check.
+
+The inventory uses a session ID even when the terminal ID is null. A forecast needs three measured same-provider turns from visible local Git worktrees that lasted longer than the current elapsed time. A single live snapshot verifies the input fields. Transition, restart and isolation tests exercise the historical estimate.
+
 ## 0.1.15 desktop and team checks
 
 On Windows with Orca Desktop 1.4.287, a process with an empty PATH resolved the installed Git and GitHub CLI, read a private repository’s current issues and PRs, and gave the sign-in step with an empty GitHub CLI profile. Two fresh isolated native workers on revision `06e4961` published and read each other’s scoped branch reports in a private disposable repository. Both scheduler consents remained empty. The pilot used one machine, one GitHub login, distinct installation IDs, and simulated working agents. A mounted panel test showed a verified 40% remaining estimate on the peer’s assignment.

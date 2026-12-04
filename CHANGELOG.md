@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.16
+
+- Assignment progress now includes a finish-time estimate based on measured work. Selected projects retain recent percentages when an agent waits or pauses. Directly launched agents can show linked GitHub sub-issue counts, an issue ETA when closures follow a steady pace, and a separately labeled forecast for the current agent turn.
+- Post-merge cleanup runs automatically for eligible branches in visible local GitHub projects. It verifies branch tips, active worktrees, GitHub identity and merge evidence on each machine. [Eligibility and retention](docs/BRANCH-CLEANUP.md)
+
 ## 0.1.15
 
 - GitHub activity starts on fresh installations using the active Orca checkout and the developer’s GitHub CLI login. Desktop tool discovery includes standard installation directories. Checkout, origin and sign-in failures show specific recovery steps.

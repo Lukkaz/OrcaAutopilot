@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer'
 import type { GhRunner } from './github'
-import type { Station } from './protocol'
+import type { Station, StationBranch } from './protocol'
+import {validTurnForecast} from './forecast-display'
 import { displayBranch, workstationName } from './worker-observability'
 
 export const presenceInterval = 10 * 60_000
@@ -9,13 +10,18 @@ const path = '.orca-autopilot-presence-v2.json'
 const legacyPath = '.orca-autopilot-presence-v1.json'
 const namePath = '.orca-autopilot-workstation-names-v1.json'
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/
-type Branch = {branch:string; provider:string}
+type Branch = StationBranch
 type ReportedStation = Station & {branches?:Branch[]}
 export const maxPresenceBranches = 16
 export function validPresenceBranch(value:unknown): value is Branch {
   if (!value || typeof value!=='object') return false
-  const {branch,provider}=value as Branch
-  return Object.keys(value).every(k=>k==='branch' || k==='provider') &&
+  const {branch,provider,forecast,state,issue,unavailable}=value as Branch
+  return Object.keys(value).every(k=>['branch','provider','forecast','issue','state','unavailable'].includes(k)) &&
+    (unavailable===undefined || (!state && !forecast && (unavailable==='insufficient-history' || unavailable==='insufficient-tail'))) &&
+    (state===undefined || state==='waiting' || state==='blocked') &&
+    (issue===undefined || (Number.isSafeInteger(issue) && issue>0)) &&
+    (state===undefined || issue!==undefined) &&
+    (forecast===undefined || (!state && validTurnForecast(forecast))) &&
     typeof branch==='string' && displayBranch(branch).branch===branch &&
     !/(?:^|\/)\.|\.lock(?:\/|$)|\.$|^-|^@$|[\p{C}]/u.test(branch) &&
     workstationName(provider) && provider.length<=48
@@ -23,6 +29,10 @@ export function validPresenceBranch(value:unknown): value is Branch {
 function validBranches(value:unknown): value is Branch[] {
   return Array.isArray(value) && value.length<=maxPresenceBranches && value.every(validPresenceBranch) &&
     new Set(value.map(v=>JSON.stringify([v.branch,v.provider]))).size===value.length
+}
+
+function workingBranches(rows:Branch[]) {
+  return rows.filter(row=>!row.state).map(({branch,provider})=>({branch,provider}))
 }
 
 // Separate files bound each writer's commit and keep legacy readers' two files unchanged in format.
@@ -74,7 +84,8 @@ function samples(blob: PresenceBlob, legacy: boolean): Station[] {
   return result
 }
 
-export async function syncPresence(gh: GhRunner, repositoryId: string, own?: ReportedStation, expectedViewerId?:string) {
+export async function syncPresence(gh: GhRunner, repositoryId: string, own?: ReportedStation, expectedViewerId?:string,
+  {requireCompleteRead = false}: {requireCompleteRead?:boolean} = {}) {
   const name=own?.name
   if (own) {
     const {name:reportedName,branches,...anonymous}=own
@@ -119,24 +130,37 @@ export async function syncPresence(gh: GhRunner, repositoryId: string, own?: Rep
     let rows = samples(result.node.object,false)
     let reports:NamedReport[]=[]
     try { reports=namedReports(result.node.names,repositoryId) }
-    catch (error) { if (name) throw error } // Anonymous coordination survives an unreadable optional name file.
+    catch (error) { if (name || requireCompleteRead) throw error } // Anonymous coordination survives an unreadable optional name file.
     const details=new Map<string,Branch[]>()
     const named=rows.filter(row=>recentPresence(row.at) && reports.some(r=>r.id===row.id && r.at===row.at))
     let ownDetailsRead=!named.some(row=>row.id===own?.id)
     if (named.length) {
       const paths=named.map((r,i)=>'b'+i+':object(expression:"'+ref.target.oid+':'+branchesPath(r.id)+'")'+fields)
       const blobs=await query('query($repo:ID!){node(id:$repo){... on Repository{'+paths.join(' ')+'}}}',{repo:repositoryId})
-        .catch(()=>null) // Keep the heartbeat and name usable when optional details are unavailable.
+        .catch(error=>{ if (requireCompleteRead) throw error; return null })
       named.forEach((row,i)=>{
         const blob=blobs?.node?.['b'+i]
         if (row.id===own?.id && blob!==undefined) ownDetailsRead=true
+        if (blob===null) return // This workstation has no branch-sharing file.
         if (!blob || blob.__typename!=='Blob' || blob.isTruncated!==false || !Number.isSafeInteger(blob.byteSize) ||
-            blob.byteSize<0 || blob.byteSize>16384 || typeof blob.text!=='string' || Buffer.byteLength(blob.text)>16384) return
+            blob.byteSize<0 || blob.byteSize>16384 || typeof blob.text!=='string' || Buffer.byteLength(blob.text)>16384) {
+          if (requireCompleteRead) throw new Error('Presence branch reports unreadable')
+          return
+        }
         try {
           const data=JSON.parse(blob.text)
-          if (data?.repositoryId===repositoryId && data.id===row.id && data.at===row.at && validBranches(data.branches))
-            details.set(row.id,data.branches)
-        } catch { /* An invalid optional sidecar cannot identify work. */ }
+          if (data?.repositoryId===repositoryId && data.id===row.id && data.at===row.at) {
+            if (!validBranches(data.branches)) {
+              if (requireCompleteRead) throw new Error('Invalid presence branches')
+              return
+            }
+            const activity=data.activity
+            const valid=validBranches(activity) && JSON.stringify(workingBranches(activity))===JSON.stringify(data.branches) &&
+              activity.every(b=>!b.forecast || b.forecast.observedAt<=row.at)
+            if (requireCompleteRead && activity!==undefined && !valid) throw new Error('Invalid presence activity')
+            details.set(row.id,valid ? activity : data.branches)
+          }
+        } catch (error) { if (requireCompleteRead) throw error }
       })
     }
     function visible() {
@@ -154,7 +178,10 @@ export async function syncPresence(gh: GhRunner, repositoryId: string, own?: Rep
     const previous = rows.find(row=>row.id === own.id)
     // A newly consented sample, including a confirmed empty list, spends one early write.
     const enrich=previous && own.at>=previous.at && own.branches!==undefined && ownDetailsRead && !details.has(own.id)
-    if (previous && own.at - previous.at < presenceInterval && !enrich) return visible()
+    const old=details.get(own.id)
+    const changed=previous && old && own.branches && JSON.stringify(old)!==JSON.stringify(own.branches)
+    const dueChange=changed && own.at-previous.at>=60_000
+    if (previous && own.at - previous.at < presenceInterval && !enrich && !dueChange) return visible()
     rows = rows.filter(row => row.id !== own.id && own.at - row.at < 7 * 86400_000)
     if (rows.length >= 32) throw new Error('Presence file full')
     rows.push({id:own.id,assigned:own.assigned,at:own.at})
@@ -171,7 +198,10 @@ export async function syncPresence(gh: GhRunner, repositoryId: string, own?: Rep
     if (own.branches!==undefined) {
       details.set(own.id,own.branches)
       variables.branchesPath=branchesPath(own.id)
-      variables.branches=Buffer.from(JSON.stringify({repositoryId,id:own.id,at:own.at,branches:own.branches})).toString('base64')
+      const legacy=workingBranches(own.branches)
+      const extended=own.branches.some(b=>b.forecast || b.state || b.issue || b.unavailable)
+      variables.branches=Buffer.from(JSON.stringify({repositoryId,id:own.id,at:own.at,branches:legacy,
+        ...(extended ? {activity:own.branches} : {})})).toString('base64')
       extraVariables+=',$branches:Base64String!,$branchesPath:String!'
       extraFile+=',{path:$branchesPath,contents:$branches}'
     }

@@ -1,0 +1,23 @@
+import type {TurnForecast} from './protocol'
+
+export const branchFreshFor = 12 * 60_000
+
+export function validTurnForecast(value:unknown):value is TurnForecast {
+  if (!value || typeof value!=='object') return false
+  const f=value as TurnForecast
+  return Object.keys(value).length===4 && Number.isSafeInteger(f.percentRemaining) &&
+    f.percentRemaining>=1 && f.percentRemaining<=100 && Number.isSafeInteger(f.samples) &&
+    f.samples>=3 && f.samples<=1000 && Number.isSafeInteger(f.observedAt) && f.observedAt>0 &&
+    Number.isSafeInteger(f.finishAt) && f.finishAt>f.observedAt && f.finishAt-f.observedAt<=7*86400_000
+}
+
+export function freshForecast(value:unknown,now:number) {
+  return validTurnForecast(value) && value.observedAt<=now && now-value.observedAt<branchFreshFor &&
+    now<value.finishAt ? value : undefined
+}
+
+export function finishTime(at:number,now:number) {
+  const date=new Date(at)
+  return date.toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit',
+    ...(date.toDateString()===new Date(now).toDateString() ? {} : {month:'short',day:'numeric'})})
+}

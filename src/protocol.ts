@@ -1,4 +1,4 @@
-import type { EffortEstimate } from './effort'
+import type { EffortEstimate, EffortState } from './effort'
 import type { RepositoryActivity } from './repository-activity'
 
 export type ReportedEffort = Omit<EffortEstimate, 'assignment'>
@@ -31,6 +31,9 @@ export interface DashboardTask {
   /** Exact local host receipt for the active role. The ordinary workspace field still opens the implementation tree. */
   nativeSession?: {workspace:string; terminal:string}
   effort?: ReportedEffort
+  effortState?: EffortState
+  /** Estimated finish of the current assignment, in Unix milliseconds. */
+  eta?: number
   journal?: true
   role?: 'author' | 'reviewer'
   id: string
@@ -49,7 +52,10 @@ export interface DashboardTask {
   actions: TaskAction[]
 }
 
-export type Station = { id: string; at: number; assigned: number; name?: string; branches?: {branch:string; provider:string}[] }
+export type TurnForecast = {percentRemaining:number; finishAt:number; observedAt:number; samples:number}
+export type StationBranch = {branch:string; provider:string; forecast?:TurnForecast; issue?:number; state?:'waiting'|'blocked';
+  unavailable?:'insufficient-history'|'insufficient-tail'}
+export type Station = { id: string; at: number; assigned: number; name?: string; branches?: StationBranch[] }
 export type SourceStatus = 'current' | 'partial' | 'unavailable'
 export interface OverviewProject {
   registeredOrigin?: true
@@ -71,12 +77,15 @@ export type NativeSession = {
   projectId: string
   workspaceId: string
   workspaceName: string
+  linkedIssue?: {repository:string;number:number}
   branch?: string
   title: string | null
   local: boolean | null
   provider: string
   state: 'working' | 'waiting' | 'blocked' | 'done'
   terminalId: string | null
+  forecast?: TurnForecast
+  forecastUnavailable?: 'insufficient-history' | 'insufficient-tail'
 }
 
 export type ProjectInventory = {
@@ -143,6 +152,7 @@ declare module 'orca' {
     'dashboard.inventory': { output: ProjectInventory }
     'dashboard.studioReadiness': { input: TaskRepository; output: import('./studio').StudioReport }
     'dashboard.get': { output: DashboardSnapshot }
+    'dashboard.cleanupHistory': {output:readonly import('./collection-scheduler').CollectionReceipt[]}
     'dashboard.previewIssue': { input: IssueSelection; output: IssuePreview }
     'dashboard.confirmReady': { input: IssueSelection & { digest: string; intent?:OperatorIntent }; output: { issueNumber: number } }
     'dashboard.createIssue': { input: NewIssue & { intent?:OperatorIntent }; output: { number: number } }

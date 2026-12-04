@@ -12,7 +12,7 @@ const activity:RepositoryActivity={repository,base:'main',observedAt,partial:fal
   issues:[{number:82,title:'Restore Windows cache',url:'https://github.com/'+repository+'/issues/82',assignees:['mira'],labels:['taken']}]}
 const issues:DashboardTask[]=[
   {id:'issue-42',issue:'#42',title:'Resume interrupted builds',stage:'active',state:'IMPLEMENTING',role:'author',agent:'codex',execution:'execution-42',
-    effort:{completedUnits:5,remainingUnits:3,percentRemaining:38,observedAt:observedAt-2*60_000},
+    effort:{completedUnits:5,remainingUnits:3,percentRemaining:38,observedAt:observedAt-2*60_000},eta:observedAt+4*60_000,
     validation:'Executor checkpoint received.',retries:0,dependencies:[],actions:[],activity:[]},
   {id:'issue-39',issue:'#39',title:'Stream deployment logs',stage:'review',state:'REVIEWING',role:'reviewer',
     validation:'Reviewing the published head.',retries:0,dependencies:[],actions:[],activity:[]},
@@ -23,7 +23,7 @@ const preview:Overview={observedAt,partial:false,projects:[{
   projectId:'tools',repository:'studio/build-tools',policy:{base:'main',branchProtection:'enabled',mode:'assisted'},
   tasks:issues,claims:[{issue:42,installation:'workstation-2',developer:'Mira',execution:'execution-42',branch:'feat/resume-builds',
     heartbeatAt:observedAt,expiresAt:observedAt+10*60_000}],
-  stations:[{id:'workstation-2',assigned:1,at:observedAt-60_000}],
+  stations:[{id:'workstation-2',name:'Studio desktop',assigned:1,at:observedAt-60_000}],
   sources:{tasks:'current',claims:'current',stations:'current'}
 }]}
 
@@ -34,7 +34,8 @@ export default defineCheck({
       {id:'tools',name:'Build tools',kind:'git',local:true,hidden:false,workspaces:3,working:0,waiting:0,partial:false},
       {id:'web',name:'Studio web',kind:'git',local:true,hidden:false,workspaces:2,working:1,waiting:0,partial:false}],
       nativeSessions:[{projectId:'web',workspaceId:'web-nav',workspaceName:'Navigation',branch:'feat/keyboard-nav',local:true,
-        title:'Keyboard navigation',provider:'codex',state:'working',terminalId:'web-terminal'}],partial:false},
+        title:'Keyboard navigation',provider:'codex',state:'working',terminalId:'web-terminal',
+        forecast:{percentRemaining:25,finishAt:observedAt+120_000,observedAt,samples:8}}],localStation:{name:'Studio laptop',at:observedAt},partial:false},
     'dashboard.get':{revision:observedAt,repositoryId:null,repositories:[],onboarded:false,mode:'observe',status:'Idle',
       settingsEditable:false,readiness:[],permissions:[],modes:[],controls:[],tasks:[],activity:[],audit:[]},
     'dashboard.overview':{...preview,projects:[

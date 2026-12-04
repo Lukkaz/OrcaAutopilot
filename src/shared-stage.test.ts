@@ -9,7 +9,20 @@ test('effort is scoped to the author or exact reviewed head, worktree and assign
     terminals:['author-terminal'],activity:[],effort:{...publicFields,assignment:id},
     assignment:{id,role:'author',workspace:'author',startHead:head,startedAt:now-10000,deadline:now+3600000}}
   assert.deepEqual(taskEffort(task,now),publicFields)
-  for(const delta of [{paused:true},{phase:'blocked' as const},{workspace:'other'},{head:'b'.repeat(40)},
+  const config:PipelineConfig={id:'run',projectId:'p',repository:'team/repo',base:'main',agent:'codex',maxRemediations:1}
+  task.assignment!.startedAt=now-60_000
+  task.effortHistory={assignment:id,activeSince:now-60_000,total:10,
+    samples:[{at:now-60_000,completed:2},{at:now,completed:4}]}
+  const published=stageSample(config,task)
+  assert.deepEqual(published.effort,publicFields)
+  assert.equal(published.eta,now+180_000)
+  assert.ok(!JSON.stringify(published).includes(id))
+  assert.equal(stageSample(config,{...task,head:'b'.repeat(40)}).eta,undefined)
+  const paused=stageSample(config,{...task,paused:true})
+  assert.equal(paused.effortState,'paused')
+  assert.equal(paused.eta,undefined)
+  assert.deepEqual(paused.effort,publicFields)
+  for(const delta of [{phase:'blocked' as const},{workspace:'other'},{head:'b'.repeat(40)},
     {assignment:{...task.assignment!,id:'12341234-1234-4234-8234-123412341234'}}]) assert.equal(taskEffort({...task,...delta},now),undefined)
   assert.equal(taskEffort(task,now+16*60000),undefined)
   task.phase='reviewing'

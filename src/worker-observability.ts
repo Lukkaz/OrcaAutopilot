@@ -1,6 +1,6 @@
 import { latestTime } from './activity-time'
 import { Buffer } from 'node:buffer'
-import { parseReportedEffort } from './effort'
+import { reportedProgress } from './effort'
 import { freemem, totalmem } from 'node:os'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -184,8 +184,7 @@ export function boundDashboard(view: DashboardSnapshot, completeTaskSources = tr
     if (task.agent) item.agent = display(task.agent,48)
     Object.assign(item,taskIdentity(task))
     if (task.role) item.role = task.role
-    const effort = parseReportedEffort(task.effort)
-    if (effort) item.effort = effort
+    Object.assign(item,reportedProgress(task,Date.now()))
     if (task.workspace && task.workspace.length <= 256 && display(task.workspace,256) === task.workspace) item.workspace = task.workspace
     const pr = projectPull(task.pr,repository)
     if (pr) item.pr = pr

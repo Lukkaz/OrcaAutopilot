@@ -6,6 +6,9 @@ import { observedTasks, readOverview, teamSources, type TeamProgress } from './o
 import { inspectStudio } from './studio'
 import type { ProjectInventory } from './protocol'
 import { readProjectInventory, readWorkspaceProject } from './project-inventory'
+import {readLinkedIssueBinder} from './linked-issue-progress'
+import {createCollectionScheduler} from './collection-scheduler'
+import {freshForecast} from './forecast-display'
 import { readRepositoryActivity, type RepositoryActivity } from './repository-activity'
 import { checkoutOrigin, observeOrigin, type ObservedOrigin } from './project-origin'
 export { githubOrigin } from './project-origin'
@@ -83,6 +86,8 @@ type PresenceEntry = {
 type Adapters = {
   revealOperatorPanel?: (signal:AbortSignal)=>Promise<void>
   localName?: ()=>Promise<string|undefined>
+  readLinks?:typeof readLinkedIssueBinder
+  collector?:typeof createCollectionScheduler
   repositoryActivity?: (repo:string)=>Promise<RepositoryActivity>
   sharedProgress?: (repo:string) => Promise<TeamProgress>
   checkPresenceCheckout?: (path:string)=>Promise<void>
@@ -119,6 +124,7 @@ function reportInspection(view: DashboardSnapshot, info: Awaited<ReturnType<GitH
   return write && active && hasLabel
 }
 const defaults: Adapters = {
+  readLinks:readLinkedIssueBinder, collector:createCollectionScheduler,
   localName: localWorkstationName,
   repositoryActivity: repo => readRepositoryActivity(repo),
   sharedProgress: repo => readTeamProgress(repo,args=>command('gh',args)),
@@ -231,6 +237,8 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
   }
   let pendingPoll = false
   let closed = false
+  let cleanupEpoch=0
+  let retryCleanupAfter=0
   let lastRevision = 0
   function serial<T>(work: () => Promise<T>) {
     const next = tail.then(work)
@@ -804,10 +812,26 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     })().finally(() => { overviewRead = undefined })
     return overviewRead
   })
+  const collection=adapters.collector?.(orca,{async coordinatorAllows(project,repository) {
+    const state=await load()
+    const profile=[state,...state.others].find(p=>p.project===project && p.consent===repository)
+    return !profile || !['Stopped','Blocked','Paused'].includes(profile.status)
+  }})
+  let links:ReturnType<typeof readLinkedIssueBinder>|undefined
+  let linksExpire=0
+  function cachedLinks() {
+    if (!links || linksExpire<=Date.now()) {
+      links=adapters.readLinks!()
+      linksExpire=Date.now()+60_000
+    }
+    return links
+  }
+  let lastInventory:ProjectInventory|undefined
   let inventoryRequested = false
   let readingInventory: Promise<ProjectInventory> | undefined
   function inventory() {
-    readingInventory ??= readProjectInventory(orca,localName).finally(() => { readingInventory = undefined })
+    readingInventory ??= readProjectInventory(orca,localName,adapters.readLinks ? cachedLinks : undefined)
+      .then(value=>{lastInventory=value;return value}).finally(() => { readingInventory = undefined })
     return readingInventory
   }
   orca.panels.handle('dashboard.workspaceProject',({workspaceId})=>readWorkspaceProject(orca,workspaceId))
@@ -816,7 +840,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     return inventory()
   })
   async function postInventory() {
-    if (!inventoryRequested || closed) return
+    if ((!inventoryRequested && !reports.size) || closed) return
     let next: ProjectInventory
     try { next = await inventory() }
     catch {
@@ -831,6 +855,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     if (!selected.project || !selected.consent || (input.projectId && input.projectId !== selected.project) ||
         !['Running','Paused','Blocked'].includes(selected.status)) throw new Error('No matching active coordinator.')
     const scope = stopScope(selected.project,selected.consent)
+    cleanupEpoch++
     await interlock.request(scope)
     return serial(() => action(input,scope))
   })
@@ -879,15 +904,29 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       const branches:NonNullable<Station['branches']>=[]
       let complete=!local.nativeSessionsPartial
       for (const session of local.nativeSessions ?? []) {
-        if (session.projectId!==profile.project || session.local!==true || session.state!=='working') continue
-        const row={branch:session.branch,provider:session.provider}
+        if (session.projectId!==profile.project || session.local!==true || session.state==='done') continue
+        const linked=session.linkedIssue
+        const issue=linked?.repository.toLowerCase()===consent.repository.toLowerCase() ? linked.number : undefined
+        if (session.state!=='working' && !issue) continue
+        const forecast=session.state==='working' ? freshForecast(session.forecast,Date.now()) : undefined
+        const row={branch:session.branch,provider:session.provider,...(issue ? {issue} : {}),
+          ...(forecast ? {forecast} : session.state==='working' && session.forecastUnavailable ? {unavailable:session.forecastUnavailable} : {}),
+          ...(session.state!=='working' ? {state:session.state} : {})}
         if (!validPresenceBranch(row) || session.provider==='Unknown') {
           complete=false
           continue
         }
-        if (!branches.some(b=>b.branch===row.branch && b.provider===row.provider)) branches.push(row)
-        if (branches.length===maxPresenceBranches) break
+        const prior=branches.find(b=>b.branch===row.branch && b.provider===row.provider)
+        if (prior) {
+          // A branch/provider pair shared by multiple agents cannot identify an individual forecast.
+          delete prior.forecast
+          delete prior.unavailable
+          if (prior.issue!==row.issue) delete prior.issue
+          if (!prior.state || !row.state) delete prior.state
+          if (prior.state && !prior.issue) branches.splice(branches.indexOf(prior),1)
+        } else if (branches.length<maxPresenceBranches) branches.push(row)
       }
+      sample.at=Date.now()
       if (branches.length || complete) sample.branches=branches
     }
     return sample
@@ -916,7 +955,8 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         entry.readAt=Date.now()+60_000
         if (consent) {
           entry.publishFailures=0
-          entry.publishAt=Date.now()+presenceInterval
+          const recentlyActive=!!sample?.branches?.length
+          entry.publishAt=Date.now()+(recentlyActive ? 60_000 : presenceInterval)
         }
       } catch {
         if (!verified) entry.identity=undefined
@@ -941,8 +981,13 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       if (!profile.project || closed) continue
       await serial(async ()=>{
         const consent=await presenceConsent(profile)
-        if (consent && await refreshPresence(profile,consent.repository,presenceEntry(profile.project,consent.repository),consent) &&
-            profile.project===state.project) selectedUpdated=true
+        if (!consent) return
+        const entry=presenceEntry(profile.project,consent.repository)
+        const own=entry.rows.find(row=>row.id===consent.installation)
+        if (consent.shareBranches && !entry.publishFailures && own && !own.branches?.length && Date.now()-own.at>=60_000 &&
+            lastInventory?.nativeSessions?.some(s=>s.local && s.projectId===profile.project && s.state==='working' && s.branch))
+          entry.publishAt=0
+        if (await refreshPresence(profile,consent.repository,entry,consent) && profile.project===state.project) selectedUpdated=true
       })
     }
     if (closed) return
@@ -964,16 +1009,24 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         if (state.project && state.consent && await interlock.restore(scope)) {
           await action({type:'emergencyStop'},scope)
         } else if (state.status === 'Running') await reconcile(state)
+        else if (state.status==='Idle' && state.consent && Date.now()>=retryCleanupAfter) {
+          retryCleanupAfter=Date.now()+5*60_000
+          await (await bound(state)).retryMergedCleanup()
+        }
         return state
       })
       if (state) await heartbeat(state)
     } finally { pendingPoll = false }
   }
+  orca.panels.handle('dashboard.cleanupHistory',async()=>collection?.lastResults() ?? [])
   const timer = setInterval(() => {
+    const epoch=cleanupEpoch
+    void collection?.poll(()=>closed || epoch!==cleanupEpoch)
+      .catch(()=>orca.log('Branch cleanup will retry.'))
     void poll().catch(error => orca.log(message(error)))
     void postInventory().catch(error => orca.log(message(error)))
   }, 30_000)
-  return { poll, async discoverySettled() { await cache?.pending; await Promise.all([...reports.values()].map(entry=>entry.pending)); await tail }, async close() { closed = true; clearInterval(timer); await Promise.all([...reports.values()].map(entry=>entry.pending)); await tail } }
+  return { poll, async discoverySettled() { await cache?.pending; await Promise.all([...reports.values()].map(entry=>entry.pending)); await tail }, async close() { closed = true; clearInterval(timer); await collection?.close(); await Promise.all([...reports.values()].map(entry=>entry.pending)); await tail } }
 }
 
 let current: ReturnType<typeof register> | undefined

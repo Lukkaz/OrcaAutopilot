@@ -1,7 +1,7 @@
 import { latestTime } from './activity-time'
 import { currentNames, recentPresence } from './presence'
 import { Buffer } from 'node:buffer'
-import { parseReportedEffort } from './effort'
+import { reportedProgress } from './effort'
 import type { AutomationMode, DashboardTask, Overview, OverviewProject, Ownership, Station } from './protocol'
 import { display, projectPull, taskIdentity } from './worker-observability'
 import type { RepositoryActivity } from './repository-activity'
@@ -36,7 +36,6 @@ async function sharedSources(repo:string, read:Readers) {
 
 function summary(task:DashboardTask,repository:string): DashboardTask {
   const pr = projectPull(task.pr,repository)
-  const effort = parseReportedEffort(task.effort)
   const activityAt=latestTime(task.activityAt)
   return { ...taskIdentity(task), ...(activityAt===undefined ? {} : {activityAt}), id:display(task.id,128), issue:display(task.issue,28), title:display(task.title,140),
     state:display(task.state,72), stage:task.stage, retries:task.retries, validation:display(task.validation,180),
@@ -44,7 +43,7 @@ function summary(task:DashboardTask,repository:string): DashboardTask {
     ...(task.agent ? {agent:display(task.agent,48)} : {}),
     ...(task.head && /^[a-f0-9]{40}$/.test(task.head) ? {head:task.head} : {}),
     ...(task.role ? {role:task.role} : {}),
-    ...(effort ? {effort} : {}),
+    ...reportedProgress(task,Date.now()),
     ...(task.workspace && display(task.workspace,256)===task.workspace ? {workspace:task.workspace} : {}),
     dependencies:task.dependencies.slice(0,10).map(d=>display(d,20)), actions:[], activity:task.activity.slice(0,3).map(a=>display(a,96)) }
 }
@@ -59,7 +58,7 @@ export function observedTasks(tracked:DashboardTask[], ready:DashboardTask[], pr
     const issue = '#'+claim.issue
     const task = shared.get(issue)
     if (claim.expiresAt<=now && task && task.stage!=='complete' && task.stage!=='blocked') {
-      shared.set(issue,{...task,stage:'blocked',state:'Lease expired',role:undefined,agent:undefined,effort:undefined})
+      shared.set(issue,{...task,stage:'blocked',state:'Lease expired',role:undefined,agent:undefined,effort:undefined,eta:undefined,effortState:undefined})
     }
   }
   const owners = new Map(claims.filter(claim=>claim.expiresAt>now).map(claim=>['#'+claim.issue,claim]))
@@ -121,7 +120,7 @@ function appendStations(row:OverviewProject,records:Station[],budget:number) {
   for (const {branches,...identity} of records) {
     const bytes=size(identity)
     if (bytes>budget) {row.sources.stations='partial'; continue}
-    const station:Station=identity
+    const station:Station=branches?.length===0 ? {...identity,branches:[]} : identity
     row.stations.push(station)
     budget-=bytes
     if (branches?.length) pending.push({station,branches})

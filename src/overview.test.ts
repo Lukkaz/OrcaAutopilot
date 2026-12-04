@@ -62,7 +62,8 @@ test('a first-time reader sees a named peer and its claim-bound remaining work w
   const station={id:'other-install',name:'Peer',assigned:0,at:now-10_000}
   const owner={issue:8,installation:station.id,execution:'exec',developer:'bob',heartbeatAt:now,expiresAt:now+60000,branch:'task/8'}
   const task:DashboardTask={id:'report',issue:'#8',title:'Develop',stage:'active',state:'IMPLEMENTING',role:'author',agent:'codex',
-    execution:'exec',dependencies:[],validation:'',activity:[],actions:[],retries:0,effort:{completedUnits:6,remainingUnits:4,observedAt:now,percentRemaining:40}}
+    execution:'exec',dependencies:[],validation:'',activity:[],actions:[],retries:0,eta:now+60_000,
+    effort:{completedUnits:6,remainingUnits:4,observedAt:now,percentRemaining:40}}
   const project={id:'checkout',path:'checkout',hostId:'local',kind:'git'}
   const forbidden=async()=>{throw new Error('unexpected workflow access')}
   const [row]=(await readOverview([],{projects:[project],truncated:false},{
@@ -75,6 +76,7 @@ test('a first-time reader sees a named peer and its claim-bound remaining work w
   assert.deepEqual(row.stations,[station])
   assert.equal(row.claims[0].branch,'task/8')
   assert.equal(row.tasks[0].effort?.percentRemaining,40)
+  assert.equal(row.tasks[0].eta,task.eta)
   assert.deepEqual(row.tasks[0].actions,[])
 })
 

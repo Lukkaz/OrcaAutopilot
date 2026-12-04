@@ -306,6 +306,14 @@ test('a stage and its heartbeat share one fenced commit and keep the strict clai
   const blob=(value:string)=>createHash('sha1').update('blob '+Buffer.byteLength(value)+'\0'+value).digest('hex')
   assert.equal(f.file('progress/4.json'),pretty)
   assert.deepEqual(JSON.parse(f.file('progress/4.effort.json')!),{version:1,stageOid:blob(pretty),effort})
+  const latest={...effort,observedAt:renewed.heartbeatAt+350}
+  const eta=latest.observedAt+120_000
+  await client.renew(renewed,60000,3,{...stage,effort:latest,eta})
+  assert.equal(f.file('progress/4.json'),pretty)
+  assert.deepEqual(JSON.parse(f.file('progress/4.effort.json')!),{version:1,stageOid:blob(pretty),effort:latest,eta})
+  await client.renew(renewed,60000,3,{...stage,effort:latest,eta,effortState:'last-known'})
+  assert.equal(f.file('progress/4.json'),pretty)
+  assert.deepEqual(JSON.parse(f.file('progress/4.effort.json')!),{version:1,stageOid:blob(pretty),effort:latest,effortState:'last-known'})
   assert.notEqual(blob(pretty),blob(JSON.stringify(original)))
   await client.renew(renewed,60000,3,stage)
   assert.equal(f.file('progress/4.effort.json'),'null')

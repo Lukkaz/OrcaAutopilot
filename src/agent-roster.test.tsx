@@ -35,7 +35,7 @@ test('All groups simultaneous native agents on one branch and hides sessions out
   assert.equal(v.findAll({type:'Text',text:'fix/search'}).length,1)
   assert.ok(v.find({text:'Atlas · Codex ×2'}))
   assert.equal(v.find({text:'hidden-private-branch'}),null)
-  assert.equal(v.findAll({text:'Estimating…'}).length,1)
+  assert.equal(v.findAll({text:/^(No turn estimate reported|Awaiting work report)$/}).length,1)
   await v.unmount()
 })
 
@@ -45,7 +45,7 @@ test('a partial ledger still shows confirmed local branch activity without attac
   run.sources.claims='partial'
   const v=await compact([run],[session('atlas','w',{branch:'observed'})])
   assert.ok(v.find({text:'observed'}))
-  assert.ok(v.find({text:'Estimating…'}))
+  assert.ok(v.find({text:/^(No turn estimate reported|Awaiting work report)$/}))
   assert.equal(v.find({type:'Progress'}),null)
   await v.unmount()
 })
@@ -62,7 +62,7 @@ test('All pairs the exact working review session with its own estimate and branc
   assert.ok(v.find({text:'user/author-8'}))
   assert.equal(v.findAll({type:'Progress'}).length,1)
   assert.equal(v.find({type:'Progress'})?.props.value,0)
-  assert.equal(v.findAll({text:'Estimating…'}).length,1)
+  assert.equal(v.findAll({text:/^(No turn estimate reported|Awaiting work report)$/}).length,1)
   assert.equal(v.find({text:/story\/issue-8/}),null)
   await v.unmount()
 })
@@ -103,7 +103,7 @@ test('All labels owner-reported execution branches, requires current matching ro
   assert.equal(v.find({text:'Historical'}),null)
   assert.equal(v.find({text:'Studio-Mac'}),null)
   assert.ok(v.find({text:'story/1'}))
-  assert.equal(v.findAll({text:'Estimating…'}).length,2)
+  assert.equal(v.findAll({text:/^(No turn estimate reported|Awaiting work report)$/}).length,2)
   assert.equal(v.findAll({type:'Progress'}).length,1)
   assert.equal(v.find({text:'story/4'}),null)
   await v.press({text:'Next branches'})
@@ -134,7 +134,7 @@ test('selected project pairs a reviewer with the exact native worktree, groups s
     session('atlas','author-tree',{terminalId:'owned',branch:'feature/docs'}),
     session('tools','review-tree',{terminalId:'owned',branch:'feature/review',provider:'Tools provider'}),
     session('tools','other',{branch:'tools/private'})])
-  assert.ok(v.find({type:'Heading',text:'Active branches'}))
+  assert.ok(v.find({type:'Heading',text:'Branch progress'}))
   assert.equal(v.findAll({type:'Text',text:'feature/review'}).length,1)
   assert.equal(v.findAll({type:'Text',text:'feature/docs'}).length,1)
   assert.ok(v.find({text:'#8 · Claude Code · Review · Studio-Mac'}))
@@ -142,7 +142,7 @@ test('selected project pairs a reviewer with the exact native worktree, groups s
   assert.ok(v.find({text:'Codex · Studio-Mac'}))
   assert.equal(v.find({type:'Progress',label:/^#8 estimated review effort/})?.props.value,0)
   assert.equal(v.find({type:'Progress',label:/^#12 estimated implementation effort/})?.props.value,25)
-  assert.equal(v.findAll({text:'Estimating…'}).length,1)
+  assert.equal(v.findAll({text:/^(No turn estimate reported|Awaiting work report)$/}).length,1)
   assert.equal(v.find({text:/Tools provider|tools\/private|story\/issue-8/}),null)
   assert.deepEqual(v.errors,[])
   await v.unmount()
@@ -157,7 +157,7 @@ test('selected project keeps working branches visible without stale, malformed o
     claim(2,'peer',{branch:'peer/stale'}),claim(3,'peer',{branch:'peer/invalid'})])
   const v=await selectedBranches([atlas],[session('atlas','local',{branch:'local/reassigned'})])
   for (const branch of ['local/reassigned','peer/stale','peer/invalid']) assert.ok(v.find({type:'Text',text:branch}))
-  assert.equal(v.findAll({text:'Estimating…'}).length,3)
+  assert.equal(v.findAll({text:/^(No turn estimate reported|Awaiting work report)$/}).length,3)
   assert.equal(v.find({type:'Progress'}),null)
   assert.equal(v.find({text:/% remaining|Previous execution/}),null)
   await v.unmount()
@@ -170,13 +170,14 @@ test('selected project distinguishes confirmed local idle from incomplete or pau
   const stations=[station,{...station,key:'peer',title:'Build-PC',state:'Connected',assigned:0}]
   for (const [state,partial,paused,empty] of [
     ['done',false,undefined,'No local agents are working on a branch in Atlas.'],
-    ['waiting',true,undefined,'No active branches reported for Atlas.'],
+    ['waiting',true,undefined,'Waiting for input · ETA paused'],
     ['working',false,'atlas','No active branches reported for Atlas.'],
   ] as const) {
     const v=await selectedBranches([atlas],[{...local,state},session('tools','local',{branch:'tools/active'})],{stations,partial,paused})
     assert.ok(v.find({text:empty}))
-    assert.equal(v.find({type:'Progress'}),null)
-    assert.equal(v.find({text:/Estimating|local\/observed|peer\/old|tools\/active/}),null)
+    if (state==='waiting') assert.equal(v.find({type:'Progress'})?.props.value,25)
+    else assert.equal(v.find({type:'Progress'}),null)
+    assert.equal(v.find({text:/Estimating|peer\/old|tools\/active/}),null)
     await v.unmount()
   }
 })
@@ -211,7 +212,7 @@ test('All requires a named connected workstation for each branch while selected 
   const selected=await selectedBranches([project('atlas',tasks.slice(0,2),atlas.claims.slice(0,2))],[local],{stations})
   for (const branch of ['topic/local','lease/only','stale/station']) assert.ok(selected.find({text:branch}))
   assert.equal(selected.findAll({type:'Progress'}).length,2)
-  assert.equal(selected.findAll({text:'Estimating…'}).length,1)
+  assert.equal(selected.findAll({text:/^(No turn estimate reported|Awaiting work report)$/}).length,1)
   assert.ok(selected.find({text:'Codex'}))
   assert.equal(selected.find({text:/Mira|Old-PC|Workstation|01234567/i}),null)
   await selected.unmount()
@@ -230,7 +231,7 @@ test('external branch reports are project and station scoped and never duplicate
   const selected=await selectedBranches([atlas,project('tools',[],[])],[local],{stations})
   assert.ok(selected.find({text:'Codex · Build-PC'}))
   assert.ok(selected.find({text:'Codex · Studio-Mac'}))
-  assert.equal(selected.findAll({text:'Estimating…'}).length,2)
+  assert.equal(selected.findAll({text:/^(No turn estimate reported|Awaiting work report)$/}).length,2)
   assert.equal(selected.find({type:'Progress'}),null)
   assert.equal(selected.find({text:/tools\/private|local\/duplicate|self\/report|expired|lease-only/}),null)
   await selected.unmount()
@@ -239,7 +240,62 @@ test('external branch reports are project and station scoped and never duplicate
   const all=await compact([managed],[],[{...peer,assigned:1,branchReports:[...peer.branchReports!,{...report,branch:'ordinary'}]}])
   assert.ok(all.find({text:'Build-PC'}))
   assert.ok(all.find({text:'ordinary'}))
-  assert.equal(all.findAll({text:'Estimating…'}).length,1)
+  assert.equal(all.findAll({text:/^(No turn estimate reported|Awaiting work report)$/}).length,1)
   assert.equal(all.findAll({type:'Progress'}).length,1)
   await all.unmount()
+})
+
+test('a waiting peer retains its issue measurement on the project and suppresses every live ETA',async()=>{
+  const now=Date.now()
+  const taskRow=task(8,'Feature',{eta:now+90_000})
+  const p=project('atlas',[taskRow],[claim(8,'peer',{heartbeatAt:now-2000,branch:'feature'})])
+  const peer:RosterStation={...station,key:'peer',title:'Studio Two',observedAt:now,assigned:1,
+    branchReports:[{branch:'feature',projectId:'atlas',provider:'Codex',state:'waiting',issue:8,at:now-1000}]}
+  const view=await selectedBranches([p],[],{stations:[peer]})
+  assert.equal(view.find({type:'Progress'})?.props.value,25)
+  assert.ok(view.find({text:'Waiting for input · ETA paused'}))
+  assert.equal(view.find({text:/Assignment ETA/}),null)
+  await view.unmount()
+  const all=await compact([p],[],[peer])
+  assert.equal(all.find({type:'Progress'}),null)
+  assert.equal(all.find({text:'feature'}),null)
+  await all.unmount()
+})
+
+test('an independent agent shows issue progress and a separately scoped turn ETA, suspending it on idle',async()=>{
+  const now=Date.now(), forecast={observedAt:now,finishAt:now+80_000,samples:5,percentRemaining:42}
+  const p=project('atlas',[],[],{repositoryActivity:{repository:'studio/atlas',base:'main',partial:false,observedAt:now,
+    issues:[{number:9,title:'Index',url:'https://github.com/studio/atlas/issues/9',labels:[],assignees:[],subIssues:{completed:3,total:4}}],pulls:[]}})
+  const active=session('atlas','w',{branch:'index',linkedIssue:{repository:'studio/atlas',number:9},forecast})
+  const view=await selectedBranches([p],[active])
+  assert.equal(view.find({type:'Progress'})?.props.value,25)
+  assert.ok(view.find({text:/3 of 4 sub-issues closed.*Turn ETA/}))
+  await view.unmount()
+  const waiting=await selectedBranches([p],[{...active,state:'waiting'}])
+  assert.equal(waiting.find({type:'Progress'})?.props.value,25)
+  assert.ok(waiting.find({text:/Waiting for input · ETA paused/}))
+  assert.equal(waiting.find({text:/Turn ETA/}),null)
+  await waiting.unmount()
+  p.repositoryActivity!.issues[0].subIssues={completed:3,total:4,eta:now+3_600_000}
+  const issueRate=await selectedBranches([p],[active])
+  assert.equal(issueRate.find({type:'Progress'})?.props.value,25)
+  assert.ok(issueRate.find({text:/Issue ETA.*sub-issue pace/}))
+  assert.equal(issueRate.find({text:/Turn ETA/}),null)
+  await issueRate.unmount()
+  const noLink=await selectedBranches([p],[{...active,linkedIssue:{repository:'other/atlas',number:9}}])
+  assert.equal(noLink.find({type:'Progress'})?.props.value,42)
+  assert.ok(noLink.find({text:'42% of turn remaining (est.)'}))
+  assert.equal(noLink.find({text:/sub-issues/}),null)
+  await noLink.unmount()
+})
+
+test('expired native forecasts and newer-than-history running turns never acquire a fabricated percentage',async()=>{
+  const now=Date.now()
+  const peer:RosterStation={...station,key:'peer',observedAt:now,branchReports:[
+    {projectId:'atlas',at:now-13*60_000,branch:'old',provider:'codex'}]}
+  const view=await selectedBranches([project('atlas',[],[])],[session('atlas','w',{branch:'long',forecastUnavailable:'insufficient-tail'})],{stations:[peer]})
+  assert.ok(view.find({text:'Longer than comparable turns'}))
+  assert.equal(view.find({text:'old'}),null)
+  assert.equal(view.find({type:'Progress'}),null)
+  await view.unmount()
 })

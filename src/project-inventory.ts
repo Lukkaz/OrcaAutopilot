@@ -3,6 +3,8 @@ import { display, displayBranch } from './worker-observability'
 import type { OrcaWorkerApi } from 'orca/worker'
 
 import type { NativeSession, ProjectInventory } from './protocol'
+import { NativeTurnHistory, nativeObservation, type NativeObservation } from './native-forecast'
+import type { LinkedIssueBinder } from './linked-issue-progress'
 
 const sessionLimit = 160
 const priority = {working: 0, blocked: 1, waiting: 2, done: 3}
@@ -24,13 +26,32 @@ export async function readWorkspaceProject(orca:OrcaWorkerApi, workspaceId?:stri
   return matches.length===1 ? matches[0].projectId ?? null : null
 }
 
-export async function readProjectInventory(orca: OrcaWorkerApi, readName?:()=>Promise<string|undefined>): Promise<ProjectInventory> {
-  const [directory, listing, localStation] = await Promise.all([
+const histories = new WeakMap<OrcaWorkerApi, NativeTurnHistory>()
+const activeReads = new WeakMap<OrcaWorkerApi, Promise<ProjectInventory>>()
+export function readProjectInventory(orca: OrcaWorkerApi, readName?:()=>Promise<string|undefined>,
+  readLinks?:()=>Promise<LinkedIssueBinder>): Promise<ProjectInventory> {
+  const pending = activeReads.get(orca)
+  if (pending) return pending
+  let history = histories.get(orca)
+  if (!history && orca.storage) {
+    history = new NativeTurnHistory(orca.storage)
+    histories.set(orca, history)
+  }
+  const scan = scanInventory(orca, history, readName, readLinks).finally(() => activeReads.delete(orca))
+  activeReads.set(orca, scan)
+  return scan
+}
+
+async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, readName?:()=>Promise<string|undefined>,
+  readLinks?:()=>Promise<LinkedIssueBinder>): Promise<ProjectInventory> {
+  const [directory, listing, localStation, bindIssue] = await Promise.all([
     orca.host.call('project.list').catch(() => null),
     orca.host.call('workspace.list').catch(() => null),
-    readName?.().then(name=>name ? {name,at:Date.now()} : undefined).catch(()=>undefined)
+    readName?.().then(name=>name ? {name,at:Date.now()} : undefined).catch(()=>undefined),
+    readLinks?.().catch(()=>undefined)
   ])
   const nativeSessions: NativeSession[] = []
+  if (!directory || !listing) await history?.observe([])
   if (!directory) return {projects: [], partial: true, directoryPartial: true, nativeSessions, nativeSessionsPartial: true}
 
   const incomplete = !listing || listing.truncated
@@ -46,9 +67,12 @@ export async function readProjectInventory(orca: OrcaWorkerApi, readName?:()=>Pr
   if (!listing) return {projects, ...(localStation ? {localStation} : {}), partial: true, directoryPartial, nativeSessions, nativeSessionsPartial: true}
 
   let partial = directory.truncated || incomplete
-  const jobs: {project: ProjectInventory['projects'][number]; workspaceId: string; workspaceName: string; branch?: string; local: boolean | null}[] = []
+  const jobs: {project: ProjectInventory['projects'][number]; workspaceId: string; workspaceName: string;
+    branch?: string; local: boolean | null; forecastEligible: boolean; linkedIssue?: NativeSession['linkedIssue']}[] = []
   const workspaceIds = new Set<string>()
+  const duplicateWorkspaces = new Set<string>()
   let nativeSessionsPartial = false
+  const observations = new WeakMap<NativeSession, NativeObservation>()
   for (const workspace of listing.workspaces) {
     // Orca emits standalone folderWorkspace.list rows as folder:<id>, with both project fields null.
     // Folder projects use worktree workspace IDs and have a projectId like Git projects.
@@ -59,40 +83,68 @@ export async function readProjectInventory(orca: OrcaWorkerApi, readName?:()=>Pr
       partial = true
       continue
     }
-    if (workspaceIds.has(workspace.id)) continue
+    if (workspaceIds.has(workspace.id)) {
+      duplicateWorkspaces.add(workspace.id)
+      continue
+    }
     workspaceIds.add(workspace.id)
     if (project.workspaces !== null) project.workspaces++
     jobs.push({project, workspaceId: workspace.id, workspaceName: label(workspace.name, 120) || 'Workspace',
       ...(workspace.kind==='worktree' ? displayBranch(workspace.branch) : {}),
-      local: workspace.hostId ? workspace.hostId === 'local' : null})
+      forecastEligible: project.local && project.kind === 'git' && !project.hidden &&
+        workspace.hostId === 'local' && workspace.kind === 'worktree',
+      linkedIssue: listing.truncated ? undefined : bindIssue?.(workspace), local: workspace.hostId ? workspace.hostId === 'local' : null})
   }
 
   // Keep at most eight host requests in flight, including when one workspace is slow.
   let next = 0
   async function countAgents() {
     while (next < jobs.length) {
-      const {project, workspaceId, workspaceName, branch, local} = jobs[next++]
+      const {project, workspaceId, workspaceName, branch, local, forecastEligible, linkedIssue} = jobs[next++]
       try {
+        const observedAt = Date.now()
         const result = await orca.host.call('agents.list', {workspaceId})
         const truncated = 'truncated' in result && result.truncated === true
         const terminals = new Set<string>()
         const sessions = new Set<string>()
+        const candidates: {sessionId: string; observation: NativeObservation}[] = []
+        const repeatedSessions = new Set<string>()
+        const repeatedTerminals = new Set<string>()
         let working = 0
         let waiting = 0
+        let active: NativeSession | undefined
         for (const agent of result.agents) {
-          if ((agent.terminalId && terminals.has(agent.terminalId)) || (agent.sessionId && sessions.has(agent.sessionId))) continue
+          const duplicateTerminal = agent.terminalId && terminals.has(agent.terminalId) ? agent.terminalId : null
+          const duplicateSession = agent.sessionId && sessions.has(agent.sessionId) ? agent.sessionId : null
+          if (duplicateTerminal) repeatedTerminals.add(duplicateTerminal)
+          if (duplicateSession) repeatedSessions.add(duplicateSession)
           if (agent.terminalId) terminals.add(agent.terminalId)
           if (agent.sessionId) sessions.add(agent.sessionId)
+          if (duplicateTerminal || duplicateSession) continue
           if (agent.state === 'working') working++
           else if (agent.state === 'waiting' || agent.state === 'blocked') waiting++
           else if (agent.state !== 'done') throw new Error('Unknown agent state')
-          nativeSessions.push({
+          const row: NativeSession = {
             projectId: project.id, workspaceId, workspaceName, local, ...(branch ? {branch} : {}),
             title: label(agent.task?.title, 120) || label(agent.title, 120) || null,
             provider: label(agent.agent, 80) || 'Unknown', state: agent.state, terminalId: agent.terminalId || null
-          })
+          }
+          nativeSessions.push(row)
+          if (row.state !== 'done') active = row
+          if (history && forecastEligible && agent.sessionId && !truncated && !duplicateWorkspaces.has(workspaceId)) {
+            const observation = nativeObservation(row, agent.sessionId, agent.agent, agent.stateStartedAt, observedAt)
+            if (observation) candidates.push({sessionId: agent.sessionId, observation})
+          }
         }
         if (truncated) throw new Error('Incomplete agent list')
+        if (linkedIssue && active && working + waiting === 1 && !duplicateWorkspaces.has(workspaceId) &&
+            !repeatedSessions.size && !repeatedTerminals.size) active.linkedIssue = linkedIssue
+        for (const {sessionId, observation} of candidates) {
+          const {row} = observation
+          if (!repeatedSessions.has(sessionId) && !(row.terminalId && repeatedTerminals.has(row.terminalId))) {
+            observations.set(row, observation)
+          }
+        }
         if (project.working !== null && project.waiting !== null) {
           project.working += working
           project.waiting += waiting
@@ -111,6 +163,7 @@ export async function readProjectInventory(orca: OrcaWorkerApi, readName?:()=>Pr
     }
   }
   await Promise.all(Array.from({length: Math.min(8, jobs.length)}, countAgents))
+  await history?.observe(nativeSessions.flatMap(row => observations.get(row) ?? []))
   let bytes = Buffer.byteLength(JSON.stringify({projects, partial, directoryPartial})) + 128
   for (const [index, session] of nativeSessions.entries()) {
     bytes += Buffer.byteLength(JSON.stringify(session)) + 1

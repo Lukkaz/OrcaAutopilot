@@ -12,7 +12,8 @@ export type RepositoryActivity = {
   unavailableGroups?: ('issues'|'open'|'merged')[]
   closedIssues?: RepositoryActivity['issues']
   closedPulls?: RepositoryActivity['pulls']
-  issues: {updatedAt?: number; number: number; title: string; url: string; assignees: string[]; labels: string[]}[]
+  issues: {updatedAt?: number; number: number; title: string; url: string; assignees: string[]; labels: string[];
+    subIssues?: {completed: number; total: number; eta?: number}}[]
   pulls: {
     updatedAt?: number; number: number; title: string; url: string; author: string; head: string; base: string
     draft: boolean; merged: boolean; review: string; checks: string; issues: number[]
@@ -24,6 +25,8 @@ export type RepositoryActivity = {
 const issueLimit = 40, openLimit = 30, mergedLimit = 20, closedLimit = 12, detailLimit = 10
 const fileLimit = 50
 const reviewLimit = 20, checkLimit = 30
+const childLimit = 12
+const dayMs = 24 * 60 * 60_000
 const recentActivityMs = 30 * 24 * 60 * 60 * 1000
 const query = `query RepositoryActivity($owner:String!, $name:String!) {
   repository(owner:$owner, name:$name) {
@@ -31,13 +34,14 @@ const query = `query RepositoryActivity($owner:String!, $name:String!) {
     issues(first:${issueLimit}, states:[OPEN], orderBy:{field:UPDATED_AT,direction:DESC}) {
       pageInfo { hasNextPage }
       nodes {
-        number title updatedAt
+        number title updatedAt stateReason subIssuesSummary { completed total }
+        subIssues(first:${childLimit}) { nodes { id state stateReason closedAt } pageInfo { hasNextPage } }
         labels(first:${detailLimit}) { nodes { name } pageInfo { hasNextPage } }
         assignees(first:${detailLimit}) { nodes { login } pageInfo { hasNextPage } }
       }
     }
     closedIssues:issues(first:${closedLimit}, states:[CLOSED], orderBy:{field:UPDATED_AT,direction:DESC}) {
-      nodes { number title updatedAt
+      nodes { number title updatedAt subIssuesSummary { completed total }
         labels(first:${detailLimit}) { nodes { name } pageInfo { hasNextPage } }
         assignees(first:${detailLimit}) { nodes { login } pageInfo { hasNextPage } }
       } pageInfo { hasNextPage }
@@ -84,6 +88,36 @@ function branch(value: unknown): value is string {
 function completePage(connection: unknown, limit: number) {
   const page = record(connection)
   return Array.isArray(page.nodes) && page.nodes.length <= limit && record(page.pageInfo).hasNextPage === false
+}
+
+// The summary can still support a progress bar when the individual closures cannot support a rate.
+function checklistEta(connection: unknown, completed: number, total: number, now: number): number | undefined {
+  if (completed < 3 || completed === total || total > childLimit) return
+  const {nodes: children, pageInfo} = record(connection)
+  if (record(pageInfo).hasNextPage !== false || !Array.isArray(children) || children.length !== total) return
+  const ids = new Set<string>()
+  const closures: number[] = []
+  for (const child of children) {
+    const {id, state, stateReason, closedAt} = record(child)
+    if (typeof id !== 'string' || !id || ids.has(id)) return
+    ids.add(id)
+    if (state === 'OPEN' && closedAt === null && stateReason === null) continue
+    const at = sourceTime(closedAt)
+    if (state !== 'CLOSED' || stateReason !== 'COMPLETED' || at === undefined || at > now) return
+    closures.push(at)
+  }
+  if (closures.length !== completed) return
+
+  // Use up to four recent intervals, rejecting batch closures and widely varying gaps.
+  const recent = closures.filter(at => now - at <= 7 * dayMs).sort((a, b) => a - b).slice(-5)
+  if (recent.length < 3) return
+  const intervals = recent.slice(1).map((at, i) => at - recent[i]).sort((a, b) => a - b)
+  if (intervals[0] < 60_000 || intervals.at(-1)! > 2 * intervals[0]) return
+  const cadence = (intervals[Math.floor(intervals.length / 2)] + intervals[Math.floor((intervals.length - 1) / 2)]) / 2
+  const last = recent.at(-1)!
+  if (now - last >= Math.min(2 * cadence, dayMs)) return
+  const eta = last + Math.round(cadence * (total - completed))
+  if (eta > now && eta - now <= 7 * dayMs) return eta
 }
 
 function checkState(context: Node) {
@@ -230,12 +264,19 @@ export async function readRepositoryActivity(repository: string, gh: GhRunner = 
     if (at===undefined) result.partial=true
     return at===undefined ? {} : {updatedAt:at}
   }
-  function issue(node:Node) {
+  function issue(node:Node, open = false) {
     if (!positive(node.number)) { result.partial = true; return }
+    const {completed, total} = record(node.subIssuesSummary)
+    const valid = typeof completed === 'number' && Number.isSafeInteger(completed) && completed >= 0 &&
+      typeof total === 'number' && Number.isSafeInteger(total) && total >= completed
+    if (!valid) result.partial = true
+    const eta = open && valid && !responsePartial && node.stateReason === null
+      ? checklistEta(node.subIssues, completed, total, result.observedAt) : undefined
     return {number: node.number, ...updated(node), title: literal(node.title, 256), url: prefix + '/issues/' + node.number,
+      ...(valid && total > 0 ? {subIssues: {completed, total, ...(eta !== undefined && {eta})}} : {}),
       assignees: labels(node.assignees, 'login'), labels: labels(node.labels, 'name')}
   }
-  collect(result.issues, repo.issues, issueLimit, 40 * 1024, issue)
+  collect(result.issues, repo.issues, issueLimit, 40 * 1024, node => issue(node, true))
   function pull(node: Node, merged: boolean, closed = false): RepositoryActivity['pulls'][number] | undefined {
     if (!positive(node.number) || typeof node.isDraft !== 'boolean' || !branch(node.baseRefName) ||
         typeof node.headRefOid !== 'string' || !/^[a-f0-9]{40}$/.test(node.headRefOid)) {

@@ -1,27 +1,32 @@
 import type { PipelineConfig, PipelineTask } from './pipeline'
 import { provider } from './metadata.ts'
 import { workflowState, type WorkflowState } from './workflow.ts'
-import { parseEffortEstimate, parseReportedEffort } from './effort.ts'
+import { currentEffort, forecastEffort, parseReportedEffort, reportedProgress, type EffortState } from './effort.ts'
 import type { ReportedEffort } from './protocol'
 
-export type StageSample = {state:WorkflowState; attempts:number; role?:'author'|'reviewer'; provider?:'codex'|'claude'; head?:string; effort?:ReportedEffort}
+export type StageSample = {state:WorkflowState; attempts:number; role?:'author'|'reviewer'; provider?:'codex'|'claude'; head?:string; effort?:ReportedEffort; eta?:number; effortState?:EffortState}
 export type SharedStage = StageSample & {version:1; issue:number; generation:number; execution:string; at:number}
 type ClaimIdentity = Pick<SharedStage,'issue'|'generation'|'execution'> & {heartbeatAt:number}
 const states = new Set<WorkflowState>(['DISCOVERED','QUEUED','CLAIMED','PROVISIONING','IMPLEMENTING','IMPLEMENTATION_VALIDATION',
   'PR_CREATED','REVIEWING','CI_PENDING','REMEDIATION_REQUIRED','REMEDIATING','READY_TO_MERGE','MERGING','MERGED',
   'CLEANUP_PENDING','COMPLETE','BLOCKED','FAILED','CANCELLED','RECOVERY_REQUIRED'])
-const fields = new Set(['version','issue','generation','execution','at','state','attempts','role','provider','head','effort'])
+const fields = new Set(['version','issue','generation','execution','at','state','attempts','role','provider','head','effort','eta','effortState'])
 
 /** Assignment IDs also bind private completion receipts. Only the four numeric fields leave the local journal. */
 export function taskEffort(t:PipelineTask, now=Date.now()):ReportedEffort|undefined {
-  const a=t.assignment
-  if (!a || !t.effort || t.paused || t.pending || t.retryWait || !a.startedAt || a.deadline<=now ||
-      !((t.phase==='working' && a.role==='author' && t.workspace===a.workspace && (!t.head || t.head===a.startHead)) ||
-        (t.phase==='reviewing' && a.role==='reviewer' && t.head===a.startHead && t.reviewWorkspaces?.some(
-          w=>w.head===t.head && w.workspace===a.workspace && !!w.terminal && w.terminal===t.reviewer)))) return
-  const e=parseEffortEstimate(t.effort,a.id)
-  if (!e || e.observedAt<a.startedAt-1000 || e.observedAt>now+1000 || now-e.observedAt>15*60_000) return
+  const e=currentEffort(t,now)
+  if (!e) return
   return {completedUnits:e.completedUnits,remainingUnits:e.remainingUnits,percentRemaining:e.percentRemaining,observedAt:e.observedAt}
+}
+
+/** Forecast and percent pass the same assignment, phase, head and freshness checks. */
+export function taskProgress(t:PipelineTask, now=Date.now(), runPaused=false):Pick<StageSample,'effort'|'eta'|'effortState'> {
+  const effort=taskEffort(t,now)
+  if (!effort) return {}
+  if (t.paused || runPaused) return {effort,effortState:'paused'}
+  if (t.effortLastKnown) return {effort,effortState:'last-known'}
+  const eta=forecastEffort(t.effortHistory,t.effort!,now)
+  return eta===undefined ? {effort} : {effort,eta}
 }
 
 export function parseSharedStage(raw:unknown, claim:ClaimIdentity): SharedStage | undefined {
@@ -35,14 +40,15 @@ export function parseSharedStage(raw:unknown, claim:ClaimIdentity): SharedStage 
       (s.role!==undefined && s.role!=='author' && s.role!=='reviewer') ||
       (s.provider!==undefined && s.provider!=='codex' && s.provider!=='claude') ||
       (s.head!==undefined && (typeof s.head!=='string' || !/^[a-f0-9]{40}$/.test(s.head)))) return
-  if (s.effort === undefined) return s
-  const {effort,...stage} = s
+  const {effort,eta,effortState,...stage} = s
   const valid = parseReportedEffort(effort)
   // A missing or invalid optional reading must never deny a regular heartbeat or verified workflow stage.
   if (!valid || !s.head || valid.observedAt>s.at+60_000 || s.at-valid.observedAt>15*60_000 ||
       !((s.role==='author' && (s.state==='IMPLEMENTING' || s.state==='REMEDIATING')) ||
         (s.role==='reviewer' && s.state==='REVIEWING'))) return stage
-  return {...stage,effort:valid}
+  // GitHub's Date header timestamps the heartbeat at second precision. The
+  // filesystem reading can legitimately be a fraction of a second newer.
+  return {...stage,...reportedProgress({effort:valid,eta,effortState},Math.max(s.at,valid.observedAt))}
 }
 
 export function stageSample(config:PipelineConfig, task:PipelineTask):StageSample {
@@ -54,8 +60,7 @@ export function stageSample(config:PipelineConfig, task:PipelineTask):StageSampl
   }
   const head = task.head ?? task.authoredHead ?? task.assignment?.startHead
   if (head && /^[a-f0-9]{40}$/.test(head)) sample.head = head
-  const effort = taskEffort(task)
-  if (effort && sample.head) sample.effort=effort
+  if (sample.head && sample.head===task.assignment?.startHead) Object.assign(sample,taskProgress(task))
   return sample
 }
 

@@ -1,6 +1,7 @@
 import { assert, test } from 'orca/testing'
 import { PipelineController, RetryableRead, safeRead } from './pipeline'
 import { engineFor, externalCompletion } from './engine'
+import { stageSample, taskProgress } from './shared-stage'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { Claim } from './github'
 import type { PipelineExecution, PipelineGithub, PipelineRun, PipelineStore } from './pipeline'
@@ -77,13 +78,14 @@ test('agent effort updates and failures are observational and a new assignment c
   Object.assign(run.tasks[0],{phase:'working',workspace:'w',
     assignment:{id,workspace:'w',startHead:first,role:'author',startedAt,deadline:startedAt+600000}})
   await f.store.save(run)
-  f.execution.poll=async()=>({state:'waiting'})
+  f.execution.poll=async()=>({state:'waiting',activeSince:startedAt})
   f.execution.readEffort=async()=>checkpoint
   assert.deepEqual((await f.tick(1)).tasks[0].effort,checkpoint)
   f.execution.readEffort=async()=>{throw Error('transient read')}
   const absent=(await f.tick(1)).tasks[0]
   assert.equal(absent.phase,'working')
-  assert.equal(absent.effort,undefined)
+  assert.deepEqual(absent.effort,checkpoint)
+  assert.equal(absent.effortHistory,undefined)
   const changed=(await f.controller().get())!
   changed.tasks[0].assignment!.id=newer
   await f.store.save(changed)
@@ -95,6 +97,114 @@ test('agent effort updates and failures are observational and a new assignment c
   const completed=(await f.tick(1)).tasks[0]
   assert.equal(completed.phase,'pull')
   assert.equal(completed.effort,undefined)
+})
+
+test('only advancing checkpoints in one registered active interval can forecast assignment completion',async()=>{
+  const f=fixture(), start=Date.now()-12*60_000
+  let now=start
+  const controller=new PipelineController(f.store,f.execution,f.github,{now:()=>now,random:()=>0})
+  const run=await controller.start(config,[issue])
+  const id='40a0f02d-d58b-4ca1-987e-e75ae0d99534'
+  Object.assign(run.tasks[0],{phase:'working',author:'writer',head:first,workspace:'w',
+    assignment:{id,workspace:'w',startHead:first,role:'author',startedAt:start,deadline:start+3600_000}})
+  await f.store.save(run)
+  let activeSince:number|undefined=start
+  f.execution.poll=async()=>({state:'waiting',activeSince})
+  async function sample(seconds:number, completed:number, remaining:number, written=seconds) {
+    now=start+seconds*1000
+    f.execution.readEffort=async()=>({assignment:id,completedUnits:completed,remainingUnits:remaining,
+      observedAt:start+written*1000,percentRemaining:Math.round(100*remaining/(completed+remaining))})
+    const task=(await controller.tick()).tasks[0]
+    assert.equal(task.phase,'working')
+    return taskProgress(task,now)
+  }
+  assert.equal((await sample(0,1,9)).eta,undefined)
+  assert.equal((await sample(1,2,8)).eta,undefined)
+  assert.ok((await sample(60,3,7)).eta!>now)
+  assert.equal((await sample(61,3,8)).eta,undefined) // Replanned total.
+  assert.ok((await sample(121,4,7)).eta!>now)
+  assert.equal((await sample(181,4,7)).eta,undefined) // Explicit stall.
+  assert.ok((await sample(241,5,6)).eta!>now)
+  const delayed=await sample(242,3,8,61)
+  assert.equal(delayed.effort?.completedUnits,5)
+  assert.equal(delayed.eta,undefined)
+  await sample(250,6,5)
+  await controller.pause()
+  now+=100_000
+  await controller.resume()
+  assert.equal((await sample(355,6,5,250)).eta,undefined)
+  assert.equal((await sample(360,7,4)).eta,undefined)
+  assert.ok((await sample(420,8,3)).eta!>now)
+  activeSince=undefined // Missing registration or an idle terminal waiting for its receipt.
+  const stopped=await sample(425,10,1)
+  assert.equal(stopped.effort?.observedAt,start+420_000)
+  assert.equal(stopped.effort?.completedUnits,8)
+  assert.equal(stopped.effortState,'last-known')
+  assert.equal(stopped.eta,undefined)
+  const idlePeer=stageSample(config,(await controller.get())!.tasks[0])
+  assert.equal(idlePeer.effortState,'last-known')
+  assert.equal(idlePeer.eta,undefined)
+  activeSince=start+430_000
+  assert.equal((await sample(430,8,3,420)).effortState,'last-known')
+  assert.equal((await sample(430,8,3)).eta,undefined)
+  assert.equal((await sample(490,11,0)).eta,undefined)
+  const persisted=(await controller.get())!.tasks[0]
+  assert.equal(persisted.phase,'working')
+  assert.ok(!JSON.stringify(stageSample(config,persisted)).includes(id))
+})
+
+test('task and scheduler pause keep only the dated, scoped percentage, including after restart',async()=>{
+  const f=fixture(), start=Date.now()-90_000
+  let now=start
+  const controller=()=>new PipelineController(f.store,f.execution,f.github,{now:()=>now,random:()=>0})
+  const id='40a0f02d-d58b-4ca1-987e-e75ae0d99534'
+  const run=await controller().start(config,[issue])
+  Object.assign(run.tasks[0],{phase:'working',workspace:'w',head:first,author:'t',
+    assignment:{id,role:'author',workspace:'w',startHead:first,startedAt:start,deadline:start+3600_000}})
+  await f.store.save(run)
+  f.execution.poll=async()=>({state:'waiting',activeSince:start})
+  const firstReport={assignment:id,completedUnits:1,remainingUnits:3,percentRemaining:75,observedAt:start}
+  f.execution.readEffort=async()=>firstReport
+  await controller().tick()
+  now+=60_000
+  const latest={...firstReport,completedUnits:2,remainingUnits:2,percentRemaining:50,observedAt:now}
+  f.execution.readEffort=async()=>latest
+  await controller().tick()
+  const snapshot=async()=>{
+    const saved=(await controller().get())!
+    return taskProgress(saved.tasks[0],now,saved.status==='paused')
+  }
+  const orca={storage:{get:async(key:string)=>key.endsWith('.run') ? f.store.load() : null}} as unknown as OrcaWorkerApi
+  const engine=engineFor(orca,config.projectId,config.repository,()=>{throw Error('unexpected GitHub read')})
+  assert.equal((await snapshot()).eta,now+120_000)
+  for (const pauseRun of [false,true]) {
+    if (pauseRun) await controller().pause()
+    else await controller().action(1,'pause')
+    now+=1
+    const paused=await snapshot()
+    assert.equal(paused.effortState,'paused')
+    assert.equal(paused.effort?.observedAt,latest.observedAt)
+    assert.equal(paused.eta,undefined)
+    const [displayed]=await engine.tasks({readOnly:true})
+    assert.equal(displayed.effortState,'paused')
+    assert.equal(displayed.effort?.percentRemaining,50)
+    assert.equal(displayed.eta,undefined)
+    if (pauseRun) await controller().resume()
+    else await controller().action(1,'resume')
+    assert.equal((await snapshot()).effortState,'last-known')
+    assert.equal((await snapshot()).eta,undefined)
+  }
+  f.execution.poll=async()=>({state:'waiting'})
+  const retained=await controller().tick()
+  assert.equal(taskProgress(retained.tasks[0],now).effortState,'last-known')
+  const wrong=structuredClone(retained)
+  wrong.tasks[0].assignment!.id='12341234-1234-4234-8234-123412341234'
+  await f.store.save(wrong)
+  assert.equal((await controller().tick()).tasks[0].effort,undefined)
+  await f.store.save(retained)
+  now=latest.observedAt+15*60_000
+  assert.deepEqual(taskProgress((await controller().tick()).tasks[0],now),{})
+  assert.equal((await controller().get())!.tasks[0].effort,undefined)
 })
 test('pause persists for a blocked run so the operator can resume after reconciliation',async()=>{
   const f=fixture(), c=f.controller()

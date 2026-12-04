@@ -465,7 +465,7 @@ test('live scans keep expanded PR details while progress, ownership and expirati
 
     now=estimateAt+15*60_000
     await view.post('dashboard.inventoryChanged',inventory)
-    assert.ok(view.find({text:'Estimating…'}))
+    assert.ok(view.find({text:'Awaiting work report'}))
     assert.equal(view.find({type:'Progress'}),null)
     now+=60_000
     await view.post('dashboard.inventoryChanged',inventory)
@@ -617,13 +617,13 @@ test('remaining effort follows the current assignment across aggregate and selec
   }
   await change({effort:{...task.effort!,observedAt:now-16*60_000}})
   assert.equal(view.find(bar),null)
-  assert.ok(view.find({text:'Estimating…'}))
+  assert.ok(view.find({text:'Awaiting work report'}))
   await change({state:'Paused / IMPLEMENTING'})
   assert.equal(view.find(bar),null)
   assert.equal(view.find({type:'Text',text:'story/search-index'}),null)
   await change({state:'REVIEWING',stage:'review',role:'reviewer',effort:undefined})
   assert.equal(view.find({type:'Progress'}),null)
-  assert.ok(view.find({text:'Estimating…'}))
+  assert.ok(view.find({text:'Awaiting work report'}))
   await change({state:'REVIEWING',stage:'review',role:'reviewer',effort:{...task.effort!,completedUnits:10,remainingUnits:0,percentRemaining:0}})
   assert.equal(view.find({type:'Progress',label:'#8 estimated review effort remaining, 0 of 10 planned units'})?.props.value,0)
   assert.ok(view.find({type:'Badge',text:'Reviewing'}))
@@ -1202,7 +1202,7 @@ test('All and selected views show active native work once with no completed sess
       sources:{tasks:'current',stations:'current',claims:'current'}}]})
   }})})
   function verifyActiveWork() {
-    assert.ok(view.find({type:'Heading',text:'Active branches'}))
+    assert.ok(view.find({type:'Heading',text:'Branch progress'}))
     assert.ok(view.find({type:'Row',text:'Main desktop Connected'}))
     assert.equal(view.find({text:'This workstation'}),null)
     assert.equal(view.findAll({type:'Text',text:'feat/docs'}).length,1)
