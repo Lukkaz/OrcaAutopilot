@@ -104,6 +104,17 @@ test('clean successful checks with skips can use history beyond the rendered PR 
   assert.equal(result.pulls.length,1)
   assert.equal(result.pulls[0].goalForecast?.samples,3)
   assert.equal(result.pulls[0].checks,'SOME_SKIPPED')
+  const green=(minutesAgo:number)=>commit(head,[{...successful,completedAt:at(minutesAgo)}])
+  const olderCurrent={createdAt:at(120),goalIssue:one({...current.goalIssue.nodes[0] as object,createdAt:at(210)}),commits:green(3)}
+  const afterChecks=[10,15,20,25,30].map((delay,i)=>({...sample(i+20,true),headRefOid:head,commits:green(940+delay)}))
+  const after=(await run(olderCurrent,afterChecks)).pulls[0]
+  assert.equal(after.goalHistoryEvidence?.stillOpenAtAge,0)
+  assert.equal(after.goalForecast,undefined)
+  assert.deepEqual(after.goalForecastRange,{cohort:'green-head',issueStartedAt:Date.parse(at(210)),samples:5,
+    censored:0,etaLow:Date.parse(at(-7)),etaHigh:Date.parse(at(-27))})
+  const blocked=(await run({...olderCurrent,mergeStateStatus:'BLOCKED'},afterChecks)).pulls[0]
+  assert.equal(blocked.goalForecastRange,undefined)
+  assert.equal(blocked.goalHistoryEvidence,undefined)
   assert.equal((await run({},history.slice(0,20))).pulls[0].goalForecast,undefined)
   assert.equal((await run({},[...history,...Array(38).fill(null)])).pulls[0].goalForecast,undefined)
   for (const hold of [{mergeable:'UNKNOWN'},{baseRefName:'stacked'},{mergeStateStatus:'BLOCKED'},

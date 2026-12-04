@@ -7,7 +7,7 @@ export const pullGoalFields = `
   createdAt state isCrossRepository repository { nameWithOwner }
   goalIssue: closingIssuesReferences(first:1) { totalCount nodes {
     number repository { nameWithOwner } createdAt closedAt state stateReason
-    subIssuesSummary { total } issueDependenciesSummary { blockedBy }
+    subIssuesSummary { completed total } issueDependenciesSummary { blockedBy }
     closing: closedByPullRequestsReferences(first:1,includeClosedPrs:true) {
       totalCount nodes { number repository { nameWithOwner } }
     }
@@ -47,32 +47,117 @@ function linked(value:unknown, repository:string, base:string) {
   return {pr,issue,prNumber,issueNumber,opened,started}
 }
 
-/** Calendar-time model of the whole issue from creation through completed closure.
- * eligible is the caller's positive verification of a usable response, PR checks, review and merge state.
- * The ETA bounds span all comparable successful outcomes still outstanding at the candidate
- * PR's age. This small historical range is not a calibrated prediction interval.
- * Percentage measures modeled elapsed time; GitHub does not measure the fraction of coding steps done.
+export type GoalForecastRange = {
+  cohort:'green-head'|'similar-intake'
+  issueStartedAt:number
+  etaLow:number
+  etaHigh:number
+  samples:number
+  censored:number
+}
+export type GoalHistoryEvidence = {
+  completed:number
+  stillOpenAtAge:number
+  issueStartedAt:number
+  prOpenedAt:number
+  shortestPrToCloseMs:number
+  longestPrToCloseMs:number
+  censored:number
+}
+
+type Link = NonNullable<ReturnType<typeof linked>>
+function openGoal(link:Link) {
+  return link.pr.state==='OPEN' && link.pr.mergedAt===null && link.issue.state==='OPEN' &&
+    link.issue.stateReason===null && link.issue.closedAt===null && issueChanges(link.issue)?.length===0
+}
+
+// The observed head must have a complete, terminal rollup with a positive result.
+// The last completion includes skipped jobs, since the rollup was still running before then.
+function greenHeadAt({pr,opened}:Link, cutoff:number) {
+  const commits=row(pr.commits).nodes
+  const commit=row(Array.isArray(commits) && commits.length===1 && row(commits[0]).commit)
+  if (typeof pr.headRefOid!=='string' || !/^[a-f0-9]{40}$/i.test(pr.headRefOid) || commit.oid!==pr.headRefOid) return
+  const rollup=row(commit.statusCheckRollup), contexts=row(rollup.contexts), checks=contexts.nodes
+  if (rollup.state!=='SUCCESS' || row(contexts.pageInfo).hasNextPage!==false || !Array.isArray(checks) ||
+      checks.length!==contexts.totalCount || checks.length>30) return
+  let latest=0, passed=false
+  for (const raw of checks) {
+    const check=row(raw)
+    if (check.__typename==='CheckRun' && check.status==='COMPLETED' &&
+        (check.conclusion==='SUCCESS' || check.conclusion==='SKIPPED')) {
+      passed ||= check.conclusion==='SUCCESS'
+    } else if (check.__typename==='StatusContext' && check.state==='SUCCESS') passed=true
+    else return
+    const at=sourceTime(check.__typename==='CheckRun' ? check.completedAt : check.createdAt)
+    if (at===undefined || at>cutoff) return
+    latest=Math.max(latest,at)
+  }
+  if (passed && latest>=opened) return latest
+}
+
+type Cohort = {durations:number[]; survivors:number[]; censored:number[]}
+function cohort():Cohort { return {durations:[],survivors:[],censored:[]} }
+function observe(group:Cohort, landmark:number, currentAge:number, merged:number|undefined, end:number) {
+  if (merged===undefined) {
+    if (end-landmark>=currentAge) group.censored.push(end-landmark)
+  } else {
+    group.durations.push(end-landmark)
+    // At observation the target PR is still open. A closed PR awaiting issue closure is no match.
+    if (merged-landmark>currentAge) group.survivors.push(end-landmark)
+  }
+}
+function median(values:number[]) {
+  const sorted=values.sort((a,b)=>a-b), mid=(sorted.length-1)/2
+  return Math.round((sorted[Math.floor(mid)]+sorted[Math.ceil(mid)])/2)
+}
+function historicalRange(group:Cohort, landmark:number, issueStartedAt:number, now:number, cohort:GoalForecastRange['cohort']) {
+  const samples=group.survivors.length, censored=group.censored.length
+  // The CI cohort spans different issue intake times and can assign a range with no
+  // supported opening-age forecast. Require five independent completed peers there.
+  if (samples<(cohort==='green-head' ? 5 : 3) || censored>=samples) return
+  const etaLow=landmark+Math.min(...group.survivors), etaHigh=landmark+Math.max(...group.survivors)
+  if (etaHigh-now>7*day) return
+  return {etaLow,etaHigh,samples,censored,cohort,issueStartedAt}
+}
+
+type GoalModel = {
+  goalHistoryEvidence?:GoalHistoryEvidence
+  goalForecastRange?:GoalForecastRange
+  goalForecast?:{percentComplete:number; eta:number; etaLow:number; etaHigh:number; samples:number}
+}
+/** Conditional calendar time through the exact linked issue's completed closure.
+ * All intervals are observed ranges from successful completions. Unresolved peers supply
+ * lower bounds only. A green-head range additionally assumes the same head goes on to merge.
  */
-export function pullGoalForecast(repository:string, defaultBranch:string, rawOpenPr:unknown, rawMergedNodes:unknown,
-  observedAt:number, eligible:boolean) {
+export function pullGoalModel(repository:string, defaultBranch:string, rawOpenPr:unknown, rawMergedNodes:unknown,
+  observedAt:number, eligible:boolean, openPeers:unknown[]=[]):GoalModel {
+  const model:GoalModel={}
   if (eligible!==true || !/^[\w.-]+\/[\w.-]+$/.test(repository) || !defaultBranch ||
-      !Number.isSafeInteger(observedAt) || !Array.isArray(rawMergedNodes) || rawMergedNodes.length>goalHistoryLimit) return
-  const repo=repository.toLowerCase()
-  const current=linked(rawOpenPr,repo,defaultBranch)
-  if (!current) return
-  const {pr,issue,started,opened}=current
-  const updated=sourceTime(pr.updatedAt)
-  if (pr.state!=='OPEN' || pr.mergedAt!==null || issue.state!=='OPEN' || issue.stateReason!==null ||
-      issue.closedAt!==null || issueChanges(issue)?.length!==0 ||
-      updated===undefined || updated<opened || updated>observedAt || observedAt-updated>day ||
-      observedAt-opened>7*day || observedAt-started>30*day) return
-  const elapsed=observedAt-opened
-  // Treat sub-hour intake differences as noise. Exclude issues whose pre-PR wait differs by
-  // more than a factor of four so a long backlog cannot stand in for rapid same-day work.
-  const lead=Math.max(hour,opened-started)
-  const durations:number[]=[]
+      !Number.isSafeInteger(observedAt) || !Array.isArray(rawMergedNodes) || rawMergedNodes.length>goalHistoryLimit ||
+      openPeers.length>30) return model
+  const repo=repository.toLowerCase(), current=linked(rawOpenPr,repo,defaultBranch)
+  if (!current || !openGoal(current)) return model
+  const {pr,started,opened}=current, updated=sourceTime(pr.updatedAt)
+  if (updated===undefined || updated<opened || updated>observedAt || observedAt-updated>day ||
+      observedAt-started>30*day) return model
+
+  const age=observedAt-opened, lead=Math.max(hour,opened-started), green=greenHeadAt(current,observedAt)
+  const intake=cohort(), checked=cohort()
   const pulls=new Set([current.prNumber]), issues=new Set([current.issueNumber])
-  let comparable=0
+  function add(link:Link, merged:number|undefined, end:number) {
+    const pastLead=Math.max(hour,link.opened-link.started)
+    if (pastLead>=lead/4 && pastLead<=lead*4) observe(intake,link.opened,age,merged,end)
+    if (green===undefined) return
+    const pastGreen=greenHeadAt(link,merged ?? end)
+    if (pastGreen!==undefined) observe(checked,pastGreen,observedAt-green,merged,end)
+  }
+  function unique(link:Link) {
+    if (pulls.has(link.prNumber) || issues.has(link.issueNumber)) return false
+    pulls.add(link.prNumber)
+    issues.add(link.issueNumber)
+    return true
+  }
+
   for (const raw of rawMergedNodes) {
     const past=linked(raw,repo,defaultBranch)
     if (!past || past.pr.state!=='MERGED' || past.issue.state!=='CLOSED' || past.issue.stateReason!=='COMPLETED') continue
@@ -80,24 +165,46 @@ export function pullGoalForecast(repository:string, defaultBranch:string, rawOpe
     if (changes?.length!==1) continue
     const event=row(changes[0]), closer=row(event.closer)
     if (event.__typename!=='ClosedEvent' || closer.__typename!=='PullRequest' || identity(closer,repo)!==past.prNumber) continue
-    if (pulls.has(past.prNumber) || issues.has(past.issueNumber)) return
-    pulls.add(past.prNumber)
-    issues.add(past.issueNumber)
+    if (!unique(past)) return {}
     const merged=sourceTime(past.pr.mergedAt), closed=sourceTime(past.issue.closedAt)
     if (merged===undefined || closed===undefined || merged<past.opened || closed<merged ||
         closed>observedAt || observedAt-closed>30*day) continue
-    const pastLead=Math.max(hour,past.opened-past.started)
-    if (pastLead<lead/4 || pastLead>lead*4) continue
-    comparable++
-    const duration=closed-past.opened
-    if (duration>elapsed) durations.push(duration)
+    add(past,merged,closed)
   }
-  // Avoid extrapolating a long-running PR from an isolated success in the extreme tail.
-  if (durations.length<3 || durations.length<comparable/4) return
-  durations.sort((a,b)=>a-b)
-  const middle=(durations.length-1)/2
-  const eta=opened+Math.round((durations[Math.floor(middle)]+durations[Math.ceil(middle)])/2)
-  const etaLow=opened+durations[0], etaHigh=opened+durations[durations.length-1]
-  if (etaHigh-observedAt>7*day) return
-  return {percentComplete:Math.floor(100*(observedAt-started)/(eta-started)),eta,etaLow,etaHigh,samples:durations.length}
+  for (const raw of openPeers) {
+    if (raw===rawOpenPr) continue
+    const peer=linked(raw,repo,defaultBranch)
+    if (!peer || !openGoal(peer) || peer.opened>observedAt) continue
+    if (!unique(peer)) return {}
+    add(peer,undefined,observedAt)
+  }
+
+  if (intake.durations.length) model.goalHistoryEvidence={
+    completed:intake.durations.length,stillOpenAtAge:intake.survivors.length,censored:intake.censored.length,
+    issueStartedAt:started,prOpenedAt:opened,
+    shortestPrToCloseMs:Math.min(...intake.durations),longestPrToCloseMs:Math.max(...intake.durations)
+  }
+  const checkedRange=green===undefined ? undefined : historicalRange(checked,green,started,observedAt,'green-head')
+  if (checkedRange) {
+    model.goalForecastRange=checkedRange
+    return model
+  }
+  const range=historicalRange(intake,opened,started,observedAt,'similar-intake')
+  if (range && age<=7*day && range.samples>=intake.durations.length/4) {
+    // Bound the empirical median by putting each unresolved peer at its last observed age
+    // and then beyond every completion. Emit a point only when both placements agree.
+    const low=median([...intake.survivors,...intake.censored])
+    const high=median([...intake.survivors,...intake.censored.map(()=>Infinity)])
+    if (low===high) {
+      const eta=opened+low
+      model.goalForecast={percentComplete:Math.floor(100*(observedAt-started)/(eta-started)),eta,
+        etaLow:range.etaLow,etaHigh:range.etaHigh,samples:range.samples}
+    } else model.goalForecastRange=range
+  }
+  return model
+}
+
+export function pullGoalForecast(repository:string, defaultBranch:string, rawOpenPr:unknown, rawMergedNodes:unknown,
+  observedAt:number, eligible:boolean) {
+  return pullGoalModel(repository,defaultBranch,rawOpenPr,rawMergedNodes,observedAt,eligible).goalForecast
 }

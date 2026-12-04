@@ -1,4 +1,4 @@
-import { goalHistoryLimit, pullGoalFields, pullGoalForecast } from './pull-goal.ts'
+import { goalHistoryLimit, pullGoalFields, pullGoalModel, type GoalForecastRange, type GoalHistoryEvidence } from './pull-goal.ts'
 import { sourceTime } from './activity-time.ts'
 import { Buffer } from 'node:buffer'
 import type { GhRunner } from './github'
@@ -51,6 +51,8 @@ export type RepositoryActivity = {
     goalLinkMissing?:true
     goalEligible?:true
     goalForecast?:{percentComplete:number;eta:number;samples:number;etaLow?:number;etaHigh?:number}
+    goalForecastRange?:GoalForecastRange
+    goalHistoryEvidence?:GoalHistoryEvidence
     baseStatus?: 'conflict' | 'behind' | 'blocked'
   }[]
 }
@@ -73,13 +75,13 @@ const issueQuery = `query ProjectIssuePage($owner:String!, $name:String!, $after
     id nameWithOwner issues(first:${issueLimit}, after:$after, states:[OPEN], orderBy:{field:UPDATED_AT,direction:DESC}) { ${issueFields} }
   }
 }`
-const pullFragment = `fragment activityPull on PullRequest {
-  number title updatedAt author { login } headRefOid baseRefName isDraft mergedAt reviewDecision
-  commits(last:1) { nodes { commit { oid statusCheckRollup { state contexts(first:${checkLimit}) {
+const headChecks = `headRefOid commits(last:1) { nodes { commit { oid statusCheckRollup { state contexts(first:${checkLimit}) {
     totalCount pageInfo { hasNextPage } nodes {
-      __typename ... on CheckRun { status conclusion } ... on StatusContext { state }
+      __typename ... on CheckRun { status conclusion completedAt } ... on StatusContext { state createdAt }
     }
-  } } } } }
+  } } } } }`
+const pullFragment = `fragment activityPull on PullRequest {
+  number title updatedAt author { login } baseRefName isDraft mergedAt reviewDecision ${headChecks}
   closingIssuesReferences(first:${detailLimit}) { nodes { number repository { nameWithOwner } } pageInfo { hasNextPage } }
 }`
 const mergedPageQuery = `query ProjectMergedPage($owner:String!, $name:String!, $after:String!) {
@@ -121,7 +123,7 @@ const query = `query RepositoryActivity($owner:String!, $name:String!) {
       totalCount edges { cursor } nodes { ...activityPull } pageInfo { hasNextPage }
     }
     goalHistory:pullRequests(first:${goalHistoryLimit}, states:[MERGED], orderBy:{field:UPDATED_AT,direction:DESC}) {
-      nodes { number baseRefName mergedAt ${pullGoalFields} }
+      nodes { number baseRefName mergedAt ${pullGoalFields} ${headChecks} }
     }
   }
 }
@@ -609,8 +611,7 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
       const goalNodes=record(raw.goalIssue).nodes
       if (Array.isArray(mergedHistory) && eligible && Array.isArray(goalNodes) &&
           goalNodes.length===1 && record(goalNodes[0]).number===pr.branchIssue) {
-        const forecast=pullGoalForecast(repository,pr.base,raw,mergedHistory,result.observedAt,eligible)
-        if (forecast) pr.goalForecast=forecast
+        Object.assign(pr,pullGoalModel(repository,pr.base,raw,mergedHistory,result.observedAt,eligible,rawOpen))
       }
     }
   }
