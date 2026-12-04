@@ -4,8 +4,8 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { stopScope } from './interlock'
 import { command } from './policy'
 import { recentPresence, syncPresence } from './presence'
-import type { Station } from './protocol'
-import { collectMergedBranches, inspectCollectionCheckout, type RepositoryCollectionResult } from './repository-collector'
+import type { CollectionReceipt, CollectionStatus as Status, RepositoryCollectionResult, Station } from './protocol'
+import { collectMergedBranches, inspectCollectionCheckout } from './repository-collector'
 
 const minute = 60_000
 const scanInterval = 5 * minute
@@ -14,9 +14,7 @@ type Services = {gh:(args:string[])=>Promise<string>; collect:typeof collectMerg
   coordinatorAllows?:(project:string,repository:string)=>Promise<boolean>}
 type Project = {id:string; path:string}
 type Baseline = {binding:string; installation:string; enabledAt:number}
-type Status = 'enrolled'|'complete'|'partial'|'unavailable'|'stopped'|'permissionRequired'
 type Visit = {status:Status; result?:RepositoryCollectionResult}
-export type CollectionReceipt = Readonly<RepositoryCollectionResult & {at:number; projectKey?:string; status:Status}>
 const noActions = {scanned:0, remoteDeleted:0, localDeleted:0, retained:0, partial:false}
 
 function digest(...parts:string[]) {

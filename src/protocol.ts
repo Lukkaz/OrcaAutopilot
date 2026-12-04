@@ -1,6 +1,17 @@
 import type { EffortEstimate, EffortState } from './effort'
 import type { RepositoryActivity } from './repository-activity'
 
+export interface RepositoryCollectionResult {
+  scanned:number
+  remoteDeleted:number
+  localDeleted:number
+  retained:number
+  partial:boolean
+}
+
+export type CollectionStatus = 'enrolled'|'complete'|'partial'|'unavailable'|'stopped'|'permissionRequired'
+export type CollectionReceipt = Readonly<RepositoryCollectionResult & {at:number; projectKey?:string; status:CollectionStatus}>
+
 export type ReportedEffort = Omit<EffortEstimate, 'assignment'>
 export type TaskAction = 'queue' | 'pause' | 'cancel' | 'retry' | 'review' | 'approve'
 export type AutomationMode = 'observe' | 'assisted' | 'automatic'
@@ -152,7 +163,7 @@ declare module 'orca' {
     'dashboard.inventory': { output: ProjectInventory }
     'dashboard.studioReadiness': { input: TaskRepository; output: import('./studio').StudioReport }
     'dashboard.get': { output: DashboardSnapshot }
-    'dashboard.cleanupHistory': {output:readonly import('./collection-scheduler').CollectionReceipt[]}
+    'dashboard.cleanupHistory': {output:readonly CollectionReceipt[]}
     'dashboard.previewIssue': { input: IssueSelection; output: IssuePreview }
     'dashboard.confirmReady': { input: IssueSelection & { digest: string; intent?:OperatorIntent }; output: { issueNumber: number } }
     'dashboard.createIssue': { input: NewIssue & { intent?:OperatorIntent }; output: { number: number } }
