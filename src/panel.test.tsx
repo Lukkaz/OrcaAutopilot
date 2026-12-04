@@ -193,8 +193,8 @@ test('a tracked issue owns its linked pull and partial metrics stay lower bounds
   assert.equal(view.find({type:'Link',text:'GitHub'})?.props.href,'https://github.com/studio/tools')
   assert.equal(view.find({type:'Link',text:'PR #144'}),null)
   assert.ok(view.find({type:'Grid',text:/Queued\s*—\s*Active\s*2\+\s*Review\s*—/}))
-  await view.toggle({type:'Collapsible',label:'Other GitHub activity'})
-  assert.deepEqual(view.findAll({type:'Tab'}).map(option=>option.props.value),['issues'])
+  assert.deepEqual(view.findAll({type:'Tab'}).map(option=>option.label),['Open PRs 1','Issues 3','Merged 0'])
+  assert.ok(view.find({type:'ListItem',text:/^#144 Restore Windows cache/}))
   assert.equal(view.find({text:'Partial repository activity'}),null)
   await view.unmount()
 })
@@ -334,7 +334,6 @@ test('a newer overview identity failure hides stale coordinator titles and repos
   }})})
   assert.ok(view.find({text:'Private task'}))
   await chooseProject(view,'Example')
-  await view.toggle({type:'Collapsible',label:'Other GitHub activity'})
   assert.ok(view.find({text:/Restore Windows cache/}))
   project={projectId:local.id,repository:'',tasks:[],stations:[],claims:[],sources:{tasks:'unavailable',claims:'unavailable',stations:'unavailable'}}
   await view.press({label:'Refresh'})
@@ -442,7 +441,6 @@ test('live scans keep expanded PR details while progress, ownership and expirati
     }})})
     await chooseProject(view,'Example')
     await view.press({label:'Inspect #8'})
-    await view.toggle({type:'Collapsible',label:'Other GitHub activity'})
     await view.select(workFilter,'open')
     await view.press({type:'ListItem',text:/^#144 Restore Windows cache/})
     const evidence={type:'Button' as const,text:'View on GitHub'}

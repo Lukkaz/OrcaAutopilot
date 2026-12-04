@@ -21,7 +21,6 @@ export function restoreRepositoryView(target:TasksReturn) {
   set(page,target.page)
   set(expandedItem,rowKey(target.group,target.repository,target))
 }
-export function hasExpandedRepositoryItem() { return read(expandedItem)!==null }
 export function resetRepositoryView() {
   set(tasksNavigation,null)
   set(expandedItem,null)
@@ -154,18 +153,17 @@ export function collectRepositoryWork(sources:RepositorySource[], unavailable?:s
     const tracked=new Set(tasks.map(t=>Number(t.issue.replace(/^#/,''))))
     const closing=new Set(activity.pulls.flatMap(pr=>pr.issues))
     for (const issue of activity.issues) {
-      if (tracked.has(issue.number)) continue
       issues.push({activity,issue})
-      if (!closing.has(issue.number) && issue.assignees.length && issue.labels.some(label=>activeLabel.test(label))) totals.Active++
+      if (!tracked.has(issue.number) && !closing.has(issue.number) && issue.assignees.length && issue.labels.some(label=>activeLabel.test(label))) totals.Active++
     }
     for (const pr of activity.pulls) {
       const row={activity,pr,tracked}
+      pulls.push(row)
       const owner=tasks.find(t=>t.pr?.toLowerCase()===pr.url.toLowerCase()) ??
         tasks.find(t=>pr.issues.includes(Number(t.issue.replace(/^#/,''))))
       if (owner) {
         taskPulls.set(owner,[...(taskPulls.get(owner) ?? []),row])
       } else {
-        pulls.push(row)
         if (pr.merged) totals.Merged++
         else if (pr.draft || /changes.requested/i.test(pr.review)) totals.Active++
         else totals.Review++
@@ -204,43 +202,44 @@ export function linkedPulls(work:RepositoryWork, task:DashboardTask, expanded:bo
     </Row>}
   </Stack>
 }
-export function repositoryWork(work:RepositoryWork, hasTasks:boolean, projectId?:string|null) {
+export function repositoryWork(work:RepositoryWork, projectId?:string|null) {
   const {sources,unavailable,loading,open,issues,merged}=work
-  if (!sources.length && !unavailable && !loading) return null
-  const groups=[{key:'open',name:'Open PRs',count:open.length},{key:'issues',name:'Issues',count:issues.length},{key:'merged',name:'Merged',count:merged.length}]
-  const group=groups.find(g=>g.key===read(tab) && g.count) ?? groups.find(g=>g.count)
-  const pages=group ? Math.ceil(group.count/pageSize) : 1
+  const groups=[
+    {key:'open',name:'Open PRs',count:open.length,empty:'No open pull requests to show.'},
+    {key:'issues',name:'Issues',count:issues.length,empty:'No open issues to show.'},
+    {key:'merged',name:'Merged',count:merged.length,empty:'No merged pull requests to show.'}
+  ]
+  const group=groups.find(g=>g.key===read(tab)) ?? groups.find(g=>g.count>0) ?? groups[0]
+  const pages=Math.max(1,Math.ceil(group.count/pageSize))
   const expanded=read(expandedItem)
-  const rows=group?.key==='issues' ? issues : group?.key==='merged' ? merged : open
-  const index=group && expanded ? rows.findIndex(row=>rowKey(group.key,row.activity.repository,'pr' in row ? row.pr : row.issue)===expanded) : -1
+  const rows=group.key==='issues' ? issues : group.key==='merged' ? merged : open
+  const index=expanded ? rows.findIndex(row=>rowKey(group.key,row.activity.repository,'pr' in row ? row.pr : row.issue)===expanded) : -1
   const current=index>=0 ? Math.floor(index/pageSize) : Math.min(read(page),pages-1)
   function changePage(next:number) { set(expandedItem,null); set(page,next) }
   const start=current*pageSize
   const many=sources.length>1
   return <Stack gap="sm">
-    {loading && <Text muted>Reading repository work…</Text>}
-    {unavailable && <Text muted size="sm">{unavailable}</Text>}
-    {group && <Stack gap="sm">
       <Row justify="center">
         <Tabs label="Repository work" value={group.key} onChange={value=>{set(tab,value);changePage(0)}}>
-          {groups.filter(g=>g.count).map(g=><Tab key={g.key} value={g.key} label={g.name+' '+g.count}>
+          {groups.map(g=><Tab key={g.key} value={g.key} label={sources.length ? g.name+' '+g.count : g.name}>
             {/* Screen readers encounter the selected page range before the full-width list. */}
-            {g.key===group.key && <Box width={0} height={0}><Text truncate>
+            {g.key===group.key && g.count>0 && <Box width={0} height={0}><Text truncate>
               {g.name+', results '+(start+1)+' to '+Math.min(start+pageSize,g.count)+' of '+g.count}
             </Text></Box>}
           </Tab>)}
         </Tabs>
       </Row>
-      <List label={group.name+' results'}>
+      {loading && <Text muted>Reading repository work…</Text>}
+      {unavailable && <Text muted size="sm">{unavailable}</Text>}
+      {!group.count && !loading && !unavailable && <Text muted size="sm">{sources.length ? group.empty : 'Repository activity unavailable.'}</Text>}
+      {group.count>0 && <List label={group.name+' results'}>
         {group.key==='issues' ? issues.slice(start,start+pageSize).map(row=>issueRow(row,many,projectId)) :
           (group.key==='merged'?merged:open).slice(start,start+pageSize).map(row=>pullRow(row,many,group.key,projectId))}
-      </List>
+      </List>}
       {pages>1 && <Row justify="between" align="center">
         <Button size="xs" variant="ghost" disabled={!current} onPress={()=>changePage(current-1)}>Previous items</Button>
         <Text size="xs" muted>{current+1} / {pages}</Text>
         <Button size="xs" variant="ghost" disabled={current+1>=pages} onPress={()=>changePage(current+1)}>Next items</Button>
       </Row>}
-    </Stack>}
-    {!group && !hasTasks && !loading && sources.length>0 && <Text muted size="sm">No repository items observed.</Text>}
   </Stack>
 }

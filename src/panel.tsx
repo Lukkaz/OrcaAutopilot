@@ -10,7 +10,7 @@ import { assignmentRoles } from './assignment-effort'
 import { projectActiveBranches, compactTeamRoster, type RosterStation } from './agent-roster'
 import { inspectTimelineAgent, resetTimelineActions, timelineList, timelineRows } from './all-timeline'
 import { contributors } from './contributors'
-import { collectRepositoryWork, hasExpandedRepositoryItem, linkedPulls, repositoryWork, resetRepositoryView, restoreRepositoryView, type RepositorySource, type RepositoryWork } from './repository-work'
+import { collectRepositoryWork, linkedPulls, repositoryWork, resetRepositoryView, restoreRepositoryView, type RepositorySource, type RepositoryWork } from './repository-work'
 import { matchesTasksReturn } from './tasks-navigation'
 
 type RepositoryRead = {projectId:string; activity?:RepositoryActivity; failure?:string; loading:boolean}
@@ -787,15 +787,6 @@ function taskHeading(task:DashboardTask, key:string, inspectLabel:string, state:
     </Row>
   </Stack>
 }
-function otherRepositoryWork(work:RepositoryWork, hasTasks:boolean) {
-  const contents=repositoryWork(work,hasTasks,read(selectedProject))
-  if (!contents || !hasTasks || work.unavailable || work.loading) return contents
-  if (!work.open.length && !work.issues.length && !work.merged.length && !work.partial) return null
-  const conflicts=work.open.filter(({pr})=>pr.baseStatus==='conflict').length
-  const summary=[work.open.length ? work.open.length+' open PR'+(work.open.length===1?'':'s') : '',
-    conflicts ? conflicts+' merge conflict'+(conflicts===1?'':'s') : ''].filter(Boolean).join(' · ')
-  return <Collapsible title="Other GitHub activity" description={summary||undefined} defaultOpen={hasExpandedRepositoryItem()}>{contents}</Collapsible>
-}
 function projectPipelineHeading(work:RepositoryWork) {
   const repository=work.sources[0]?.activity.repository
   const safe=repository && /^[a-z0-9-]+\/[a-z0-9_.-]+$/i.test(repository) && !/\/\.{1,2}$/.test(repository)
@@ -813,7 +804,6 @@ function pipeline(data: DashboardSnapshot, pending: boolean, allTasks:DashboardT
     READY_TO_MERGE:'Ready to merge', CLEANUP_PENDING:'Cleanup pending'}
   return <Stack key="project-pipeline" gap="sm">
     {projectPipelineHeading(work)}
-    {!tasks.length && !work.sources.length && !work.loading && !work.unavailable && <Text muted>No tasks reported for this project.</Text>}
     {tasks.map(task => <Stack key={task.id} gap="xs">
       {taskHeading(task,task.id,'Inspect '+task.issue,
         short[task.state] ?? (task.state.includes('_') ? task.state.toLowerCase().replace(/_/g,' ') : task.state),
@@ -827,7 +817,7 @@ function pipeline(data: DashboardSnapshot, pending: boolean, allTasks:DashboardT
       <Button variant="ghost" size="xs" disabled={page + 1 >= pages} onPress={() => set(taskPage,page + 1)}>Next</Button>
     </Row>}
     {!!data.omittedTasks && <Text muted>{data.omittedTasks} additional tasks omitted from this view.</Text>}
-    {otherRepositoryWork(work,!!allTasks.length)}
+    {repositoryWork(work,data.repositoryId)}
   </Stack>
 }
 
@@ -1045,9 +1035,8 @@ function aggregateDashboard(all:ProjectInventory|null,coordinator:DashboardSnaps
     <Separator/><Stack key="project-pipeline" gap="sm">{projectPipelineHeading(work)}
     {read(overviewLoading) && !rows.length && !work.sources.length && <Spinner label="Loading task activity"/>}
     {read(overviewError) && <Text muted>{'Workflow overview unavailable · '+read(overviewError)}</Text>}
-    {!rows.length && !work.sources.length && !work.unavailable && !work.loading && !read(overviewLoading) && <Text muted>No issue activity reported.</Text>}
     {rows.length>0 && issueRows(rows,work)}
-    {otherRepositoryWork(work,!!rows.length)}
+    {repositoryWork(work,selected)}
     </Stack>
     {aggregatePolicies(projects,!projects.length || !!read(overviewError))}
   </Stack>
