@@ -3,6 +3,7 @@
 ## 0.1.19
 
 - Branch progress uses the same pager as the live task pipeline. A percentage represents work remaining and a completion ETA appears beneath the bar when whole-task evidence supports it.
+- The project’s **Queued** count separates issues waiting for an agent from PRs in the default branch’s merge queue. A known zero stays visible when unrelated history is partial.
 - Writable private and internal repositories share workstation activity by default. Public repositories ask once per account. Developers can stop sharing from the project dashboard.
 - Dashboard refresh follows demand. Idle repositories and throttled GitHub reads back off, while operator actions keep their live ownership checks.
 - Verified stable version bumps on `main` publish a GitHub release for Orca’s community catalog.

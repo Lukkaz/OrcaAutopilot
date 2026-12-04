@@ -29,6 +29,7 @@ The pipeline below combines issues and PRs from visible local GitHub projects, n
 | In the sidebar | What it tells you |
 | --- | --- |
 | **Connected development team** | See the workstation, active branch and agent doing the work. |
+| **Queued** | On a project, see how many issues are waiting for an Autopilot agent and how many PRs GitHub has admitted to the default branch’s merge queue. |
 | **Live task pipeline** | See the current head’s checks and human reviews, including skipped jobs. A PR can pass its checks and still conflict with the target branch. |
 | **Shared files** | Follow links between open PRs touching the same files on the same base branch. This includes PRs created outside Orca. |
 | **Agent progress** | See the share of a linked issue’s checklist remaining and an estimated time to issue completion when comparable history is available. |
