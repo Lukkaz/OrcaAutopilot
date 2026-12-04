@@ -95,6 +95,17 @@ export function projectPull(url:string|undefined,repository:string|undefined) {
   if (match?.[1].toLowerCase()===repository.toLowerCase()) return url
 }
 
+/** Forward only exact bounded correlation fields. A truncated handle could match the wrong session. */
+export function taskIdentity(task:DashboardTask): Pick<DashboardTask,'execution'|'nativeSession'|'journal'> {
+  const result:Pick<DashboardTask,'execution'|'nativeSession'|'journal'>={}
+  if (task.execution && display(task.execution,96)===task.execution) result.execution=task.execution
+  if (task.journal) result.journal=true
+  const session=task.nativeSession
+  if (task.journal && session?.workspace && session.terminal && display(session.workspace,256)===session.workspace &&
+      display(session.terminal,160)===session.terminal) result.nativeSession={workspace:session.workspace,terminal:session.terminal}
+  return result
+}
+
 // Apply the same budget to RPC replies and panel events, including cold and failed discovery.
 export function boundDashboard(view: DashboardSnapshot, completeTaskSources = true, repository = view.issueRepository?.fullName) {
   const clean = (a: string[], count: number, width: number) => a.slice(0,count).map(v=>display(v,width))
@@ -139,7 +150,7 @@ export function boundDashboard(view: DashboardSnapshot, completeTaskSources = tr
       state:display(task.state,72),validation:display(task.validation,180),retries:task.retries,
       dependencies:clean(task.dependencies,10,20),activity:clean(task.activity,3,96),actions:task.actions.slice(0,6) }
     if (task.agent) item.agent = display(task.agent,48)
-    if (task.journal) item.journal = true
+    Object.assign(item,taskIdentity(task))
     if (task.role) item.role = task.role
     const effort = parseReportedEffort(task.effort)
     if (effort) item.effort = effort

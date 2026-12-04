@@ -243,7 +243,7 @@ test('inventory events refresh active estimates once per interval and back off o
 
 test('remaining effort follows the current assignment across aggregate and selected views',async()=>{
   const now=Date.now()
-  const task:DashboardTask={id:'task-8',issue:'#8',title:'Rebuild search index',stage:'active',state:'IMPLEMENTING',role:'author',
+  const task:DashboardTask={id:'task-8',issue:'#8',title:'Rebuild search index',stage:'active',state:'IMPLEMENTING',role:'author',execution:'test',
     effort:{percentRemaining:40,completedUnits:6,remainingUnits:4,observedAt:now},validation:'Awaiting review',
     retries:0,actions:[],dependencies:[],activity:[]}
   task.agent='codex'

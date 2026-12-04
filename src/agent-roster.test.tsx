@@ -10,7 +10,7 @@ function project(projectId:string, tasks:DashboardTask[], claims:Ownership[], ov
     sources:{tasks:'current',claims:'current',stations:'current'},...overrides}
 }
 function task(number:number,title:string,overrides:Partial<DashboardTask>={}):DashboardTask {
-  return {id:String(number),issue:'#'+number,title,stage:'active',state:'IMPLEMENTING',role:'author',agent:'Codex',
+  return {id:String(number),issue:'#'+number,title,stage:'active',state:'IMPLEMENTING',role:'author',agent:'Codex',execution:'run'+number,
     effort:{completedUnits:3,remainingUnits:1,percentRemaining:25,observedAt:Date.now()},dependencies:[],validation:'',
     retries:0,activity:[],actions:[],...overrides}
 }
@@ -63,6 +63,30 @@ test('after ownership changes no old role, estimate or provider follows a foreig
   assert.equal(v.find({type:'Progress'}),null)
   await v.unmount()
 })
+test('review terminal identity suppresses just its own session across separate author and reviewer trees',async()=>{
+  const review=task(8,'Review parser',{state:'REVIEWING',role:'reviewer',journal:true,workspace:'author-tree',
+    nativeSession:{workspace:'review-tree',terminal:'owned'}})
+  const native=session('atlas','review-tree',{title:'Native title differs',terminalId:'owned'})
+  const peer=session('atlas','review-tree',{title:'Unrelated same provider',terminalId:'other'})
+  const p=project('atlas',[review],[claim(8,'mine')])
+  const v=await render([p],[],[native,peer])
+  assert.ok(v.find({text:'#8 Review parser'}))
+  assert.equal(v.find({text:'Native title differs'}),null)
+  assert.ok(v.find({text:'Unrelated same provider'}))
+  await v.unmount()
+  const legacy=await render([{...p,tasks:[{...review,nativeSession:undefined}]}],[],[native])
+  assert.ok(legacy.find({text:'Native title differs'}))
+  await legacy.unmount()
+})
+test('a later execution on the same machine cannot inherit the old percent or hide its independent terminal',async()=>{
+  const old=task(8,'Old implementation',{journal:true,nativeSession:{workspace:'work',terminal:'term'}})
+  const p=project('atlas',[old],[claim(8,'mine',{execution:'later-run-8'})])
+  const v=await render([p],[],[session('atlas','work')])
+  assert.ok(v.find({text:'Claimed'}))
+  assert.ok(v.find({text:'Native task'}))
+  assert.equal(v.find({type:'Progress'}),null)
+  await v.unmount()
+})
 test('a paused local task retains its last estimate without a live bar',async()=>{
   const v=await render([project('atlas',[task(8,'Index',{journal:true})],[claim(8,'mine')])],[station],[],'atlas','atlas')
   assert.ok(v.find({text:'Paused · Last agent estimate'}))
@@ -70,7 +94,7 @@ test('a paused local task retains its last estimate without a live bar',async()=
   await v.unmount()
 })
 test('native working, waiting and blocked sessions retain exact project, workspace and location evidence',async()=>{
-  const p=project('atlas',[task(4,'Managed task',{journal:true,workspace:'same'})],[claim(4,'mine')])
+  const p=project('atlas',[task(4,'Managed task',{journal:true,workspace:'same',nativeSession:{workspace:'same',terminal:'term'}})],[claim(4,'mine')])
   const native=session('atlas','same',{title:'Tracking native task'})
   const independent=session('atlas','same',{provider:'Claude',terminalId:'second',title:'Design system',state:'waiting'})
   const foreign=session('other','same',{title:'Pairing remote',state:'blocked',local:false})

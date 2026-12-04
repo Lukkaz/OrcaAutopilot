@@ -11,7 +11,7 @@ const activity:RepositoryActivity={repository,base:'main',observedAt,partial:fal
       head:'b'.repeat(40),base:'main',draft:false,merged:false,review:'NONE',checks:'PENDING',issues:[],overlaps:[144]}],
   issues:[{number:82,title:'Restore Windows cache',url:'https://github.com/'+repository+'/issues/82',assignees:['mira'],labels:['taken']}]}
 const issues:DashboardTask[]=[
-  {id:'issue-42',issue:'#42',title:'Resume interrupted builds',stage:'active',state:'IMPLEMENTING',role:'author',agent:'codex',
+  {id:'issue-42',issue:'#42',title:'Resume interrupted builds',stage:'active',state:'IMPLEMENTING',role:'author',agent:'codex',execution:'execution-42',
     effort:{completedUnits:5,remainingUnits:3,percentRemaining:38,observedAt:observedAt-2*60_000},
     validation:'Executor checkpoint received.',retries:0,dependencies:[],actions:[],activity:[]},
   {id:'issue-39',issue:'#39',title:'Stream deployment logs',stage:'review',state:'REVIEWING',role:'reviewer',

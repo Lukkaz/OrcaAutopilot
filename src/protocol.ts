@@ -22,6 +22,10 @@ export type NewIssue = { repository: TaskRepository; title: string; body: string
 export type Ownership = { issue: number; installation: string; developer: string; execution: string; heartbeatAt: number; expiresAt: number }
 
 export interface DashboardTask {
+  /** Public GitHub claim execution ID. The private per-role assignment ID stays in the worker. */
+  execution?: string
+  /** Exact local host receipt for the active role. The ordinary workspace field still opens the implementation tree. */
+  nativeSession?: {workspace:string; terminal:string}
   effort?: ReportedEffort
   journal?: true
   role?: 'author' | 'reviewer'

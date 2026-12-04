@@ -78,15 +78,14 @@ function rosterGroups(stations:readonly RosterStation[],projects:readonly Projec
       title:owner.developer || 'Workstation '+owner.installation.slice(0,8),state:'Lease active',tone:'neutral',detail:''}) : locationUnknown()
     const issue=task?.issue ?? '#'+owner!.issue
     // A journal may outlive ownership after a handoff. Its role and effort belong to the old execution.
-    const replaced=!!task?.journal && !!owner && !localOwner
-    const uncertain=expired || (!!claim && !owner) || (!task?.journal && (project.sources.tasks!=='current' || !owner))
+    const replaced=!!owner && (task?.execution!==owner.execution || (!!task?.journal && !localOwner))
+    const uncertain=!owner || (!task?.journal && project.sources.tasks!=='current')
     const currentTask=role && !replaced ? task : undefined
-    if (currentTask?.workspace && currentTask.agent && (localOwner || currentTask.journal)) {
-      const matches=sessions.filter(s=>s.local===true && s.projectId===project.projectId &&
-        s.workspaceId===currentTask.workspace && s.provider.toLowerCase()===currentTask.agent!.toLowerCase() &&
-        (currentTask.role!=='reviewer' || s.title===currentTask.title))
-      const identities=new Set(matches.map(sessionKey))
-      if (identities.size===1) for (const id of identities) linked.add(id)
+    const native=currentTask?.nativeSession
+    if (localOwner && currentTask?.journal && native) {
+      const match=sessions.find(s=>s.local===true && s.projectId===project.projectId &&
+        s.workspaceId===native.workspace && s.terminalId===native.terminal)
+      if (match) linked.add(sessionKey(match))
     }
     const detail=[providerName(currentTask?.agent),role && !replaced ? stageName(state) : owner?'Claimed':undefined].filter(Boolean).join(' · ')
     destination.items.push({key,title:issue+' '+(task?.title || 'Claimed issue'),detail,
