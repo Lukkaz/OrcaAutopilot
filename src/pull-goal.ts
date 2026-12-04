@@ -1,5 +1,7 @@
 import { sourceTime } from './activity-time.ts'
 
+export const goalHistoryLimit=60
+
 // Interpolate into the existing bounded open and merged PR selections alongside activityPull.
 export const pullGoalFields = `
   createdAt state isCrossRepository repository { nameWithOwner }
@@ -54,7 +56,7 @@ function linked(value:unknown, repository:string, base:string) {
 export function pullGoalForecast(repository:string, defaultBranch:string, rawOpenPr:unknown, rawMergedNodes:unknown,
   observedAt:number, eligible:boolean) {
   if (eligible!==true || !/^[\w.-]+\/[\w.-]+$/.test(repository) || !defaultBranch ||
-      !Number.isSafeInteger(observedAt) || !Array.isArray(rawMergedNodes) || rawMergedNodes.length>20) return
+      !Number.isSafeInteger(observedAt) || !Array.isArray(rawMergedNodes) || rawMergedNodes.length>goalHistoryLimit) return
   const repo=repository.toLowerCase()
   const current=linked(rawOpenPr,repo,defaultBranch)
   if (!current) return

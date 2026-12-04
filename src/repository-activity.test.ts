@@ -45,6 +45,8 @@ test('uses one host-pinned read with independent PR feeds and literal observatio
     assert.equal(args[5].match(/subIssues\(first:12\)/g)?.length, 2)
     assert.ok(args[5].includes('issueDependenciesSummary { blockedBy }'))
     assert.ok(args[5].includes('states:[OPEN]') && args[5].includes('states:[MERGED]'))
+    assert.match(args[5],/merged:pullRequests\(first:20,[^)]*\)\s*\{\s*nodes \{ \.\.\.activityPull \}/)
+    assert.match(args[5],/goalHistory:pullRequests\(first:60,[^)]*\)\s*\{\s*nodes \{ number baseRefName mergedAt/)
     assert.ok(args[5].includes('headRefName headRepository { nameWithOwner }'))
     assert.ok(!/mutation|labels:\s*\[/i.test(args[5]))
     return JSON.stringify({data: {repository: {...repo,
@@ -60,6 +62,39 @@ test('uses one host-pinned read with independent PR feeds and literal observatio
     review: 'REVIEW_REQUIRED', checks: 'SUCCESS', issues: [7], url: 'https://github.com/team/repo/pull/12', overlaps: [], pathsPartial: false})
   assert.equal(activity.pulls[1].merged, true)
   assert.equal(activity.pulls[1].base, 'release')
+})
+
+test('clean successful checks with skips can use history beyond the rendered PR window',async()=>{
+  const now=Date.now(), at=(minutesAgo:number)=>new Date(now-minutesAgo*60_000).toISOString()
+  const source={nameWithOwner:'team/repo'}, one=(node:unknown)=>({nodes:[node],totalCount:1})
+  const sample=(number:number,merged:boolean)=>{
+    const opened=merged ? 1000 : 15, closed=merged ? at(opened-60) : null
+    return {number,repository:source,baseRefName:'main',state:merged ? 'MERGED':'OPEN',
+      isCrossRepository:false,createdAt:at(opened),mergedAt:closed,
+      goalIssue:one({number:number+100,repository:source,state:merged ? 'CLOSED':'OPEN',stateReason:merged ? 'COMPLETED':null,
+        createdAt:at(opened+90),closedAt:closed,subIssuesSummary:{total:0},issueDependenciesSummary:{blockedBy:0},
+        closing:one({number,repository:source}),changes:{pageInfo:{hasPreviousPage:false},nodes:merged ?
+          [{__typename:'ClosedEvent',closer:{__typename:'PullRequest',number,repository:source}}]:[]}})}
+  }
+  const skipped={...successful,conclusion:'SKIPPED'}
+  const current={...pull,...sample(12,false),headRefName:'feature',headRepository:source,updatedAt:at(1),
+    closingIssuesReferences:page([{number:112,repository:source}]),mergeStateStatus:'CLEAN',mergeable:'MERGEABLE',
+    reviewDecision:null,commits:commit(head,[successful,skipped])}
+  const history=[...Array(20).fill(null),...Array.from({length:3},(_,i)=>sample(i+20,true))]
+  const run=(overrides:Record<string,unknown>,rows:unknown[]=history)=>read({open:page([{...current,...overrides}]),goalHistory:{nodes:rows}})
+  const result=await run({})
+  assert.equal(result.pulls.length,1)
+  assert.equal(result.pulls[0].goalForecast?.samples,3)
+  assert.equal(result.pulls[0].checks,'SOME_SKIPPED')
+  assert.equal((await run({},history.slice(0,20))).pulls[0].goalForecast,undefined)
+  assert.equal((await run({},[...history,...Array(38).fill(null)])).pulls[0].goalForecast,undefined)
+  for (const hold of [{mergeable:'UNKNOWN'},{baseRefName:'stacked'},{mergeStateStatus:'BLOCKED'},
+    {commits:commit(head,[skipped])},{commits:commit(head,[successful,skipped],true)},
+    {commits:commit(head,[successful,skipped,{...successful,conclusion:'NEUTRAL'}])},
+    {commits:commit(head,[successful,skipped,{...successful,conclusion:'FAILURE'}])},
+    {commits:commit('b'.repeat(40),[successful,skipped])}]) {
+    assert.equal((await run(hold)).pulls[0].goalForecast,undefined)
+  }
 })
 
 test('only an unambiguous same-repository open head can identify a branch issue',async()=>{

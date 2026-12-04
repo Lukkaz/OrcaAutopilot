@@ -1,4 +1,4 @@
-import { pullGoalFields, pullGoalForecast } from './pull-goal.ts'
+import { goalHistoryLimit, pullGoalFields, pullGoalForecast } from './pull-goal.ts'
 import { sourceTime } from './activity-time.ts'
 import { Buffer } from 'node:buffer'
 import type { GhRunner } from './github'
@@ -83,7 +83,10 @@ const query = `query RepositoryActivity($owner:String!, $name:String!) {
       } pageInfo { hasNextPage }
     }
     merged:pullRequests(first:${mergedLimit}, states:[MERGED], orderBy:{field:UPDATED_AT,direction:DESC}) {
-      nodes { ...activityPull ${pullGoalFields} } pageInfo { hasNextPage }
+      nodes { ...activityPull } pageInfo { hasNextPage }
+    }
+    goalHistory:pullRequests(first:${goalHistoryLimit}, states:[MERGED], orderBy:{field:UPDATED_AT,direction:DESC}) {
+      nodes { number baseRefName mergedAt ${pullGoalFields} }
     }
   }
 }
@@ -251,7 +254,7 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
     if (!Array.isArray(record(repo[group]).nodes)) (result.unavailableGroups ??= []).push(group)
   }
 
-  const verifiedChecks=new Set<Node>()
+  const verifiedGoalChecks=new Set<Node>()
   function summarizeChecks(node: Node) {
     const commits = record(node.commits).nodes
     const commit = record(Array.isArray(commits) && commits.length === 1 && record(commits[0]).commit)
@@ -265,7 +268,6 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
     for (const row of rows) counts[checkState(row)]++
     incomplete ||= counts.unknown > 0
     if (incomplete) result.partial = true
-    else if (rows.length) verifiedChecks.add(node)
     const notes = (['failed','pending','skipped','neutral'] as const)
       .filter(kind => counts[kind]).map(kind => counts[kind] + ' ' + kind)
     if (incomplete) notes.push('Incomplete check details')
@@ -275,6 +277,10 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
     else if (!incomplete && rollup.state === 'SUCCESS' && counts.skipped) checks = counts.skipped === rows.length ? 'SKIPPED' : 'SOME_SKIPPED'
     else if (!incomplete && rollup.state === 'SUCCESS' && counts.neutral) checks = 'NEUTRAL'
     else if (!incomplete && rollup.state === 'SUCCESS' && counts.passed) checks = 'SUCCESS'
+    if (!incomplete && rows.length && (checks==='SUCCESS' || checks==='PENDING' ||
+        (checks==='SOME_SKIPPED' && counts.passed>0 && !counts.neutral && node.mergeStateStatus==='CLEAN'))) {
+      verifiedGoalChecks.add(node)
+    }
     return notes.length ? {checks, checkNote: notes.join(', ')} : {checks}
   }
 
@@ -459,7 +465,7 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
     matches.push(pr)
     heads.set(pr.headRefName,matches)
   }
-  const mergedHistory=record(repo.merged).nodes
+  const mergedHistory=record(repo.goalHistory).nodes
   for (const [name,matches] of heads) {
     for (const raw of matches) {
       const pr=result.pulls.find(p=>p.number===raw.number)
@@ -472,13 +478,12 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
       pr.branchIssue=pr.issues[0]
       const eligible=base===pr.base && raw.mergeable==='MERGEABLE' &&
         ['CLEAN','DRAFT','UNSTABLE'].includes(String(raw.mergeStateStatus)) &&
-        ['NONE','APPROVED','COMMENTED'].includes(pr.review) && ['SUCCESS','PENDING'].includes(pr.checks) &&
-        !pr.checkNote?.includes('Incomplete') && !pr.baseStatus && verifiedChecks.has(raw)
+        ['NONE','APPROVED','COMMENTED'].includes(pr.review) && !pr.baseStatus && verifiedGoalChecks.has(raw)
       if (eligible) pr.goalEligible=true
       const goalNodes=record(raw.goalIssue).nodes
       if (Array.isArray(mergedHistory) && eligible && Array.isArray(goalNodes) &&
           goalNodes.length===1 && record(goalNodes[0]).number===pr.branchIssue) {
-        const forecast=pullGoalForecast(repository,pr.base,raw,mergedHistory.slice(0,mergedLimit),result.observedAt,eligible)
+        const forecast=pullGoalForecast(repository,pr.base,raw,mergedHistory,result.observedAt,eligible)
         if (forecast) pr.goalForecast=forecast
       }
     }
