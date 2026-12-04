@@ -28,7 +28,7 @@ import type { PipelineRun } from './pipeline'
 import { engineFor } from './engine'
 import { prepareDesignation, designate } from './designate'
 import { readConfig } from './config'
-import { command, dependencies, githubRead, verifyDesignation } from './policy'
+import { activityQuery, command, dependencies, githubRead, verifyDesignation } from './policy'
 
 const KEY = 'dashboard.v1'
 
@@ -188,7 +188,7 @@ const defaults: Adapters = {
       throw new Error('Presence requires the registered checkout root.')
     return githubOrigin(await command('git',['-C',path,'remote','get-url','--all','origin']))
   },
-  observationIdentity: repo=>readObservationIdentity(repo,args=>command('gh',args)),
+  observationIdentity: repo=>readObservationIdentity(repo,activityQuery),
   async presenceIdentity(repo) {
     const [owner,name] = repo.split('/')
     const query = 'query($owner:String!,$name:String!){viewer{id} repository(owner:$owner,name:$name){id nameWithOwner visibility viewerPermission isArchived defaultBranchRef{name}}}'

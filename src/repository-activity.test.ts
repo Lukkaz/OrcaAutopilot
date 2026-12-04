@@ -45,7 +45,7 @@ test('uses one host-pinned read with independent PR feeds and literal observatio
     assert.equal(args[5].match(/subIssues\(first:12\)/g)?.length, 2)
     assert.ok(args[5].includes('issueDependenciesSummary { blockedBy }'))
     assert.ok(args[5].includes('states:[OPEN]') && args[5].includes('states:[MERGED]'))
-    assert.match(args[5],/merged:pullRequests\(first:20,[^)]*\)\s*\{\s*nodes \{ \.\.\.activityPull \}/)
+    assert.match(args[5],/merged:pullRequests\(first:20,[^)]*\)\s*\{\s*totalCount edges \{ cursor \} nodes \{ \.\.\.activityPull \}/)
     assert.match(args[5],/goalHistory:pullRequests\(first:60,[^)]*\)\s*\{\s*nodes \{ number baseRefName mergedAt/)
     assert.ok(args[5].includes('headRefName headRepository { nameWithOwner }'))
     assert.ok(!/mutation|labels:\s*\[/i.test(args[5]))
