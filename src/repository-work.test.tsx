@@ -64,6 +64,47 @@ test('returning from Tasks restores a late issue and Previous items loads a miss
   await v.unmount()
 })
 
+test('a verified total survives a missing cursor and paging ends on actual rows',async()=>{
+  for (const nullCursor of [false,true]) {
+    const {app,draw}=projectIssues()
+    app.openIssueTotal=94
+    if (nullCursor) app.issuePage={...app.issuePage!,after:null}
+    else delete app.issuePage
+    app.issuePageUnavailable=true
+    const v=await mount(draw)
+    await v.select(filter,'issues')
+    assert.ok(v.find({type:'Tab',label:'Issues 94'}))
+    for (let i=1;i<8;i++) await v.press({text:'Next items'})
+    assert.ok(v.find({text:'8 / 8'}))
+    assert.ok(v.find({text:'Issues, results 36 to 40 of 94'}))
+    assert.ok(v.find({text:'Loaded 40 of 94 open issues. Refresh the project to load more.'}))
+    assert.ok(v.find({text:'Next items'})?.props.disabled)
+    assert.equal(v.findAll({type:'ListItem'}).length,5)
+    await v.unmount()
+  }
+})
+
+test('an unknown GitHub total is never replaced by the loaded count or by zero',async()=>{
+  const {app,draw}=projectIssues()
+  delete app.issuePage
+  app.issuePageUnavailable=true
+  app.issues=app.issues.slice(0,2)
+  const v=await mount(draw)
+  await v.select(filter,'issues')
+  assert.ok(v.find({type:'Tab',label:'Issues'}))
+  assert.ok(v.find({text:'Issues, results 1 to 2'}))
+  assert.ok(v.find({text:/open-issue total is unavailable/}))
+  app.issues=[]
+  await v.rerender()
+  assert.ok(v.find({type:'Tab',label:'Issues'}))
+  assert.equal(v.find({text:'No open issues to show.'}),null)
+  app.openIssueTotal=0
+  await v.rerender()
+  assert.ok(v.find({type:'Tab',label:'Issues 0'}))
+  assert.ok(v.find({text:'No open issues to show.'}))
+  await v.unmount()
+})
+
 test('a late page response cannot switch the reader back from another tab',async()=>{
   const {app,window,draw}=projectIssues()
   app.issues=app.issues.slice(0,5)

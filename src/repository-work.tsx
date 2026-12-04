@@ -324,8 +324,17 @@ async function loadIssueSlice(projectId:string,activity:RepositoryActivity,next:
 
 export function repositoryWork(work:RepositoryWork, projectId?:string|null) {
   const {sources,unavailable,loading,open,issues,merged}=work
-  const activity=projectId && sources.length===1 && sources[0].activity.issuePage ? sources[0].activity : undefined
+  const selected=projectId && sources.length===1 ? sources[0].activity : undefined
+  const reported=selected?.issuePage
+  const exactIssueTotal=[selected?.openIssueTotal,reported?.total].find((n):n is number=>
+    typeof n==='number' && Number.isSafeInteger(n) && n>=issues.length)
+  const canPage=reported && reported.total===exactIssueTotal && !!reported.repositoryId && !!reported.viewerId &&
+    (reported.total===issues.length ? reported.after===null : typeof reported.after==='string' && !!reported.after)
+  const activity=canPage ? selected : undefined
   const info=activity?.issuePage
+  const incompleteIssues=!!selected && !canPage && (exactIssueTotal!==undefined
+    ? exactIssueTotal>issues.length : selected.issuePageUnavailable || !!reported)
+  const shownIssueTotal=exactIssueTotal ?? (incompleteIssues ? undefined : issues.length)
   const last=read(issueBrowser)
   const saved=projectId && activity && last?.key===issueSourceKey(projectId,activity) ? last : null
   const chunks:IssueChunk[]=activity && info ? [saved?.first ?? firstWindow(activity),...(saved?.chunks ?? [])] : []
@@ -357,6 +366,12 @@ export function repositoryWork(work:RepositoryWork, projectId?:string|null) {
   }
   const start=current*pageSize
   const many=sources.length>1
+  const countFor=(g:typeof group)=>g.key==='issues' ? shownIssueTotal : g.count
+  function tabLabel(g:typeof group) {
+    const count=countFor(g)
+    const known=sources.length>0 && (!missing.has(g.key) || (g.key==='issues' && exactIssueTotal!==undefined))
+    return known && count!==undefined ? g.name+' '+count : g.name
+  }
   const issueItems=group.key==='issues' && activity && info ? Array.from({length:Math.min(pageSize,issueCount-start)},(_,i)=>{
     const found=issueAt(chunks,start+i)
     if (!found) return null
@@ -368,10 +383,10 @@ export function repositoryWork(work:RepositoryWork, projectId?:string|null) {
   return <Stack gap="sm">
       <Row justify="center">
         <Tabs label="Repository work" value={group.key} onChange={value=>changePage(0,value)}>
-          {groups.map(g=><Tab key={g.key} value={g.key} label={sources.length && !missing.has(g.key) ? g.name+' '+(g.key==='issues' && info ? info.total : g.count) : g.name}>
+          {groups.map(g=><Tab key={g.key} value={g.key} label={tabLabel(g)}>
             {/* Screen readers encounter the selected page range before the full-width list. */}
             {g.key===group.key && g.count>0 && <Box width={0} height={0}><Text truncate>
-              {g.name+', results '+(start+1)+' to '+Math.min(start+pageSize,g.count)+' of '+g.count}
+              {g.name+', results '+(start+1)+' to '+Math.min(start+pageSize,g.count)+(countFor(g)!==undefined?' of '+countFor(g):'')}
             </Text></Box>}
           </Tab>)}
         </Tabs>
@@ -382,11 +397,14 @@ export function repositoryWork(work:RepositoryWork, projectId?:string|null) {
       {unavailable?.includes('Install GitHub CLI') && <Link href="https://cli.github.com/">Install GitHub CLI</Link>}
       {unavailable?.includes('Install Git on') && <Link href="https://git-scm.com/downloads">Install Git</Link>}
       {!loading && !unavailable && missing.has(group.key) && <Text muted size="sm">{group.missing}</Text>}
-      {!group.count && !loading && !unavailable && !missing.has(group.key) && <Text muted size="sm">{sources.length ? group.empty : 'Repository activity unavailable.'}</Text>}
+      {!group.count && !loading && !unavailable && !missing.has(group.key) && !(group.key==='issues' && incompleteIssues) && <Text muted size="sm">{sources.length ? group.empty : 'Repository activity unavailable.'}</Text>}
       {group.count>0 && <List label={group.name+' results'}>
         {group.key==='issues' ? (issueItems ?? issues.slice(start,start+pageSize).map(row=>issueRow(row,many,projectId))) :
           (group.key==='merged'?merged:open).slice(start,start+pageSize).map(row=>pullRow(row,many,group.key,projectId))}
       </List>}
+      {group.key==='issues' && incompleteIssues && current+1===pages && !unavailable && !missing.has('issues') && <Text muted size="xs">{shownIssueTotal===undefined
+          ? 'GitHub’s open-issue total is unavailable. Refresh the project to try again.'
+          : 'Loaded '+issues.length+' of '+shownIssueTotal+' open issues. Refresh the project to load more.'}</Text>}
       {group.key==='issues' && saved?.error && <Text size="xs" tone="warning">{saved.error}</Text>}
       {pages>1 && <Row justify="between" align="center">
         <Button size="xs" variant="ghost" disabled={!current || (group.key==='issues' && saved?.pending)} onPress={()=>changePage(current-1,group.key)}>Previous items</Button>
