@@ -784,7 +784,7 @@ function selectedPresence() {
 
 function presenceButton() {
   const presence=selectedPresence()
-  if (!presence) return null
+  if (!presence || (!presence.enabled && presence.publicDecision?.pending)) return null
   const key=scope(presence.target)
   const expanded=read(sharingPrompt)===key
   return <Button variant="ghost" size="xs" onPress={()=>set(sharingPrompt,expanded ? null : key)}>
@@ -795,14 +795,18 @@ function presenceDisclosure() {
   const presence=selectedPresence()
   if (!presence) return null
   const key=scope(presence.target)
-  const expanded=read(sharingPrompt)===key
+  const decision=presence.publicDecision
+  const askPublic=!presence.enabled && decision?.pending===true
+  const expanded=askPublic || read(sharingPrompt)===key
   const name=freshWorkstationName()
   const selection=binding
   const repository=presence.target
   const pending=read(busy) || read(stopping)
   const current=()=>{
     const latest=selectedPresence()
-    return binding===selection && !read(drawer) && read(sharingPrompt)===key && latest && scope(latest.target)===key &&
+    return binding===selection && !read(drawer) && latest && scope(latest.target)===key &&
+      latest.enabled===presence.enabled && decision?.account===latest.publicDecision?.account &&
+      (askPublic ? latest.publicDecision?.pending===true : read(sharingPrompt)===key) &&
       operatorPanel && !operatorPanel.signal.aborted && read(operatorPanel.visible)
   }
   async function submit(enabled:boolean) {
@@ -812,6 +816,7 @@ function presenceDisclosure() {
     set(error,'')
     try {
       const result=await plugin.request('dashboard.action',{type:'setPresence',repository,enabled,
+        ...(decision && (enabled || askPublic) ? {publicAccount:decision.account} : {}),
         ...(enabled ? {shareName:name,shareBranches:true} : {})})
       if (version===panelVersion && current()) {
         receive(result)
@@ -828,12 +833,14 @@ function presenceDisclosure() {
     {presence.enabled && <Text size="xs" muted>{presence.status==='unavailable' ? 'Workstation publishing failed. Retrying.' :
       presence.status==='waiting' ? 'Waiting for the first workstation heartbeat.' : 'Publishing workstation presence.'}</Text>}
     {expanded && <Stack gap="xs">
+      {decision && <Text size="sm">{presence.target.fullName+' is public. Anyone can read shared workstation activity.'}</Text>}
       <Text size="sm">{'Sharing records your Orca workstation name'+(name ? ' ('+name+')' : '')+
         ', native branch names and agent types, installation ID, assigned-agent count and heartbeat in the Git history of '+presence.target.fullName+'.'}</Text>
       {(!presence.enabled || !presence.shareName || !presence.shareBranches) && (name ?
         <Button size="xs" disabled={pending} onPress={()=>submit(true)}>Confirm workstation sharing</Button> :
         <Text size="xs" muted>Orca workstation name unavailable.</Text>)}
       {presence.enabled && <Button size="xs" disabled={pending} onPress={()=>submit(false)}>Stop sharing presence</Button>}
+      {askPublic && <Button size="xs" variant="ghost" disabled={pending} onPress={()=>submit(false)}>Keep private</Button>}
     </Stack>}
   </Stack>
 }
@@ -843,13 +850,17 @@ function presenceSettings(data:DashboardSnapshot,intent:OperatorIntent) {
   if (!presence || scope(presence.target)!==scope(intent.repository)) return null
   const enabledName=freshWorkstationName()
   const pending=read(busy) || read(stopping)
+  const decision=presence.publicDecision
   return <Stack gap="xs"><Heading level={3}>Workstation presence</Heading>
+    {decision && <Text size="sm">{intent.repository.fullName+' is public. Anyone can read shared workstation activity.'}</Text>}
     <Text muted size="xs">{'Sharing records your Orca workstation name, installation ID, heartbeat and assigned-agent count in the Git history of '+intent.repository.fullName+'.'}</Text>
     {enabledName && !presence.shareName && <Button size="xs" disabled={pending}
-      onPress={()=>confirmOperator(intent,{enabled:true,shareName:enabledName})}>
+      onPress={()=>confirmOperator(intent,{enabled:true,shareName:enabledName,...(decision ? {publicAccount:decision.account} : {})})}>
       {'Share '+enabledName+' with the team'}</Button>}
     {presence.enabled && <Button size="xs" disabled={pending}
       onPress={()=>confirmOperator(intent,{enabled:false})}>Stop sharing presence</Button>}
+    {!presence.enabled && decision?.pending && <Button size="xs" disabled={pending}
+      onPress={()=>confirmOperator(intent,{enabled:false,publicAccount:decision.account})}>Keep private</Button>}
     {!enabledName && !presence.shareName && <Text size="xs" muted>Orca workstation name unavailable.</Text>}
     {presence.enabled && presence.status==='waiting' && <Text muted>Waiting for first presence report</Text>}
     {presence.status==='unavailable' && <Text muted>Presence update unavailable. Retrying.</Text>}

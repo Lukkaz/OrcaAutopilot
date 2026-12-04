@@ -20,3 +20,7 @@ npm run verify
 Verification validates the manifest, runs the tests, renders the panel scenarios, and generates SDK declarations for TypeScript checks. While iterating, run `npm test` for behavior changes or `npm run check` for panel changes. See [testing and packaging](docs/TESTING.md) for the tested tool versions and individual commands.
 
 In your pull request, link the relevant issue, explain what changed, and list the checks you ran. For a live integration, record the tested revision, command or panel action, environment, and observed effect. Label fixture results clearly. Keep generated types, build output, and credentials out of the patch. See [implementation status](docs/IMPLEMENTATION-STATUS.md) for existing live and fixture coverage.
+
+## Publish a release
+
+Raise the stable version in `orca-plugin.json`, update the changelog, and merge the reviewed change into `main`. GitHub Actions runs verification again on the merge commit before publishing its versioned tag, ZIP and SHA-256 checksum. Orca’s community index then picks up the release for eligible catalog installations. [Release workflow](.github/workflows/release.yml) · [Install and update](docs/TEAM-SETUP.md#install-on-each-machine)

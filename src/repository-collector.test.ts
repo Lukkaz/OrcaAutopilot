@@ -34,7 +34,7 @@ async function setup(temp:string) {
     baseRefName:'main',headRefOid:tip,isCrossRepository:false,author:{id:'user'},headRepository:{id:'repo'},
     baseRepository:{id:'repo'},mergeCommit:{oid:base},commits:{nodes:[{commit:{oid:tip}}]},timelineItems}
   const input:RepositoryCollectionInput={projectId:'project',nodeId:'repo',viewerId:'user',path:root,repository:'example/repo',enabledAt:Date.parse(timestamp)-1000}
-  const state={enabled:true,user:'user',protected:false,rules:[] as unknown[],rulesDenied:false,listed:[] as unknown[],classic:[] as string[],openBase:0,
+  const state={enabled:true,user:'user',permission:'WRITE',protected:false,rules:[] as unknown[],rulesDenied:false,listed:[] as unknown[],classic:[] as string[],openBase:0,
     openHead:0,partial:false,more:false,reused:false,compare:'identical',onProof:()=>{},beforePush:()=>{},beforeTxn:()=>{},proofs:0,queries:0}
   const gh=async(args:string[])=>{
     state.queries++
@@ -50,7 +50,7 @@ async function setup(temp:string) {
     const remoteTip=ref(remote)
     const source=remoteTip?{name:branch,prefix:'refs/heads/',target:{oid:remoteTip},branchProtectionRule:state.protected?{id:'rule'}:null,
       refUpdateRule:null,associatedPullRequests:{totalCount:state.openHead}}:null
-    const repository={id:'repo',nameWithOwner:input.repository,isFork:false,isArchived:false,defaultBranchRef:{name:'main',target:{oid:base}},
+    const repository={id:'repo',nameWithOwner:input.repository,isFork:false,isArchived:false,viewerPermission:state.permission,defaultBranchRef:{name:'main',target:{oid:base}},
       pullRequests:{nodes:[{...pr,headRef:source}],pageInfo:{hasNextPage:state.more,endCursor:'next'}},pullRequest:pr,ref:source,
       asBase:{totalCount:state.openBase},history:{nodes:[{id:'PR'}],totalCount:state.reused?2:1},
       branchProtectionRules:{nodes:state.classic.map(pattern=>({pattern})),pageInfo:{hasNextPage:false}}}
@@ -159,6 +159,17 @@ test('another author keeps their remote and local branches',()=>fixture(async f=
   assert.equal(f.ref(f.remote),f.tip)
 }))
 
+test('an older first list page cannot authorize a mutation after write access changes',()=>fixture(async f=>{
+  const firstPage=await f.gh(['api','--hostname','github.com','graphql','query ListMerged'])
+  f.state.permission='READ'
+  const result=await collectMergedBranches(f.input,{firstPage,gh:f.gh,git:f.git,
+    isEnabled:()=>true,branchInUse:async()=>false})
+  assert.equal(result.scanned,1)
+  assert.equal(result.remoteDeleted+result.localDeleted,0)
+  assert.equal(f.ref(f.remote),f.tip)
+  assert.equal(f.ref(f.root),f.tip)
+}))
+
 test('preserves occupied and dirty linked worktrees and locks their observed HEADs',()=>fixture(async(f,temp)=>{
   const linked=join(temp,'linked')
   run(f.root,['worktree','add','-q',linked,f.branch])
@@ -226,7 +237,7 @@ test('rejects multiple origin URLs, push redirection, subdirectories and an old 
 test('rechecks PR state, dependency PRs, identity and liveness after selection',()=>fixture(async f=>{
   for (const change of [
     ()=>{f.pr.state='OPEN'},()=>{f.state.openHead=1},()=>{f.state.openBase=1},()=>{f.state.user='other'},
-    ()=>{f.state.enabled=false},()=>{f.state.protected=true},()=>{f.state.reused=true},
+    ()=>{f.state.enabled=false},()=>{f.state.permission='READ'},()=>{f.state.protected=true},()=>{f.state.reused=true},
     ()=>{f.pr.commits.nodes[0].commit.oid=f.base},()=>{f.pr.timelineItems.nodes.push({__typename:'HeadRefRestoredEvent'})},
     ()=>{f.pr.timelineItems.pageInfo.hasPreviousPage=true},()=>{f.pr.timelineItems.pageInfo.hasNextPage=true},
     ()=>{run(f.root,['remote','set-url','origin','https://github.com/example/other.git'])}
@@ -237,7 +248,7 @@ test('rechecks PR state, dependency PRs, identity and liveness after selection',
     assert.equal(result.localDeleted+result.remoteDeleted,0)
     assert.equal(f.ref(f.remote),f.tip)
     assert.equal(f.ref(f.root),f.tip)
-    Object.assign(f.state,{enabled:true,user:'user',openHead:0,openBase:0,protected:false,reused:false})
+    Object.assign(f.state,{enabled:true,user:'user',permission:'WRITE',openHead:0,openBase:0,protected:false,reused:false})
     Object.assign(f.pr,{state:'MERGED',commits:{nodes:[{commit:{oid:f.tip}}]},timelineItems:{totalCount:3,nodes:[],pageInfo:{hasNextPage:false,hasPreviousPage:false}}})
   }
 }))

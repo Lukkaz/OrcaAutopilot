@@ -19,7 +19,7 @@ function freshSnapshot():DashboardSnapshot {
     presence:{target,enabled:false,status:'waiting',rows:[]}}
 }
 
-function fixture(localIndex:number, action?:(input:DashboardAction)=>DashboardSnapshot) {
+function fixture(localIndex:number, action?:(input:DashboardAction)=>DashboardSnapshot, snapshot=freshSnapshot) {
   const local=machines[localIndex],remote=machines[1-localIndex]
   const now=Date.now()
   // The passive overview, not the coordinator snapshot, supplies the identities and remote work.
@@ -36,7 +36,7 @@ function fixture(localIndex:number, action?:(input:DashboardAction)=>DashboardSn
       title:null,local:true,provider:local.provider,state:'working',terminalId:'terminal'}]}
   const actions:DashboardAction[]=[]
   const host=mockHost({requests:{
-    'operator.selection':()=>null,'dashboard.inventory':()=>inventory,'dashboard.get':freshSnapshot,
+    'operator.selection':()=>null,'dashboard.inventory':()=>inventory,'dashboard.get':snapshot,
     'dashboard.overview':()=>({observedAt:now,partial:false,projects:[shared]}),
     'dashboard.repositoryActivity':()=>({repository:target.fullName,base:'main',observedAt:now,pulls:[],issues:[],partial:false}),
     'dashboard.action':input=>{actions.push(input);if (!action) throw new Error('Unexpected action');return action(input)}
@@ -115,6 +115,37 @@ test('changing the verified node, origin or project invalidates inline sharing c
       assert.equal(view.find(confirm),null)
     }
     assert.deepEqual(actions,[])
+  } finally {await view.unmount()}
+})
+
+test('a public workstation decision is explicit, stays private after decline and can be changed later',async()=>{
+  const data=freshSnapshot()
+  const account='viewer-a'
+  data.presence!.publicDecision={account,pending:true}
+  const {host,actions}=fixture(0,input=>{
+    if (input.type!=='setPresence') throw Error('Unexpected action')
+    data.presence={...data.presence!,publicDecision:{account,pending:false},enabled:input.enabled,shareName:input.enabled}
+    return {...data,revision:++data.revision}
+  },()=>data)
+  const view=await mount(panel,{host})
+  try {
+    await view.select(picker,'project:'+project.id)
+    const decline={type:'Button' as const,text:'Keep private'}
+    assert.ok(view.find({text:/example\/studio is public/}))
+    assert.deepEqual(actions,[])
+    await view.press(decline)
+    assert.deepEqual(actions[0],{type:'setPresence',repository:target,enabled:false,publicAccount:account})
+    await view.select(picker,'all')
+    await view.select(picker,'project:'+project.id)
+    assert.equal(view.find(decline),null)
+    await view.press(share)
+    await view.press(confirm)
+    assert.deepEqual(actions[1],{type:'setPresence',repository:target,enabled:true,shareName:machines[0].name,
+      shareBranches:true,publicAccount:account})
+    await view.press({text:'Manage sharing'})
+    await view.press({text:'Stop sharing presence'})
+    assert.deepEqual(actions[2],{type:'setPresence',repository:target,enabled:false})
+    assert.deepEqual(view.errors,[])
   } finally {await view.unmount()}
 })
 

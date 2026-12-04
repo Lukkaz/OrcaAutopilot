@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.19
+
+- Branch progress uses the same pager as the live task pipeline. A percentage represents work remaining and a completion ETA appears beneath the bar when whole-task evidence supports it.
+- Writable private and internal repositories share workstation activity by default. Public repositories ask once per account. Developers can stop sharing from the project dashboard.
+- Dashboard refresh follows demand. Idle repositories and throttled GitHub reads back off, while operator actions keep their live ownership checks.
+- Verified stable version bumps on `main` publish a GitHub release for Orca’s community catalog.
+
 ## 0.1.18
 
 - The Issues tab shows GitHub’s open-issue total. Use the five-item pager to browse beyond the first 40 issues.

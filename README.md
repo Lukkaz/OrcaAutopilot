@@ -22,13 +22,13 @@ Installing or updating also starts periodic cleanup for eligible merged branches
 
 Choose **All** for currently active branches or select a project for individual assignments. Autopilot calculates remaining effort from the agent’s reported work units and forecasts its finish from recent progress. A directly launched agent can show the fraction of sub-issues closed on its linked GitHub issue. **Issue ETA** uses the pace of recent closures when they are consistent. **Turn ETA** uses earlier turns to estimate when the current agent turn will end. A waiting agent keeps its recent measurement on the project page with its ETA paused.
 
-To see both developers, open the same project on each computer and choose **Share workstation** in **Connected development team**. Each person confirms their own workstation. GitHub activity and shared workstation reports are readable before scheduler setup. [Team setup](docs/TEAM-SETUP.md)
+Open the same repository on both computers. Autopilot automatically shares the workstation name and active branches in writable private and internal repositories registered in Orca. For a public repository, each developer chooses whether to share. **Manage sharing** lets you stop future reports for a repository. [Team setup](docs/TEAM-SETUP.md)
 
 The pipeline below combines issues and PRs from visible local GitHub projects, newest update first. Expand a row to open its linked local agent, view it on GitHub or find it in Orca Tasks. On Windows with Orca 1.4.287, the Tasks button can open the exact issue or PR. Select a project for its active branches, contributors, checks and reviews.
 
 | In the sidebar | What it tells you |
 | --- | --- |
-| **Connected development team** | See which workstation is implementing or reviewing each issue, the agent doing the work, and its latest estimate. Teammates can opt in to share workstation activity. |
+| **Connected development team** | See the workstation, active branch and agent doing the work. |
 | **Live task pipeline** | See the current head’s checks and human reviews, including skipped jobs. A PR can pass its checks and still conflict with the target branch. |
 | **Shared files** | Follow links between open PRs touching the same files on the same base branch. This includes PRs created outside Orca. |
 | **Agent progress** | See the reported work remaining, completed sub-issues, or a labeled native-turn forecast. An ETA pauses when the agent needs input. |

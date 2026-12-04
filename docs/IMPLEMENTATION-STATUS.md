@@ -1,5 +1,20 @@
 # Implementation status
 
+## 0.1.19 refresh and distribution checks
+
+On Windows with Orca 1.4.287, installing the newer 0.1.18 listing with `orca plugin install lukkaz.autopilot --catalog community` migrated an existing 0.1.17 Git install. An independent `orca plugin list --json` read returned `running`, source kind `marketplace`, commit `857c494`, and no pending permission review. A local fingerprint of the three saved sharing preferences was identical before and after migration.
+
+Simulated GitHub traffic during a one-hour cleanup workload with a worker restart, comparing `857c494` to `542b948` on Windows with real temporary Git repositories:
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| Twelve idle projects | 240 | 36 |
+| Protected merged branch | 48 | 9 |
+| Failed merge-list reads | 20 | 4 |
+| GitHub throttling | 112 | 4 |
+
+Engine adapter calls at 0, 30 and 60 seconds fell from 24 to 15 for pending CI and from 20 to 13 for pending review on `2f0a1b4`. Idle intake stayed at six. These counts measure controlled workloads. The plugin also rechecks identity and occupancy when an operation may change a repository.
+
 ## 0.1.18 project activity and issue browsing
 
 On December 4, 2026, an authenticated read of the affected repository returned 94 open issues. The 0.1.17 project tab displayed the size of its first 40-item response. On Windows with Orca 1.4.287, an SDK-mounted project tab used live GitHub responses and traversed all 19 pages. Its 94 distinct issue numbers matched an independent `gh issue list --state open --limit 500 --json number` read. The three responses held 40, 40 and 14 issues, and the last page disabled **Next items**.

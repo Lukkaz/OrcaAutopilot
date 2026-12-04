@@ -32,7 +32,7 @@ async function desktop(viewer:string) {
     if (args[0]==='repo') return JSON.stringify({nameWithOwner:repo,defaultBranchRef:{name:'main'},viewerPermission:'WRITE',hasIssuesEnabled:true})
     if (api==='user') return JSON.stringify({login:account})
     if (query) {
-      const repository={id,nameWithOwner:repo,viewerPermission:'WRITE',defaultBranchRef:{name:'main',target:{oid:sha}},
+      const repository={id,nameWithOwner:repo,visibility:'PRIVATE',isArchived:false,viewerPermission:'WRITE',defaultBranchRef:{name:'main',target:{oid:sha}},
         updatedAt:'2026-12-01T00:00:00Z',issues:{totalCount:0,nodes:[]},pullRequests:{totalCount:Number(openPull),nodes:[]},
         coordination:null,stations:stationHead ? {target:{oid:stationHead}} : null,ref:null}
       if (query.includes('query RepositoryActivity')) {
@@ -81,7 +81,7 @@ async function desktop(viewer:string) {
     presenceIdentity:async repo=>{
       const reply=JSON.parse(await gh(['api','--hostname','github.com','graphql','-f','query=query($owner:String!,$name:String!){viewer{id} repository(owner:$owner,name:$name){id nameWithOwner}}',
         '-f','owner=team','-f','name='+repo.split('/')[1]]))
-      return {account:reply.data.viewer.id,nodeId:reply.data.repository.id}
+      return {account:reply.data.viewer.id,nodeId:reply.data.repository.id,writable:true,visibility:'PRIVATE'}
     },
     presence:(id,own,viewerId)=>syncPresence(gh,id,own,viewerId),cliAgents:async()=>['codex'],
     identity:async repo=>{requests.push('repository:'+repo);return 'R'+repo.split('/')[1]},

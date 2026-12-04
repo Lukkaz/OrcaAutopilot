@@ -1,8 +1,8 @@
 # Workstation presence
 
-The selected project shows the real local workstation name returned by Orca. A teammate appears as **Connected** when their installation has explicitly shared its Orca name in the same repository and its last heartbeat is less than 30 minutes old. Old anonymous installations and expired reports do not appear in the connected team. An open PR or a held issue claim alone establishes no workstation presence.
+The selected project shows the local workstation name returned by Orca. A teammate appears as **Connected** when their installation shares its Orca name in the same repository and its last heartbeat is less than 30 minutes old.
 
-To share, open the project and choose **Share workstation** in the team section. Each developer confirms the displayed name and destination repository. A developer with repository read access can observe peers before scheduler onboarding. New branch sharing records branch names and agent types alongside the workstation report. An earlier consent to share a name or count alone retains its original scope. GitHub attributes the commits to the publishing account.
+Autopilot enables sharing by default on writable private and internal GitHub repositories registered locally in Orca. For public repositories it asks once for each repository and account. Choose **Keep private** to decline and **Share workstation** to change that decision later. The workstation report includes the name, branch names and agent types. GitHub attributes the commits to the publishing account. A developer with read access can observe peers before scheduler onboarding.
 
 The worker normally publishes a heartbeat every ten minutes. **Stop sharing presence** stops future heartbeats. Viewers expire the last report after 30 minutes. Previous reports remain in Git history.
 

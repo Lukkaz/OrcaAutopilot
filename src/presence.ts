@@ -87,8 +87,10 @@ function samples(blob: PresenceBlob, legacy: boolean): Station[] {
   return result
 }
 
+export type PresencePublication = { repository:string; allowPublic:boolean; checkCheckout:()=>Promise<void> }
+
 export async function syncPresence(gh: GhRunner, repositoryId: string, own?: ReportedStation, expectedViewerId?:string,
-  {requireCompleteRead = false}: {requireCompleteRead?:boolean} = {}) {
+  {requireCompleteRead = false,publication}: {requireCompleteRead?:boolean; publication?:PresencePublication} = {}) {
   const name=own?.name
   if (own) {
     const {name:reportedName,branches,branchesPartial,...anonymous}=own
@@ -104,13 +106,17 @@ export async function syncPresence(gh: GhRunner, repositoryId: string, own?: Rep
     return result.data
   }
   async function lookup() {
-    const {viewer,node} = await query('query($repo:ID!,$ref:String!){viewer{id} node(id:$repo){... on Repository{id viewerPermission defaultBranchRef{name target{oid}} ref(qualifiedName:$ref){id target{oid}}}}}', {repo:repositoryId,ref:branch})
+    const {viewer,node} = await query('query($repo:ID!,$ref:String!){viewer{id} node(id:$repo){... on Repository{id nameWithOwner visibility isArchived viewerPermission defaultBranchRef{name target{oid}} ref(qualifiedName:$ref){id target{oid}}}}}', {repo:repositoryId,ref:branch})
     if (node?.id!==repositoryId) throw new Error('Presence repository changed')
     if (expectedViewerId!==undefined && (!expectedViewerId || viewer?.id!==expectedViewerId)) throw new Error('Presence account changed')
+    if (own && (node.isArchived!==false || !['PRIVATE','INTERNAL'].includes(node.visibility) &&
+        !(node.visibility==='PUBLIC' && publication?.allowPublic))) throw new Error('Presence visibility changed')
+    if (publication && node.nameWithOwner?.toLowerCase()!==publication.repository) throw new Error('Presence origin changed')
     if (own && !['ADMIN','MAINTAIN','WRITE'].includes(node.viewerPermission)) throw new Error('Presence write permission unavailable')
     if (!node.defaultBranchRef || 'refs/heads/'+node.defaultBranchRef.name === branch) throw new Error('Presence branch unavailable')
     return node
   }
+  await publication?.checkCheckout()
   const node=await lookup()
   let ref = node.ref
   if (ref === null) {
@@ -223,6 +229,11 @@ export async function syncPresence(gh: GhRunner, repositoryId: string, own?: Rep
       extraFile+=',{path:$branchesPath,contents:$branches}'
     }
     try {
+      if (publication) {
+        await publication.checkCheckout()
+        const fresh=await lookup()
+        if (fresh.ref?.id!==ref.id) throw new Error('Presence ref changed')
+      }
       const written = await query('mutation($ref:ID!,$oid:GitObjectID!,$content:Base64String!,$path:String!'+extraVariables+'){createCommitOnBranch(input:{branch:{id:$ref},expectedHeadOid:$oid,message:{headline:"Update workstation presence [skip ci]"},fileChanges:{additions:[{path:$path,contents:$content}'+extraFile+']}}){commit{oid}}}', variables)
       if (!written.createCommitOnBranch?.commit?.oid) throw new Error('Presence update unconfirmed')
     } catch (error) {

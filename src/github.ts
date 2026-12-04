@@ -79,9 +79,26 @@ export function checksPassed(pr: PullChecks, required: string[]) {
 const ledgerPath = (issue: number) => `claims/${issue}.json`
 const queryHeader = 'query($owner:String!,$name:String!,$ref:String!'
 const lookup = queryHeader + '){repository(owner:$owner,name:$name){defaultBranchRef{name target{oid}} ref(qualifiedName:$ref){target{oid}}}}'
+const lookupOwned = queryHeader + ',$path:String!){repository(owner:$owner,name:$name){defaultBranchRef{name} ref(qualifiedName:$ref){target{oid ... on Commit{file(path:$path){object{... on Blob{text isTruncated}}}}}}}}'
 const read = 'query($owner:String!,$name:String!,$expr:String!){repository(owner:$owner,name:$name){object(expression:$expr){... on Blob{text isTruncated}}}}'
 const write = 'mutation($repo:String!,$branch:String!,$oid:GitObjectID!,$path:String!,$content:Base64String!,$message:String!){createCommitOnBranch(input:{branch:{repositoryNameWithOwner:$repo,branchName:$branch},expectedHeadOid:$oid,message:{headline:$message},fileChanges:{additions:[{path:$path,contents:$content}]}}){commit{oid}}}'
 const writeStage = 'mutation($repo:String!,$branch:String!,$oid:GitObjectID!,$path:String!,$content:Base64String!,$stagePath:String!,$stageContent:Base64String!,$effortPath:String!,$effortContent:Base64String!,$message:String!){createCommitOnBranch(input:{branch:{repositoryNameWithOwner:$repo,branchName:$branch},expectedHeadOid:$oid,message:{headline:$message},fileChanges:{additions:[{path:$path,contents:$content},{path:$stagePath,contents:$stageContent},{path:$effortPath,contents:$effortContent}]}}){commit{oid}}}'
+function coordinationHead(response:{errors?:unknown;data?:{repository?:{defaultBranchRef?:{name:string};ref?:{target?:{oid:string}}}}}):string {
+  const repo=response.data?.repository
+  if (!repo?.defaultBranchRef?.name || repo.defaultBranchRef.name===coordinationBranch) throw new Error('Invalid coordination base')
+  const oid=repo.ref?.target?.oid
+  if (response.errors || !oid || !oidPattern.test(oid)) throw new Error('Coordination head unavailable')
+  return oid
+}
+function datedResponse(raw:string) {
+  const separator = /\r?\n\r?\n/.exec(raw)
+  if (!separator) throw new Error('Missing GitHub response headers')
+  const date = /^date:\s*(.+)$/im.exec(raw.slice(0,separator.index))?.[1]
+  const now = Date.parse(date ?? '')
+  const response = JSON.parse(raw.slice(separator.index + separator[0].length))
+  if (response.errors || !Number.isFinite(now)) throw new Error('Coordination record or server time unavailable')
+  return {response,now}
+}
 function integer(n: unknown): n is number {
   return typeof n === 'number' && Number.isSafeInteger(n) && n > 0
 }
@@ -194,20 +211,13 @@ export class GitHub {
     if (!integer(issue)) throw new Error('Invalid issue number')
     const {owner, name} = this.variables()
     const tip = JSON.parse(await this.graphql(lookup, this.variables()))
-    const base = tip.data?.repository?.defaultBranchRef?.name
-    if (!base || base === coordinationBranch) throw new Error('Invalid coordination base')
-    const oid = tip.data?.repository?.ref?.target?.oid
-    if (tip.errors || !oidPattern.test(oid)) throw new Error('Coordination head unavailable')
+    const oid = coordinationHead(tip)
     const raw = await this.graphql(read, {owner,name,expr:oid + ':' + ledgerPath(issue)}, true)
-    const separator = /\r?\n\r?\n/.exec(raw)
-    if (!separator) throw new Error('Missing GitHub response headers')
-    const date = /^date:\s*(.+)$/im.exec(raw.slice(0,separator.index))?.[1]
-    const now = Date.parse(date ?? '')
-    const response = JSON.parse(raw.slice(separator.index + separator[0].length))
+    const {response,now} = datedResponse(raw)
     const repo = response.data?.repository
-    if (response.errors || !Number.isFinite(now) || !repo || !('object' in repo)) throw new Error('Coordination record or server time unavailable')
+    if (!repo || !('object' in repo)) throw new Error('Coordination record unavailable')
     const claim = repo.object===null ? null : parseClaim(repo.object,this.repository,issue)
-    return { oid: oid as string, now, claim }
+    return {oid,now,claim}
   }
   async readClaim(issue: number) { return (await this.claimSnapshot(issue)).claim }
   private async commit(claim: Claim, oid: string, sample?: StageSample) {
@@ -321,11 +331,17 @@ export class GitHub {
     }
   }
   private async owned(expected: Claim, allowExpired = false) {
-    const snapshot = await this.claimSnapshot(expected.issue)
-    const claim = snapshot.claim
-    if (!claim || claim.state !== 'active' || !sameOwner(expected,claim) || (!allowExpired && claim.expiresAt <= snapshot.now + 1000))
+    if (!integer(expected.issue)) throw new Error('Invalid issue number')
+    // Existing leases have a file. Read it directly from the ref target so its CAS oid
+    // and server time come from the same fresh response, including before every write.
+    const raw=await this.graphql(lookupOwned,{...this.variables(),path:ledgerPath(expected.issue)},true)
+    const {response,now}=datedResponse(raw)
+    const oid=coordinationHead(response)
+    const blob=response.data.repository.ref.target.file?.object
+    const claim=blob ? parseClaim(blob,this.repository,expected.issue) : null
+    if (!claim || claim.state !== 'active' || !sameOwner(expected,claim) || (!allowExpired && claim.expiresAt <= now + 1000))
       throw new Error('Current ownership could not be verified')
-    return {...snapshot, claim}
+    return {oid,now,claim}
   }
   async verify(expected: Claim) { return (await this.owned(expected)).claim }
   async reserveMergeIntent(expected: Claim, intent: MergeIntent): Promise<boolean> {
