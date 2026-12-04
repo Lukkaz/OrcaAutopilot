@@ -38,15 +38,19 @@ export default defineCheck({
       {id:'web',name:'Studio web',kind:'git',local:true,hidden:false,workspaces:2,working:1,waiting:0,partial:false}],
       nativeSessions:[{projectId:'web',workspaceId:'web-nav',workspaceName:'Navigation',branch:'feat/keyboard-nav',local:true,
         title:'Keyboard navigation',provider:'codex',state:'working',terminalId:'web-terminal',
-        linkedIssue:{repository:'studio/web',number:16},forecast:{percentRemaining:25,finishAt:observedAt+120_000,observedAt,samples:8}}],localStation:{name:'Studio laptop',at:observedAt},partial:false},
+        forecast:{percentRemaining:25,finishAt:observedAt+120_000,observedAt,samples:8}}],localStation:{name:'Studio laptop',at:observedAt},partial:false},
     'dashboard.get':{revision:observedAt,repositoryId:null,repositories:[],onboarded:false,mode:'observe',status:'Idle',
       settingsEditable:false,readiness:[],permissions:[],modes:[],controls:[],tasks:[],activity:[],audit:[]},
     'dashboard.overview':{...preview,projects:[
       {...preview.projects[0],tasks:issues.map((task,i)=>({...task,activityAt:observedAt-(i+2)*60_000})),repositoryActivity:activity},
       {projectId:'web',repository:'studio/web',observationOnly:true,tasks:[],claims:[],stations:[],
         sources:{tasks:'unavailable',claims:'unavailable',stations:'unavailable'},repositoryActivityStatus:'current',
-        repositoryActivity:{repository:'studio/web',base:'main',observedAt,partial:false,pulls:[],issues:[
-          {number:16,title:'Keyboard navigation',url:'https://github.com/studio/web/issues/16',assignees:['alex'],labels:['accessibility'],subIssues:{completed:2,total:10},goalEta:observedAt+18*60_000,updatedAt:observedAt-60_000}]}}
+        repositoryActivity:{repository:'studio/web',base:'main',observedAt,partial:false,pulls:[
+          {number:21,title:'Keyboard navigation',base:'main',head:'c'.repeat(40),headRepository:'studio/web',headRefName:'feat/keyboard-nav',
+            branchIssue:16,issues:[16],author:'alex',url:'https://github.com/studio/web/pull/21',draft:true,merged:false,checks:'PENDING',
+            review:'NONE',goalForecast:{percentComplete:11,eta:observedAt+18*60_000,etaLow:observedAt+9*60_000,etaHigh:observedAt+42*60_000,samples:8}}],
+          issues:[
+          {number:16,title:'Keyboard navigation',url:'https://github.com/studio/web/issues/16',assignees:['alex'],labels:['accessibility'],updatedAt:observedAt-60_000}]}}
     ]}
   }},
   agentEstimate:{requests:{

@@ -20,7 +20,7 @@ Installing or updating also starts periodic cleanup for eligible merged branches
 
 ## What the team sees
 
-Choose **All** for active branches or select a project to include waiting work. The percentage shows the share of the linked issue’s sub-issues still open. A completed parent issue shows **0%**. Under the bar, **ETA 18 min left** estimates time to parent completion from comparable completed issues in the same repository. A waiting branch pauses its ETA. An unlinked branch shows **ETA unavailable**.
+Choose **All** for active branches or select a project to include waiting work. The percentage shows the share of the linked issue’s sub-issues still open. An ordinary PR with a verified closing issue can instead show the estimated share of time remaining from issue creation to closure. A completed parent issue shows **0%**. Under the bar, **ETA 18 min left** estimates time to parent completion from comparable completed issues in the same repository. A waiting branch pauses its ETA. When a branch lacks enough history, its observed PR stage can still appear with **ETA unavailable**.
 
 Open the same repository on both computers. Autopilot automatically shares the workstation name and active branches in writable private and internal repositories registered in Orca. For a public repository, each developer chooses whether to share. **Manage sharing** lets you stop future reports for a repository. [Team setup](docs/TEAM-SETUP.md)
 
@@ -33,7 +33,7 @@ The pipeline below combines issues and PRs from visible local GitHub projects, n
 | **Shared files** | Follow links between open PRs touching the same files on the same base branch. This includes PRs created outside Orca. |
 | **Agent progress** | See the share of a linked issue’s checklist remaining and an estimated time to issue completion when comparable history is available. |
 
-<img src="docs/images/studio-sidebar.png" alt="Branch progress on two workstations. Keyboard navigation shows 80% remaining with an estimated 18 minutes left. The branch pager shows page 1 of 2." width="360">
+<img src="docs/images/studio-sidebar.png" alt="Branch progress on two workstations. Keyboard navigation has a draft PR with CI running and shows 89% remaining with an estimated 18 minutes left. The branch pager shows page 1 of 2." width="360">
 
 *The native All view with two fictional projects.*
 

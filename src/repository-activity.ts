@@ -1,3 +1,4 @@
+import { pullGoalFields, pullGoalForecast } from './pull-goal.ts'
 import { sourceTime } from './activity-time.ts'
 import { Buffer } from 'node:buffer'
 import type { GhRunner } from './github'
@@ -27,6 +28,11 @@ export type RepositoryActivity = {
     updatedAt?: number; number: number; title: string; url: string; author: string; head: string; base: string
     draft: boolean; merged: boolean; review: string; checks: string; issues: number[]
     overlaps?: number[]; pathsPartial?: boolean; reviewers?: string[]; checkNote?: string
+    headRefName?:string; headRepository?:string
+    /** Exact same-repository branch with one closing issue in a complete open PR scan. */
+    branchIssue?:number
+    goalEligible?:true
+    goalForecast?:{percentComplete:number;eta:number;samples:number;etaLow?:number;etaHigh?:number}
     baseStatus?: 'conflict' | 'behind' | 'blocked'
   }[]
 }
@@ -66,6 +72,8 @@ const query = `query RepositoryActivity($owner:String!, $name:String!) {
     open:pullRequests(first:${openLimit}, states:[OPEN], orderBy:{field:UPDATED_AT,direction:DESC}) {
       nodes {
         ...activityPull
+        ${pullGoalFields}
+        headRefName headRepository { nameWithOwner }
         mergeable mergeStateStatus
         latestReviews(first:${reviewLimit}) { nodes { ...submittedReview } pageInfo { hasNextPage } }
         latestOpinionatedReviews(first:${reviewLimit}) { nodes { ...submittedReview } pageInfo { hasNextPage } }
@@ -73,7 +81,7 @@ const query = `query RepositoryActivity($owner:String!, $name:String!) {
       } pageInfo { hasNextPage }
     }
     merged:pullRequests(first:${mergedLimit}, states:[MERGED], orderBy:{field:UPDATED_AT,direction:DESC}) {
-      nodes { ...activityPull } pageInfo { hasNextPage }
+      nodes { ...activityPull ${pullGoalFields} } pageInfo { hasNextPage }
     }
   }
 }
@@ -132,8 +140,7 @@ function milestone(node: Node, now: number) {
 }
 
 function parentCompletionEta(node:Node, history:Node[], now:number) {
-  if (node.stateReason !== null || record(node.issueDependenciesSummary).blockedBy !== 0 ||
-      record(node.closedByPullRequestsReferences).totalCount !== 0) return
+  if (node.stateReason !== null || record(node.issueDependenciesSummary).blockedBy !== 0) return
   const current = milestone(node, now)
   if (!current || current.closures.length === current.total) return
   const index = current.closures.length - 1
@@ -234,6 +241,7 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
     if (!Array.isArray(record(repo[group]).nodes)) (result.unavailableGroups ??= []).push(group)
   }
 
+  const verifiedChecks=new Set<Node>()
   function summarizeChecks(node: Node) {
     const commits = record(node.commits).nodes
     const commit = record(Array.isArray(commits) && commits.length === 1 && record(commits[0]).commit)
@@ -247,6 +255,7 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
     for (const row of rows) counts[checkState(row)]++
     incomplete ||= counts.unknown > 0
     if (incomplete) result.partial = true
+    else if (rows.length) verifiedChecks.add(node)
     const notes = (['failed','pending','skipped','neutral'] as const)
       .filter(kind => counts[kind]).map(kind => counts[kind] + ' ' + kind)
     if (incomplete) notes.push('Incomplete check details')
@@ -427,6 +436,43 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
   const open = record(repo.open)
   const openPartial = record(open.pageInfo).hasNextPage !== false || !Array.isArray(open.nodes) ||
     open.nodes.length !== result.pulls.length
+  // Certify the branch binding here, before the overview truncates its PR window.
+  // A fork may use the same branch name. Two PRs can also share one head across different bases.
+  const rawOpen = Array.isArray(open.nodes) ? open.nodes.slice(0,openLimit).map(record) : []
+  const heads = new Map<string,Node[]>()
+  let completeHeads = !responsePartial && !openPartial
+  for (const pr of rawOpen) {
+    const source = record(pr.headRepository).nameWithOwner
+    if (typeof source !== 'string' || !branch(pr.headRefName)) { completeHeads=false; continue }
+    if (source.toLowerCase() !== repository) continue
+    const matches = heads.get(pr.headRefName) ?? []
+    matches.push(pr)
+    heads.set(pr.headRefName,matches)
+  }
+  const mergedHistory=record(repo.merged).nodes
+  for (const [name,matches] of heads) {
+    for (const raw of matches) {
+      const pr=result.pulls.find(p=>p.number===raw.number)
+      if (!pr) continue
+      pr.headRepository=repository
+      pr.headRefName=name
+      const references=record(raw.closingIssuesReferences)
+      if (!completeHeads || matches.length!==1 || !completePage(references,detailLimit) ||
+          (references.nodes as Node[]).length!==1 || pr.issues.length!==1) continue
+      pr.branchIssue=pr.issues[0]
+      const eligible=base===pr.base && raw.mergeable==='MERGEABLE' &&
+        ['CLEAN','DRAFT','UNSTABLE'].includes(String(raw.mergeStateStatus)) &&
+        ['NONE','APPROVED','COMMENTED'].includes(pr.review) && ['SUCCESS','PENDING'].includes(pr.checks) &&
+        !pr.checkNote?.includes('Incomplete') && !pr.baseStatus && verifiedChecks.has(raw)
+      if (eligible) pr.goalEligible=true
+      const goalNodes=record(raw.goalIssue).nodes
+      if (Array.isArray(mergedHistory) && eligible && Array.isArray(goalNodes) &&
+          goalNodes.length===1 && record(goalNodes[0]).number===pr.branchIssue) {
+        const forecast=pullGoalForecast(repository,pr.base,raw,mergedHistory.slice(0,mergedLimit),result.observedAt,eligible)
+        if (forecast) pr.goalForecast=forecast
+      }
+    }
+  }
   for (const row of result.pulls) {
     row.overlaps = []
     row.pathsPartial = openPartial || incompleteBases.has(row.base) || responsePartial
@@ -445,13 +491,14 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
   collect(result.closedIssues,repo.closedIssues,closedLimit,12 * 1024,node=>recent(node) ? issue(node) : undefined)
   collect(result.closedPulls,repo.closedPulls,closedLimit,12 * 1024,node=>recent(node) ? pull(node,false,true) : undefined)
   // Open PRs can wait indefinitely on review or merge. An incomplete PR feed cannot rule that out.
-  if (!responsePartial && !openPartial && result.pulls.every(pr=>pr.merged || !pr.pathsPartial) &&
-      Array.isArray(record(repo.closedIssues).nodes)) {
+  if (!responsePartial && !openPartial && Array.isArray(record(repo.closedIssues).nodes)) {
     const history = (record(repo.closedIssues).nodes as unknown[]).slice(0,closedLimit).map(record)
     const completeLinks = (open.nodes as Node[]).every(pr=>completePage(record(pr).closingIssuesReferences,detailLimit))
     for (const row of result.issues) {
       const node = openIssues.find(issue=>issue.number===row.number)
-      if (!completeLinks || !node || result.pulls.some(pr=>!pr.merged && pr.issues.includes(row.number))) continue
+      const linked=result.pulls.filter(pr=>!pr.merged && pr.issues.includes(row.number))
+      if (!completeLinks || !node || record(node.closedByPullRequestsReferences).totalCount!==linked.length ||
+          linked.length>1 || linked.some(pr=>pr.branchIssue!==row.number || !pr.goalEligible)) continue
       const eta = parentCompletionEta(node,history,result.observedAt)
       if (eta !== undefined) row.goalEta = eta
     }

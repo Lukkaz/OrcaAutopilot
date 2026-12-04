@@ -41,11 +41,12 @@ test('uses one host-pinned read with independent PR feeds and literal observatio
     assert.deepEqual(args.slice(0, 5), ['api', '--hostname', 'github.com', 'graphql', '-f'])
     assert.deepEqual(args.slice(6), ['-f', 'owner=team', '-f', 'name=repo'])
     assert.ok(args[5].startsWith('query=query '))
-    assert.equal(args[5].match(/subIssuesSummary\s*\{ completed total \}/g)?.length, 2)
+    assert.ok((args[5].match(/subIssuesSummary\s*\{ completed total \}/g)?.length ?? 0)>=2)
     assert.equal(args[5].match(/subIssues\(first:12\)/g)?.length, 2)
     assert.ok(args[5].includes('issueDependenciesSummary { blockedBy }'))
     assert.ok(args[5].includes('states:[OPEN]') && args[5].includes('states:[MERGED]'))
-    assert.ok(!/mutation|headRefName|labels:\s*\[/i.test(args[5]))
+    assert.ok(args[5].includes('headRefName headRepository { nameWithOwner }'))
+    assert.ok(!/mutation|labels:\s*\[/i.test(args[5]))
     return JSON.stringify({data: {repository: {...repo,
       merged: page([{...pull, number: 13, mergedAt: new Date().toISOString()}, {...pull, number: 14, mergedAt: '2001-01-01T00:00:00Z'}])}}})
   })
@@ -59,6 +60,21 @@ test('uses one host-pinned read with independent PR feeds and literal observatio
     review: 'REVIEW_REQUIRED', checks: 'SUCCESS', issues: [7], url: 'https://github.com/team/repo/pull/12', overlaps: [], pathsPartial: false})
   assert.equal(activity.pulls[1].merged, true)
   assert.equal(activity.pulls[1].base, 'release')
+})
+
+test('only an unambiguous same-repository open head can identify a branch issue',async()=>{
+  const current={...pull,number:212,headRefName:'feat/a',headRepository:{nameWithOwner:'TEAM/Repo'},
+    closingIssuesReferences:page([{number:138,repository:{nameWithOwner:'team/repo'}}])}
+  const source=await read({open:page([current,{...current,number:215,headRepository:{nameWithOwner:'fork/repo'}}])})
+  const match=source.pulls[0]
+  assert.deepEqual([match.branchIssue,match.headRefName,match.headRepository],[138,'feat/a','team/repo'])
+  assert.equal(source.pulls[1].branchIssue,undefined)
+  for (const open of [page([current],true),page([current,{...current,number:213,baseRefName:'release/2'}]),
+    page([{...current,closingIssuesReferences:page([{number:138,repository:{nameWithOwner:'fork/repo'}}])}]),
+    page([{...current,closingIssuesReferences:page(current.closingIssuesReferences.nodes,true)}]),
+    page([{...current,closingIssuesReferences:page([...current.closingIssuesReferences.nodes,{number:5,repository:{nameWithOwner:'fork/repo'}}])}])]) {
+    assert.ok((await read({open})).pulls.every(pr=>pr.branchIssue===undefined))
+  }
 })
 
 test('invalid inputs never execute gh and a different returned repository cannot supply rows', async () => {
@@ -132,6 +148,16 @@ test('forecasts parent closure from completed same-scope parents at the same che
   for (const links of [null,{totalCount:1}]) {
     const observed=await read({issues:page([{...sample,closedByPullRequestsReferences:links}]),closedIssues:page(history),open:page([])})
     assert.equal(observed.issues[0].goalEta,undefined)
+  }
+  const draft={...pull,headRefName:'feature',baseRefName:'main',headRepository:{nameWithOwner:'team/repo'},mergeable:'MERGEABLE',
+    mergeStateStatus:'DRAFT',reviewDecision:null,closingIssuesReferences:page([{number:7,repository:{nameWithOwner:'team/repo'}}])}
+  const tracked={...sample,closedByPullRequestsReferences:{totalCount:1}}
+  const healthy=await read({issues:page([tracked]),open:page([draft]),closedIssues:page(history)})
+  assert.equal(healthy.issues[0].goalEta,now+19*minute)
+  for (const hold of [{mergeStateStatus:'BLOCKED'},{reviewDecision:'REVIEW_REQUIRED'},
+    {commits:commit(head,[{...successful,conclusion:'FAILURE'}])}]) {
+    const blocked=await read({issues:page([tracked]),open:page([{...draft,...hold}]),closedIssues:page(history)})
+    assert.equal(blocked.issues[0].goalEta,undefined)
   }
   assert.equal((await run(history,[pull])).issues[0].goalEta,undefined)
   for (const current of [

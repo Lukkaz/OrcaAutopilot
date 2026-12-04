@@ -377,3 +377,53 @@ test('All uses the canonical origin activity window for a session on a second ch
   const v=await compact([sibling,atlas],[work])
   try { assert.equal(v.find({type:'Progress'})?.props.value,25) } finally { await v.unmount() }
 })
+
+test('both views identify exact draft PR stages for unlinked native and shared branches',async()=>{
+  const now=Date.now()
+  const prs=[212,206,205].map((number,i)=>({
+    number,title:'Feature',url:'',author:'dev',head:'a'.repeat(40),headRefName:'feat/'+i,headRepository:'studio/atlas',
+    branchIssue:[138,139,141][i],base:'main',draft:true,merged:false,review:'NONE',checks:'PENDING',issues:[[138,139,141][i]]
+  }))
+  const data:NonNullable<OverviewProject['repositoryActivity']>={...activity([138,139,141]),pulls:prs,
+    issues:[138,139,141].map(number=>({number,title:'Feature',url:'',assignees:[],labels:[]}))}
+  const projectRow=project('atlas',[],[],{repositoryActivity:data})
+  const runs=[session('atlas','w0',{branch:'feat/0'}),session('atlas','w1',{branch:'feat/1'})]
+  const stations=[station,{...station,key:'other',observedAt:now,branchReports:[{projectId:'atlas',branch:'feat/2',provider:'codex'}]}]
+  for (const view of [await compact([projectRow],runs,stations),await selectedBranches([projectRow],runs,{stations})]) {
+    try {
+      for (const {number} of prs) assert.ok(view.find({text:'Draft PR #'+number+' · CI running'}))
+      assert.equal(view.findAll({text:'ETA unavailable'}).length,3)
+      assert.equal(view.find({type:'Progress'}),null)
+    } finally { await view.unmount() }
+  }
+  const [ordinary]=data.pulls
+  data.pulls=[{...ordinary,branchIssue:undefined}]
+  const partial=await selectedBranches([projectRow],runs,{stations})
+  try {
+    assert.ok(partial.find({text:'Observed Draft PR #212 · CI running'}))
+    assert.equal(partial.find({type:'Progress'}),null)
+  } finally { await partial.unmount() }
+  data.pulls=prs
+  data.pulls[0].goalForecast={percentComplete:11,eta:now+18*60_000,etaLow:now+4*60_000,etaHigh:now+190*60_000,samples:6}
+  const modeled=await selectedBranches([projectRow],runs,{stations})
+  try {
+    assert.ok(modeled.find({text:'89%'}))
+    assert.ok(modeled.find({text:'ETA 18 min left'}))
+    assert.equal(modeled.find({type:'Progress',label:/estimated calendar time from issue creation to closure, based on 6 completed issues, observed range 4–190 minutes left/})?.props.value,89)
+  } finally { await modeled.unmount() }
+  data.pulls[0].goalForecast.percentComplete=0
+  const starting=await compact([projectRow],runs,stations)
+  try {
+    assert.ok(starting.find({text:'100%'}))
+    assert.ok(starting.find({text:'ETA 18 min left'}))
+  } finally { await starting.unmount() }
+  data.pulls[0].goalForecast=undefined
+  data.pulls[0].goalEligible=true
+  data.issues[0].subIssues={completed:2,total:3}
+  data.issues[0].goalEta=now+14*60_000
+  const measured=await compact([projectRow],runs,stations)
+  try {
+    assert.ok(measured.find({text:'33%'}))
+    assert.ok(measured.find({text:'ETA 14 min left'}))
+  } finally { await measured.unmount() }
+})

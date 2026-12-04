@@ -47,21 +47,48 @@ const branchesPerPage = 3
 type BranchRow = {station:string; branch:string; projectId:string; project:string; provider?:string; task?:DashboardTask; claimed:boolean;
   evidence?:BranchEvidence; sessionKey?:string}
 
-function issueProgress(project:Project|undefined, issue:number|undefined, now:number):BranchGoal|undefined {
+type Pull=NonNullable<Project['repositoryActivity']>['pulls'][number]
+function branchStage(pr:Pull,activity:NonNullable<Project['repositoryActivity']>) {
+  const ci:Record<string,string>={PENDING:'CI running',FAILURE:'CI failed',SUCCESS:'CI passed'}
+  const reviews:Record<string,string>={REVIEW_REQUIRED:'Awaiting review',CHANGES_REQUESTED:'Changes requested'}
+  const target=pr.base!==activity.base && activity.base ? (activity.pulls.some(other=>!other.merged &&
+    other.headRepository===activity.repository.toLowerCase() && other.headRefName===pr.base) ?
+    'Waiting for '+pr.base+' to merge' : 'Targets '+pr.base) : undefined
+  const merge={conflict:'Merge conflict',blocked:'Merge blocked',behind:'Branch behind base'}
+  return [(pr.draft?'Draft PR #':'PR #')+pr.number,ci[pr.checks],reviews[pr.review],pr.baseStatus && merge[pr.baseStatus],target]
+    .filter(Boolean).join(' · ')
+}
+
+function issueProgress(project:Project|undefined, issue:number|undefined, now:number, branch?:string):BranchGoal|undefined {
   const activity=project?.repositoryActivity
-  if (!project || !issue || !activity || activity.repository.toLowerCase()!==project.repository.toLowerCase() ||
+  if (!project || !activity || activity.repository.toLowerCase()!==project.repository.toLowerCase() ||
       project.repositoryActivityStatus==='unavailable' || !Number.isSafeInteger(activity.observedAt) ||
       activity.observedAt>now || now-activity.observedAt>=branchFreshFor) return
+  const matches=branch ? activity.pulls.filter(p=>!p.merged && p.headRepository===project.repository.toLowerCase() &&
+    p.headRefName===branch && (!issue || p.issues.includes(issue))) : []
+  const pr=matches.length===1 && matches[0].branchIssue && (!issue || issue===matches[0].branchIssue) ? matches[0] : undefined
+  const stage=pr ? branchStage(pr,activity) : matches.length===1 ? 'Observed '+branchStage(matches[0],activity) :
+    matches.length ? 'Open PRs '+matches.map(p=>'#'+p.number).join(', ') : undefined
+  issue ??= pr?.branchIssue
+  if (!issue) return stage ? {stage} : undefined
   const row=activity.issues.find(item=>item.number===issue)
   const closed=activity.closedIssues?.find(item=>item.number===issue)
-  if (closed) return row ? undefined : {issue,closed:true,completedGoal:closed.completedGoal}
+  if (closed) return row || pr ? undefined : {issue,closed:true,completedGoal:closed.completedGoal}
   const counts=row?.subIssues
-  if (!row || !counts || !Number.isSafeInteger(counts.total) || !Number.isSafeInteger(counts.completed) ||
-      counts.total<=0 || counts.completed<0 || counts.completed>counts.total) return
+  const checklist=counts && Number.isSafeInteger(counts.total) && Number.isSafeInteger(counts.completed) &&
+    counts.total>0 && counts.completed>=0 && counts.completed<=counts.total ? counts : undefined
+  if (!stage && !checklist) return
   const task=project.tasks.find(t=>t.issue==='#'+issue)
-  const gated=counts.completed===counts.total || task && (project.policy?.mode!=='automatic' ||
+  const gated=(checklist && checklist.completed===checklist.total) || task && (project.policy?.mode!=='automatic' ||
     !assignmentRoles.has(task.state) || task.effortState || task.dependencies.length>0)
-  return {issue,checklist:counts,eta:gated ? undefined : row.goalEta}
+  const estimate=pr?.goalForecast
+  const forecast=!gated && estimate && Number.isSafeInteger(estimate.percentComplete) &&
+    estimate.percentComplete>=0 && estimate.percentComplete<100 && Number.isSafeInteger(estimate.samples) && estimate.samples>=3 &&
+    Number.isSafeInteger(estimate.eta) && estimate.eta>now && estimate.eta-now<=7*86400_000 ? estimate : undefined
+  const range=forecast?.etaLow && forecast.etaHigh ? [forecast.etaLow,forecast.etaHigh].map(at=>Math.max(0,Math.ceil((at-now)/60_000))) : undefined
+  return {issue,checklist,stage,forecastRemaining:forecast ? 100-forecast.percentComplete : undefined, samples:forecast?.samples,
+    range:range?.join('–'),
+    eta:gated ? undefined : forecast?.eta ?? (checklist && (!stage || pr?.goalEligible) ? row?.goalEta : undefined)}
 }
 
 export function compactTeamRoster(stations:readonly RosterStation[], projects:readonly Project[], inventory:ProjectInventory|null,
@@ -115,7 +142,7 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
     const paused=(project.projectId===pausedProject && claim?.installation===project.localInstallation) || task.state.startsWith('Paused / ')
     if (key && (!claim || task.execution===claim.execution) && (paused || (claim && claim.expiresAt<=now))) linked.add(key)
     const phase=task.state.replace(/^Paused \/ /,'')
-    const goal=issueProgress(project,claim?.issue,now)
+    const goal=issueProgress(project,claim?.issue,now,session?.branch || claim?.branch)
     if (paused && !goal) continue
     const suspended=paused ? 'paused' : task.effortState
     if (suspended && (!projectId || !goal)) { if (key && claim?.execution===task.execution) linked.add(key); continue }
@@ -154,7 +181,8 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
     if (!session.branch || session.state==='done') continue
     const project=byProject.get(session.projectId)
     const issue=session.linkedIssue
-    const goal=issue && issue.repository.toLowerCase()===project?.repository.toLowerCase() ? issueProgress(project,issue.number,now) : undefined
+    const goal=!issue || issue.repository.toLowerCase()===project?.repository.toLowerCase() ?
+      issueProgress(project,issue?.number,now,session.branch) : undefined
     if (session.state!=='working' && !(projectId && goal)) continue
     if (session.terminalId && linked.has(sessionKey(session.projectId,session.workspaceId,session.terminalId))) continue
     rows.push({station:'local',branch:session.branch,projectId:session.projectId,project:projectNames.get(session.projectId) ||
@@ -172,7 +200,7 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
       if (!project || (inventory && !visibleProjects.has(report.projectId))) continue
       const at=report.at ?? station.observedAt
       if (at===undefined || at>now || now-at>=branchFreshFor) continue
-      const goal=issueProgress(project,report.issue,now)
+      const goal=issueProgress(project,report.issue,now,report.branch)
       if (report.state && !(projectId && goal)) continue
       const key=reportKey(station.key,project.repository,report.branch,report.provider)
       if (reported.has(key)) continue
