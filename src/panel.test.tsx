@@ -1619,7 +1619,7 @@ test('All and selected views show active native work once with no completed sess
 
 test('Atlas open PRs count as distinct work even with capped history and no native merge queue',async()=>{
   const first=ordinary().pulls[0]
-  const activity:RepositoryActivity={...ordinary(),partial:true,queueCoverage:'current',mergeQueueDepth:0,
+  const activity:RepositoryActivity={...ordinary(),partial:true,queueCoverage:'current',openPullTotal:9,mergeQueueDepth:0,
     issues:[{number:90,title:'Unstarted backlog',assignees:['lee'],labels:['ready'],url:''}],
     pulls:Array.from({length:9},(_,i)=>({...first,number:200+i,title:'Atlas change '+i,issues:[],
       headRepository:'studio/tools',headRefName:'feature/'+i,draft:i===1,base:i===1?'feature/0':'main'}))}
@@ -1657,7 +1657,7 @@ test('project distinguishes an observed zero and a lower bound and never adds ad
   for (const [coverage,withPull,depth,expected] of [['current',false,0,'0'],['partial',false,undefined,'0+'],
     ['partial',true,4,'1+']] as const) {
     const activity:RepositoryActivity={...ordinary(),issues:[],pulls:withPull?[ordinary().pulls[0]]:[],partial:true,
-      queueCoverage:coverage,mergeQueueDepth:depth,mergeQueueEntries:withPull?[{number:144,position:1}]:[]}
+      queueCoverage:coverage,openPullTotal:withPull ? 1 : 0,mergeQueueDepth:depth,mergeQueueEntries:withPull?[{number:144,position:1}]:[]}
     const report:OverviewProject={projectId:local.id,repository:activity.repository,observationOnly:true,localInstallation:'here',
       sources:{tasks:'unavailable',stations:'current',claims:'unavailable'},stations:[],tasks:[],claims:[]}
     const view=await mount(panel,{host:mockHost({requests:{
