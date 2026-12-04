@@ -1,8 +1,10 @@
 # Workstation presence
 
-In the native dashboard, **Share workstation presence** opts this installation into publishing to the selected repository. Other onboarded installations can read reports while their own sharing is off. Version 0.1.3 publishes a repository-scoped random installation ID, report timestamp and assigned agent count in `.orca-autopilot-presence-v2.json`. Upgraded clients also read prior reports and use the most recent timestamp for each workstation. Anyone with repository read access can inspect those values. GitHub attributes the commits to the publishing account. The All view reads Orca's project inventory locally and works without sharing.
+The selected project shows the real local workstation name returned by Orca. A teammate appears as **Connected** when their installation has explicitly shared its Orca name in the same repository and its last heartbeat is less than 30 minutes old. Old anonymous installations and expired reports do not appear in the connected team. An open PR or a held issue claim alone establishes no workstation presence.
 
-The worker polls on a 30-second timer. Successful presence syncs run about every ten minutes. Failures back off from one minute to a maximum of thirty minutes. The panel labels reports aged thirty minutes or more **Offline or sharing stopped** when rendered. **Stop sharing presence** stops future publication. The last report remains readable on the presence branch. A subsequent publisher prunes other rows aged seven days or more. If nobody publishes, the file persists. Previous commits remain in Git history.
+To share a name, select the project, run **Autopilot: Set workstation presence** from the Orca command palette, and confirm the displayed name. Other onboarded developers can read it with their own GitHub access. Sharing publishes the name, installation identifier, heartbeat and assigned-agent count on the repository presence branch. Existing anonymous sharing requires separate consent before the name is published. GitHub attributes the commits to the publishing account.
+
+The worker normally publishes a heartbeat every ten minutes. **Stop sharing presence** stops future heartbeats. Viewers expire the last report after 30 minutes. Previous reports remain in Git history.
 
 ## Live verification on December 3, 2026
 

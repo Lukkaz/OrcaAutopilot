@@ -1,5 +1,6 @@
-import { assert, test } from 'orca/testing'
-import { timelineRows } from './all-timeline'
+import {atom,read,set} from 'orca'
+import { assert, mockHost, mount, test } from 'orca/testing'
+import { timelineList, timelineRows } from './all-timeline'
 import type { DashboardTask, OverviewProject } from './protocol'
 import type { RepositoryActivity } from './repository-activity'
 
@@ -65,4 +66,55 @@ test('All drops repository observations after an origin mismatch and rejects inv
   const projectA=project('tools')
   projectA.repositoryActivity!.issues=[issue(1,123)]
   assert.deepEqual(timelineRows([{...projectA,repository:'studio/replacement'},{...projectA,repository:'untrusted/path/extra'}]),[])
+})
+
+test('an expanded timeline row offers three separate actions on its canonical issue or PR',async()=>{
+  const repo=project('tools'), expanded=atom<string|null>(null)
+  repo.repositoryActivity!.issues=[{...issue(3,90),url:'https://outside.invalid/path'}]
+  repo.repositoryActivity!.pulls=[pull(5,91,[3]),pull(6,92)]
+  const requests:unknown[]=[]
+  const host=mockHost({results:{'shell.openExternal':{opened:true}},requests:{
+    'timeline.agent':item=>item.kind==='issue'?'verified':null,
+    'timeline.focusAgent':input=>{requests.push(input);return true},
+    'timeline.openTask':input=>{requests.push(input);return {opened:'item' as const}}
+  }})
+  const view=await mount(()=>timelineList(timelineRows([repo]),new Map(),read(expanded),key=>set(expanded,key),1),{host})
+  assert.equal(view.find({type:'Button',text:'Open agent'}),null)
+  await view.press({type:'ListItem',text:/Issue 3/})
+  assert.deepEqual(view.findAll({type:'Button'}).map(b=>b.text),['Open agent','View on GitHub','Orca Tasks'])
+  assert.equal(view.find({type:'Link'}),null)
+  assert.deepEqual(requests,[])
+  const item={projectId:'tools',repository:'studio/tools',kind:'issue',number:3}
+  await view.press({type:'Button',text:'Open agent'})
+  await view.press({type:'Button',text:'View on GitHub'})
+  await view.press({type:'Button',text:'Orca Tasks'})
+  assert.deepEqual(requests,[{item,token:'verified'},{item,page:1}])
+  assert.deepEqual(host.callsOf('shell.openExternal'),[{url:'https://github.com/studio/tools/issues/3'}])
+  await view.press({type:'ListItem',text:/Pull 6/})
+  assert.ok(view.find({type:'Button',text:'Open agent'})?.props.disabled)
+  await view.press({type:'Button',text:'View on GitHub'})
+  assert.deepEqual(host.callsOf('shell.openExternal')[1],{url:'https://github.com/studio/tools/pull/6'})
+  await view.unmount()
+})
+
+test('a late agent lookup cannot enable Open agent on the next item',async()=>{
+  const repo=project('tools'), expanded=atom<string|null>(null)
+  repo.repositoryActivity!.issues=[issue(1,10),issue(2,20)]
+  let begin!:()=>void, finish!:(value:string)=>void
+  const started=new Promise<void>(resolve=>{begin=resolve})
+  const pending=new Promise<string>(resolve=>{finish=resolve})
+  const host=mockHost({requests:{'timeline.agent':item=>{
+    if (item.number===2) return null
+    begin()
+    return pending
+  }}})
+  const view=await mount(()=>timelineList(timelineRows([repo]),new Map(),read(expanded),key=>set(expanded,key),0),{host})
+  const first=view.press({type:'ListItem',text:/Issue 1/})
+  await started
+  const second=view.press({type:'ListItem',text:/Issue 2/})
+  finish('old-pane')
+  await Promise.all([first,second])
+  assert.ok(view.find({type:'ListItem',text:/Issue 2/})?.props.current)
+  assert.ok(view.find({type:'Button',text:'Open agent'})?.props.disabled)
+  await view.unmount()
 })

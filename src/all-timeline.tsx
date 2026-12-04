@@ -1,12 +1,13 @@
-import { Badge, Box, Button, Link, List, ListItem, RelativeTime, Row, Stack, Text, type Tone } from 'orca'
+import { atom, Badge, Box, Button, host, List, ListItem, plugin, read, RelativeTime, Row, set, Stack, Text, type Tone } from 'orca'
 import type { DashboardTask, OverviewProject } from './protocol'
 import type { RepositoryActivity } from './repository-activity'
 import { pullState } from './repository-work'
+import { timelineUrl, type TimelineItem } from './timeline-item'
 
 type Issue = RepositoryActivity['issues'][number]
 type Pull = RepositoryActivity['pulls'][number]
-type FeedRow = {
-  key:string; projectId:string; repository:string; number:number; kind:'issue'|'pr'
+type FeedRow = TimelineItem & {
+  key:string
   title:string; status:string; tone:Tone; updatedAt?:number; pulls?:number[]
 }
 type Repo = {
@@ -36,7 +37,10 @@ function groupRepositories(projects:readonly OverviewProject[]) {
         (time(task.activityAt)===time(previous.activityAt) && task.journal && !previous.journal)) repo.tasks.set(number,{task,projectId:project.projectId})
     }
     const activity=project.repositoryActivity
-    if (activity?.repository.toLowerCase()===key && (!repo.activity || activity.observedAt>repo.activity.observedAt)) repo.activity=activity
+    if (activity?.repository.toLowerCase()===key && (!repo.activity || activity.observedAt>repo.activity.observedAt)) {
+      repo.activity=activity
+      repo.projectId=project.projectId
+    }
     repos.set(key,repo)
   }
   return repos.values()
@@ -98,14 +102,68 @@ export function timelineRows(projects:readonly OverviewProject[]):FeedRow[] {
   return rows.sort((a,b)=>time(b.updatedAt)-time(a.updatedAt) || a.key.localeCompare(b.key,'en'))
 }
 
+type ActionState={identity:string; checking:boolean; token:string|null; pending?:boolean; message?:string}
+const actions=atom<ActionState|null>(null)
+export function resetTimelineActions() { set(actions,null) }
+function identity(item:TimelineItem) { return JSON.stringify([item.projectId,item.repository,item.kind,item.number]) }
+export async function inspectTimelineAgent(item:TimelineItem) {
+  const request:ActionState={identity:identity(item),checking:true,token:null}
+  set(actions,request)
+  try {
+    const token=await plugin.request('timeline.agent',item)
+    if (read(actions)===request) set(actions,{...request,checking:false,token})
+  } catch {
+    if (read(actions)===request) set(actions,{...request,checking:false,message:'Agent lookup unavailable. Reopen this row to retry.'})
+  }
+}
+function itemActions(item:TimelineItem,page:number) {
+  const url=timelineUrl(item)
+  if (!url) return null
+  const current=read(actions)
+  const state=current?.identity===identity(item) ? current : null
+  const reason=state?.checking ? 'Looking for the linked agent…' : 'No verified local agent for this item'
+  async function act(kind:'agent'|'task') {
+    if (read(actions)?.pending || (kind==='agent' && !state?.token)) return
+    const request:ActionState={identity:identity(item),checking:false,token:state?.token ?? null,pending:true}
+    set(actions,request)
+    try {
+      let message=''
+      if (kind==='agent') {
+        const focused=await plugin.request('timeline.focusAgent',{item,token:request.token!})
+        if (!focused) message='Agent changed or is unavailable. Reopen this row to check again.'
+      } else {
+        const {opened}=await plugin.request('timeline.openTask',{item,page})
+        if (opened==='module') message='Select '+item.repository+' #'+item.number+' in Orca Tasks.'
+      }
+      if (read(actions)===request) set(actions,{...request,pending:false,token:kind==='agent' && message ? null : request.token,message})
+    } catch {
+      if (read(actions)===request) set(actions,{...request,pending:false,message:kind==='agent'?'Could not open this agent.':'Could not open this task.'})
+    }
+  }
+  return <Stack gap="xs">
+    <Row gap="xs" wrap>
+      <Button size="xs" disabled={!state?.token || state.pending} tooltip={state?.token?'Focus this agent in Orca':reason}
+        onPress={()=>act('agent')}>Open agent</Button>
+      <Button size="xs" onPress={()=>host.call('shell.openExternal',{url})}>View on GitHub</Button>
+      <Button size="xs" disabled={state?.pending} tooltip={'Open '+item.repository+' #'+item.number+' in Orca Tasks'}
+        onPress={()=>act('task')}>Orca Tasks</Button>
+    </Row>
+    {state?.message && <Text muted size="xs">{state.message}</Text>}
+  </Stack>
+}
+
 export function timelineList(rows:FeedRow[],projectNames:Map<string,string>,expanded:string|null,
-    expand:(key:string|null)=>void,openProject:(id:string)=>void) {
+    expand:(key:string|null)=>void,page:number) {
   return <Stack gap="xs">{rows.map(row=>{
     const open=expanded===row.key
     const project=projectNames.get(row.projectId) || row.repository
     const ref=(row.kind==='pr'?'PR #':'#')+row.number
-    const url='https://github.com/'+row.repository
-    return <Stack key={row.key} gap="xs"><List><ListItem current={open} onPress={()=>expand(open?null:row.key)}>
+    const item:TimelineItem={projectId:row.projectId,repository:row.repository,kind:row.kind,number:row.number}
+    return <Stack key={row.key} gap="xs"><List><ListItem current={open} onPress={()=>{
+      expand(open?null:row.key)
+      if (open) resetTimelineActions()
+      else void inspectTimelineAgent(item)
+    }}>
       <Row gap="sm" align="center">
         <Box grow minWidth={0}><Text size="sm" weight="semibold" truncate={!open}>{row.title}</Text></Box>
         <Box shrink={false}><Badge tone={row.tone}>{row.status}</Badge></Box>
@@ -115,14 +173,7 @@ export function timelineList(rows:FeedRow[],projectNames:Map<string,string>,expa
         {row.updatedAt && <RelativeTime at={row.updatedAt} format="short" muted/>}
       </Row>
       </ListItem></List>
-      {open && <Stack gap="xs">
-        <Text size="xs" muted>{row.repository}{!row.updatedAt?' · Update time unavailable':''}</Text>
-        <Row gap="sm" wrap>
-          <Link href={url+(row.kind==='pr'?'/pull/':'/issues/')+row.number}>{row.kind==='pr'?'Open PR':'Open issue'}</Link>
-          {row.pulls?.map(n=><Link key={n} href={url+'/pull/'+n}>{'PR #'+n}</Link>)}
-          <Button variant="ghost" size="xs" onPress={()=>openProject(row.projectId)}>Open project</Button>
-        </Row>
-      </Stack>}
+      {open && itemActions(item,page)}
     </Stack>
   })}</Stack>
 }

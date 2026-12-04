@@ -9,12 +9,15 @@ export type DashboardAction =
   | { type: 'selectRepository'; repositoryId: string }
   | { type: 'finishOnboarding' | 'start' | 'pause' }
   | { type:'emergencyStop'; projectId?:string }
-  | { type: 'setPresence'; enabled: boolean; repository: TaskRepository }
+  | { type: 'setPresence'; enabled: boolean; shareName?: string; repository: TaskRepository }
   | { type: 'setMode'; mode: AutomationMode }
   | { type: 'task'; taskId: string; action: Exclude<TaskAction, 'approve'> }
   | { type: 'task'; taskId: string; action: 'approve'; expectedHead: string; repository: TaskRepository }
 
 export type TaskRepository = { projectId: string; fullName: string; nodeId: string }
+export type OperatorKind = 'createIssue' | 'designate' | 'readiness' | 'mode' | 'start' | 'pause' | 'sync' | 'finishOnboarding' | 'presence'
+export type OperatorIntent = { kind: OperatorKind; repository: TaskRepository; binding: string; token: string; expiresAt: number }
+export type OperatorConfirmation = { intent: OperatorIntent; mode?: AutomationMode; enabled?: boolean; shareName?: string }
 export type IssueSelection = { repository: TaskRepository; issueNumber: number }
 export type IssuePreview = { issueNumber: number; title: string; body: string; digest: string; readyLabel: string; maintainer: string; alreadyDesignated: boolean }
 export type NewIssue = { repository: TaskRepository; title: string; body: string }
@@ -46,7 +49,7 @@ export interface DashboardTask {
   actions: TaskAction[]
 }
 
-export type Station = { id: string; at: number; assigned: number }
+export type Station = { id: string; at: number; assigned: number; name?: string }
 export type SourceStatus = 'current' | 'partial' | 'unavailable'
 export interface OverviewProject {
   observationOnly?: true
@@ -68,7 +71,7 @@ export type { ProjectInventory } from './project-inventory'
 export interface DashboardSnapshot {
   observedRepository?: string
   discoveryAt?: number
-  presence?: { target: TaskRepository; enabled: boolean; status: 'waiting' | 'reported' | 'unavailable'; rows: Station[] }
+  presence?: { target: TaskRepository; enabled: boolean; shareName?: boolean; status: 'waiting' | 'reported' | 'unavailable'; rows: Station[] }
   ledger?: { status: 'current' | 'stale' | 'unknown' | 'partial'; observedAt?: number; claims: Ownership[] }
   resources?: { memoryPercent?: number; cliAgents?: string[]; assigned: number; preferredAgent?: string; roleAgents?: Partial<Record<'implementation' | 'review' | 'remediation', 'codex' | 'claude'>> }
   localInstallation?: string
@@ -77,6 +80,7 @@ export interface DashboardSnapshot {
   revision: number
   repositories: { id: string; name: string }[]
   issueRepository?: TaskRepository
+  operatorRepository?: TaskRepository
   canOpenWorkspace?: boolean
   guardedQueueEligible?: boolean
   repositoryId: string | null
@@ -95,19 +99,28 @@ export interface DashboardSnapshot {
 
 declare module 'orca' {
   interface PluginRequests {
+    'operator.selection': { input: {binding:string; repository:TaskRepository|null}; output: null }
+    'operator.accept': { input: OperatorIntent; output: boolean }
+    'operator.confirm': { input: OperatorConfirmation; output: DashboardSnapshot }
+    'dashboard.openTasks': { input: import('./tasks-navigation').TasksReturn | undefined; output: { ran: true } }
+    'timeline.agent': { input: import('./timeline-item').TimelineItem; output: string|null }
+    'timeline.focusAgent': { input: {item:import('./timeline-item').TimelineItem; token:string}; output:boolean }
+    'timeline.openTask': { input: {item:import('./timeline-item').TimelineItem;page:number}; output:{opened:'item'|'module'} }
+    'dashboard.takeTasksReturn': { output: import('./tasks-navigation').TasksReturnResult | null }
     'dashboard.repositoryActivity': { input: {projectId:string}; output: RepositoryActivity }
     'dashboard.overview': { output: Overview }
     'dashboard.inventory': { output: import('./project-inventory').ProjectInventory }
     'dashboard.studioReadiness': { input: TaskRepository; output: import('./studio').StudioReport }
     'dashboard.get': { output: DashboardSnapshot }
     'dashboard.previewIssue': { input: IssueSelection; output: IssuePreview }
-    'dashboard.confirmReady': { input: IssueSelection & { digest: string }; output: { issueNumber: number } }
-    'dashboard.createIssue': { input: NewIssue; output: { number: number } }
+    'dashboard.confirmReady': { input: IssueSelection & { digest: string; intent?:OperatorIntent }; output: { issueNumber: number } }
+    'dashboard.createIssue': { input: NewIssue & { intent?:OperatorIntent }; output: { number: number } }
     'dashboard.openWorkspace': { input: { repository: TaskRepository; taskId: string }; output: { opened: boolean } }
     'dashboard.tick': { output: DashboardSnapshot }
     'dashboard.action': { input: DashboardAction; output: DashboardSnapshot }
   }
   interface PluginPanelEvents {
+    'operator.open': OperatorIntent
     'dashboard.inventoryChanged': import('./project-inventory').ProjectInventory
     'dashboard.changed': DashboardSnapshot
   }

@@ -1,11 +1,29 @@
 import { assert, mockHost, mount, test } from 'orca/testing'
-import type { DashboardAction, DashboardSnapshot, DashboardTask, OverviewProject, ProjectInventory } from './protocol'
+import type { DashboardAction, DashboardSnapshot, DashboardTask, OperatorIntent, OverviewProject, ProjectInventory, TaskRepository } from './protocol'
 import type { RepositoryActivity } from './repository-activity'
 import * as panel from './panel'
 
 const projectSelect = {type:'Select' as const, label:'Orca project'}
 const projectField = {type:'Input' as const, label:'Search all projects'}
 const projectOption = (name:string) => ({type:'ListItem' as const, label:name})
+const workFilter = {type:'Tabs' as const, label:'Repository work'}
+const activityButton = {type:'Button' as const, text:'Activity'}
+const backToDashboard = {text:'Back to dashboard'}
+
+const operatorRepo={projectId:'one',fullName:'studio/tools',nodeId:'studio-tools-node'}
+
+function operatorCommands() {
+  let selection:{binding:string;repository:TaskRepository|null}|undefined
+  return {
+    select(value:{binding:string;repository:TaskRepository|null}) { selection=value; return null },
+    async open(view:Awaited<ReturnType<typeof mount>>,kind:OperatorIntent['kind']) {
+      assert.ok(selection?.repository,'the active panel must bind a verified repository before opening an operator command')
+      const intent={kind,repository:selection.repository,binding:selection.binding,token:crypto.randomUUID(),expiresAt:Date.now()+60_000}
+      await view.post('operator.open',intent)
+      return intent
+    }
+  }
+}
 
 async function chooseProject(view:Awaited<ReturnType<typeof mount>>, name:string) {
   const options = view.find(projectSelect)?.props.options as {value:string;label:string}[]
@@ -33,7 +51,7 @@ function ordinary(repository='studio/tools'):RepositoryActivity {
       {number:24,title:'Backlog',url:'',assignees:[],labels:['ready']}]}
 }
 
-test('All exposes the unified pipeline directly and project selection opens detailed reviews and counts',async()=>{
+test('All exposes the unified pipeline directly and project selection opens item actions and counts',async()=>{
   const activity=ordinary()
   activity.pulls[0].baseStatus='conflict'
   activity.pulls[0].updatedAt=10
@@ -47,26 +65,26 @@ test('All exposes the unified pipeline directly and project selection opens deta
   const verify=async()=>{
     assert.ok(view.find({type:'Grid',text:/Queued\s*0\s*Active\s*1\s*Review\s*1\s*Merged\s*1/}))
     const row={type:'ListItem',text:/^#144 Restore Windows cache.*Merge conflict.*@mira/}
-    if (!view.find({type:'Text',text:'@mira'})) await view.toggle({type:'Collapsible',label:'GitHub contributors'})
+    await view.toggle({type:'Collapsible',label:'GitHub contributors'})
     assert.ok(view.find({type:'Row',text:/@mira\s*1 open PR/}))
     assert.equal(view.find({type:'Badge',text:'Merge conflict'})?.props.tone,'danger')
     assert.equal(view.find({text:'Approved · @dan'}),null)
     await view.press(row)
-    assert.ok(view.find({text:'Approved · @dan'}))
-    assert.ok(view.find({text:'Some checks skipped (1 skipped)'}))
-    assert.ok(view.find({text:'Head '+'a'.repeat(40)}))
-    assert.ok(view.find({text:'PR #145'}))
-    assert.ok(view.find({text:'File overlap check incomplete'}))
+    assert.ok(view.find({type:'Row',text:'Open Orca Tasks View on GitHub'}))
     assert.equal(view.find({text:'No issue activity reported.'}),null)
     assert.equal(view.find({text:'Approve'}),null)
   }
   assert.equal(view.find({type:'Grid'}),null)
   assert.equal(view.find({label:'Other GitHub activity'}),null)
-  assert.equal(view.find({type:'Tabs',label:'Repository work'}),null)
+  assert.equal(view.find(workFilter),null)
   assert.ok(view.find({type:'ListItem',text:/Fix Windows cache.*Merge conflict/}))
   await chooseProject(view,'Example')
   await verify()
-  await view.select({type:'Tabs',label:'Repository work'},'issues')
+  assert.ok(view.find({type:'Tab',label:'Open PRs 1'}))
+  assert.equal(view.find({type:'Row',text:'Live task pipeline GitHub'})?.props.justify,'between')
+  assert.equal(view.find({type:'Link',text:'GitHub'})?.props.href,'https://github.com/studio/tools')
+  assert.equal(view.find({type:'RelativeTime'}),null)
+  await view.select(workFilter,'issues')
   assert.ok(view.find({type:'ListItem',text:/^#23 Inspect runner image.*taken.*@jules/}))
   assert.equal(view.find({text:'Approved · @dan'}),null)
   assert.deepEqual(view.errors,[])
@@ -87,12 +105,69 @@ test('a tracked issue owns its linked pull and partial metrics stay lower bounds
   }})})
   await chooseProject(view,'Example')
   assert.ok(view.find({text:'Scheduled cache fix'}))
+  assert.equal(view.find({type:'Row',text:'Live task pipeline GitHub'})?.props.justify,'between')
+  assert.equal(view.find({type:'Link',text:'GitHub'})?.props.href,'https://github.com/studio/tools')
   assert.equal(view.find({type:'Link',text:'PR #144'}),null)
   assert.ok(view.find({type:'Grid',text:/Queued\s*—\s*Active\s*2\+\s*Review\s*—/}))
   await view.toggle({type:'Collapsible',label:'Other GitHub activity'})
-  assert.equal(view.find({type:'Tab',label:'Open PRs 1'}),null)
-  assert.ok(view.find({text:'Partial repository activity'}))
+  assert.deepEqual(view.findAll({type:'Tab'}).map(option=>option.props.value),['issues'])
+  assert.equal(view.find({text:'Partial repository activity'}),null)
   await view.unmount()
+})
+
+test('periodic reads keep the selected tab, page and expanded issue until new activity arrives',async()=>{
+  const originalNow=Date.now
+  let now=originalNow()
+  Date.now=()=>now
+  let view:Awaited<ReturnType<typeof mount>>|undefined
+  let release!:(value:RepositoryActivity)=>void
+  try {
+    const activity=ordinary()
+    activity.issues=Array.from({length:7},(_,i)=>({...activity.issues[0],number:i+1,title:'Issue title '+(i+1),updatedAt:now-i}))
+    let inspect=async()=>activity
+    let renders=0
+    view=await mount({...panel,default:()=>{renders++;return panel.default()}},{host:mockHost({requests:{
+      'dashboard.inventory':()=>inventory,'dashboard.get':()=>({...fresh,revision:2}),
+      'dashboard.overview':()=>({observedAt:1,partial:false,projects:[]}),
+      'dashboard.repositoryActivity':()=>inspect()
+    }})})
+    await chooseProject(view,'Example')
+    const tabs={type:'Tabs' as const,label:'Repository work'}
+    await view.select(tabs,'issues')
+    await view.press({text:'Next items'})
+    await view.press({type:'ListItem',text:/Issue title 6/})
+    const detail={type:'Button' as const,text:'View on GitHub'}
+    assert.ok(view.find(detail))
+    const before=renders
+    await view.post('dashboard.inventoryChanged',{...inventory})
+    await view.post('dashboard.changed',{...fresh,revision:3})
+    await view.post('dashboard.changed',{...fresh,revision:2,observedRepository:'another/origin',onboarded:true})
+    assert.equal(renders,before)
+    let start!:()=>void
+    const started=new Promise<void>(resolve=>{start=resolve})
+    inspect=()=>new Promise(resolve=>{release=resolve;start()})
+    now+=30_000
+    const reading=view.post('dashboard.inventoryChanged',inventory)
+    await started
+    await new Promise(resolve=>setTimeout(resolve,0))
+    assert.equal(view.valueOf(projectSelect),'project:one')
+    assert.equal(view.valueOf(tabs),'issues')
+    assert.ok(view.find(detail))
+    assert.equal(view.find({text:/Reading repository work/}),null)
+    release({...activity,issues:activity.issues.map(issue=>({...issue,title:issue.title+' updated'}))})
+    await reading
+    assert.ok(view.find({type:'ListItem',text:/Issue title 6 updated/}))
+    assert.ok(view.find({type:'ListItem',text:/^#6 Issue title 6 updated/})?.props.current)
+    assert.ok(view.find(detail))
+    assert.equal(view.valueOf(tabs),'issues')
+    const target={projectId:'one',fullName:activity.repository,nodeId:'sample'}
+    await view.post('dashboard.changed',{...fresh,revision:4,presence:{enabled:false,target,status:'waiting',rows:[
+      {id:'peer',name:'Review desktop',at:now,assigned:1}]}})
+    assert.ok(view.find({type:'Row',text:'Review desktop Connected'}))
+    assert.equal(view.valueOf(tabs),'issues')
+    assert.ok(view.find(detail))
+    assert.deepEqual(view.errors,[])
+  } finally {release?.(ordinary());Date.now=originalNow;await view?.unmount()}
 })
 
 test('refresh discards old origin work immediately and fences late reads after switching away',async()=>{
@@ -129,6 +204,38 @@ test('refresh discards old origin work immediately and fences late reads after s
   await view.unmount()
 })
 
+test('a late same-project read cannot restore items after inventory hides or removes the project',async()=>{
+  const activity=ordinary()
+  let inspect=async()=>activity
+  let inventoryFailed=false
+  const view=await mount(panel,{host:mockHost({requests:{
+    'dashboard.inventory':()=>{if(inventoryFailed)throw new Error('Inventory read failed');return inventory},
+    'dashboard.get':()=>fresh,'dashboard.overview':()=>({observedAt:1,partial:false,projects:[]}),
+    'dashboard.repositoryActivity':()=>inspect()
+  }})})
+  try {
+    await chooseProject(view,'Example')
+    for (const projects of [[{...local,hidden:true}],[]]) {
+      assert.ok(view.find({text:/Restore Windows cache/}))
+      let release!:(value:RepositoryActivity)=>void,start!:()=>void
+      const started=new Promise<void>(resolve=>{start=resolve})
+      inspect=()=>new Promise(resolve=>{release=resolve;start()})
+      const reading=view.press({label:'Refresh'})
+      await started
+      const change=view.post('dashboard.inventoryChanged',{partial:false,projects})
+      release(activity)
+      await Promise.all([reading,change])
+      assert.equal(view.find({text:/Restore Windows cache/}),null)
+      inspect=async()=>activity
+      await view.post('dashboard.inventoryChanged',inventory)
+    }
+    inventoryFailed=true
+    await view.press({label:'Refresh'})
+    assert.ok(view.find({text:'Inventory read failed'}))
+    assert.equal(view.find({text:/Restore Windows cache/}),null)
+  } finally {await view.unmount()}
+})
+
 test('a newer overview identity failure hides stale coordinator titles and repository work in both views',async()=>{
   const activity=ordinary()
   activity.observedAt=10
@@ -153,6 +260,41 @@ test('a newer overview identity failure hides stale coordinator titles and repos
   assert.equal(view.find({text:'Private task'}),null)
   assert.equal(view.find({text:/Restore Windows cache/}),null)
   await view.unmount()
+})
+
+test('silent repository scans still order subsequent identity failures and recovery',async()=>{
+  const originalNow=Date.now
+  let now=originalNow(), scanAt=now, identityFailureAt=now-1
+  Date.now=()=>now
+  let view:Awaited<ReturnType<typeof mount>>|undefined
+  try {
+    const activity=ordinary()
+    const project:OverviewProject={projectId:local.id,repository:'',tasks:[],stations:[],claims:[],
+      sources:{tasks:'unavailable',claims:'unavailable',stations:'unavailable'}}
+    view=await mount(panel,{host:mockHost({requests:{'dashboard.get':()=>fresh,'dashboard.inventory':()=>inventory,
+      'dashboard.overview':()=>({observedAt:identityFailureAt,partial:true,projects:[project]}),
+      'dashboard.repositoryActivity':()=>({...activity,observedAt:scanAt})}})})
+    await chooseProject(view,'Example')
+    const row={type:'ListItem' as const,text:/Restore Windows cache/}
+    assert.ok(view.find(row))
+    now+=30_000
+    scanAt=now
+    await view.post('dashboard.inventoryChanged',inventory)
+    now+=270_000
+    identityFailureAt=scanAt-1
+    await view.post('dashboard.inventoryChanged',inventory)
+    assert.ok(view.find(row))
+    now+=300_000
+    identityFailureAt=scanAt
+    await view.post('dashboard.inventoryChanged',inventory)
+    assert.equal(view.find(row),null)
+    assert.ok(view.find({text:/Repository identity changed/}))
+    now+=30_000
+    scanAt=now
+    await view.post('dashboard.inventoryChanged',inventory)
+    assert.ok(view.find(row))
+    assert.deepEqual(view.errors,[])
+  } finally {Date.now=originalNow;await view?.unmount()}
 })
 
 test('inventory events pick up idle-scheduler PR updates and back off after failures',async()=>{
@@ -188,6 +330,117 @@ test('inventory events pick up idle-scheduler PR updates and back off after fail
     fail=false
     await view.post('dashboard.inventoryChanged',inventory)
     assert.ok(view.find({text:/Revision 4/}))
+  } finally {Date.now=originalNow;await view?.unmount()}
+})
+
+test('live scans keep expanded PR details while progress, ownership and expiration update',async()=>{
+  const originalNow=Date.now
+  let now=originalNow(), renders=0, overviewReads=0, repositoryReads=0
+  Date.now=()=>now
+  let view:Awaited<ReturnType<typeof mount>>|undefined
+  try {
+    let activity=ordinary()
+    const estimateAt=now
+    let task:DashboardTask={id:'task-8',issue:'#8',title:'Index rebuild',stage:'active',state:'IMPLEMENTING',role:'author',agent:'codex',execution:'test',
+      effort:{percentRemaining:40,completedUnits:6,remainingUnits:4,observedAt:estimateAt},
+      validation:'Awaiting review',activity:[],dependencies:[],actions:[],retries:0}
+    let owner='Mira'
+    const claim=()=>({issue:8,developer:owner,installation:'peer',execution:'test',branch:'story/index',heartbeatAt:now-estimateAt>=15*60_000?estimateAt+14*60_000:estimateAt,expiresAt:estimateAt+16*60_000})
+    const dashboard=():DashboardSnapshot=>({...fresh,onboarded:true,observedRepository:activity.repository,revision:now,
+      discoveryAt:now-50,ledger:{status:'current',observedAt:now-50,claims:[claim()]},tasks:[task],
+      totals:{active:1,queued:0,review:0,merged:0},readiness:[{label:'Last GitHub scan',ready:true,detail:new Date(now).toLocaleString()}]})
+    const project=():OverviewProject=>({projectId:local.id,repository:activity.repository,tasks:[task],stations:[{id:'peer',name:'Studio desktop',assigned:1,at:estimateAt}],claims:[claim()],
+      sources:{tasks:'current',claims:'current',stations:'current'},repositoryActivity:{...activity,observedAt:now-10}})
+    view=await mount({...panel,default:()=>{renders++;return panel.default()}},{host:mockHost({requests:{
+      'dashboard.get':dashboard,'dashboard.inventory':()=>inventory,
+      'dashboard.overview':()=>{overviewReads++;return {observedAt:now-20,partial:false,projects:[project()]}},
+      'dashboard.repositoryActivity':()=>{repositoryReads++;return {...activity,observedAt:now}}
+    }})})
+    await chooseProject(view,'Example')
+    await view.press({label:'Inspect #8'})
+    await view.toggle({type:'Collapsible',label:'Other GitHub activity'})
+    await view.select(workFilter,'open')
+    await view.press({type:'ListItem',text:/^#144 Restore Windows cache/})
+    const evidence={type:'Button' as const,text:'View on GitHub'}
+    assert.ok(view.find(evidence))
+    const before=renders
+    now+=30_000
+    await view.post('dashboard.changed',dashboard())
+    await view.post('dashboard.inventoryChanged',inventory)
+    assert.deepEqual([overviewReads,repositoryReads],[2,2])
+    assert.equal(renders,before)
+
+    now+=30_000
+    task={...task,effort:{...task.effort!,completedUnits:8,remainingUnits:2,percentRemaining:20}}
+    owner='Ren'
+    activity={...activity,pulls:activity.pulls.map(pr=>({...pr,checks:'FAILURE',checkNote:''}))}
+    await view.post('dashboard.inventoryChanged',inventory)
+    assert.ok(view.find({text:'20% remaining'}))
+    assert.ok(view.find({type:'Text',text:/Ren · codex/}))
+    assert.ok(view.find({type:'Row',text:'Studio desktop Connected'}))
+    assert.ok(view.find({text:'Checks failed'}))
+    assert.ok(view.find(evidence))
+
+    now=estimateAt+15*60_000
+    await view.post('dashboard.inventoryChanged',inventory)
+    assert.ok(view.find({text:'Estimating…'}))
+    assert.equal(view.find({type:'Progress'}),null)
+    now+=60_000
+    await view.post('dashboard.inventoryChanged',inventory)
+    assert.equal(view.find({type:'Text',text:'story/index'}),null)
+    assert.ok(view.find(evidence))
+    assert.equal(view.valueOf(workFilter),'open')
+    await view.press(activityButton)
+    assert.ok(view.find({type:'Heading',text:'Project activity'}))
+    assert.equal(view.find({type:'Card',label:'Team ownership'}),null)
+    await view.post('dashboard.changed',dashboard())
+    assert.ok(view.find({type:'Heading',text:'Project activity'}))
+    assert.deepEqual(view.errors,[])
+  } finally {Date.now=originalNow;await view?.unmount()}
+})
+
+test('discovery and overview scan order resolves conflicting rows after a silent snapshot',async()=>{
+  const originalNow=Date.now
+  let now=originalNow()
+  Date.now=()=>now
+  let view:Awaited<ReturnType<typeof mount>>|undefined
+  try {
+    const task:DashboardTask={id:'t',issue:'#8',title:'Local discovery',state:'QUEUED',stage:'queue',
+      actions:[],activity:[],retries:0,validation:'',dependencies:[]}
+    const base={...fresh,revision:now,discoveryAt:now-10,onboarded:true,observedRepository:'team/repo',tasks:[task]}
+    const project:OverviewProject={projectId:local.id,repository:'team/repo',tasks:[{...task,title:'Overview discovery'}],
+      claims:[],stations:[],sources:{tasks:'current',claims:'current',stations:'current'}}
+    view=await mount(panel,{host:mockHost({requests:{'dashboard.get':()=>base,'dashboard.inventory':()=>inventory,
+      'dashboard.overview':()=>({observedAt:now-100,partial:false,projects:[project]})}})})
+    assert.ok(view.find({text:'Local discovery'}))
+    now+=300_000
+    await view.post('dashboard.changed',{...base,revision:now})
+    await view.post('dashboard.inventoryChanged',inventory)
+    assert.ok(view.find({text:'Overview discovery'}))
+    await view.post('dashboard.changed',{...base,revision:now-1,discoveryAt:now})
+    assert.ok(view.find({text:'Overview discovery'}))
+    await view.post('dashboard.changed',{...base,revision:now+1,discoveryAt:now})
+    assert.ok(view.find({text:'Local discovery'}))
+    assert.deepEqual(view.errors,[])
+  } finally {Date.now=originalNow;await view?.unmount()}
+})
+
+test('idle All refreshes observation time without a spinner or another render',async()=>{
+  const originalNow=Date.now
+  let now=originalNow(), reads=0, renders=0
+  const stationInventory=()=>({...inventory,localStation:{name:'Studio desktop',at:now}})
+  Date.now=()=>now
+  let view:Awaited<ReturnType<typeof mount>>|undefined
+  try {
+    view=await mount({...panel,default:()=>{renders++;return panel.default()}},{host:mockHost({requests:{
+      'dashboard.get':()=>fresh,'dashboard.inventory':stationInventory,
+      'dashboard.overview':()=>{reads++;return {observedAt:now,partial:false,projects:[]}}
+    }})})
+    const before=renders
+    now+=300_000
+    await view.post('dashboard.inventoryChanged',stationInventory())
+    assert.equal(reads,2)
+    assert.equal(renders,before)
   } finally {Date.now=originalNow;await view?.unmount()}
 })
 
@@ -251,7 +504,9 @@ test('remaining effort follows the current assignment across aggregate and selec
     effort:{percentRemaining:40,completedUnits:6,remainingUnits:4,observedAt:now},validation:'Awaiting review',
     retries:0,actions:[],dependencies:[],activity:[]}
   task.agent='codex'
+  const target={projectId:'one',fullName:'team/repo',nodeId:'repo-node'}
   let dashboard:DashboardSnapshot={...fresh,revision:now,onboarded:true,observedRepository:'team/repo',tasks:[task],
+    presence:{enabled:false,status:'waiting',target,rows:[{id:'peer',name:'Studio Desktop',at:now,assigned:1}]},
     totals:{queued:0,active:1,review:0,merged:0},
     ledger:{status:'current',observedAt:now,claims:[{issue:8,developer:'Mira',installation:'peer',execution:'test',branch:'story/search-index',
       heartbeatAt:now,expiresAt:now+60_000}]}}
@@ -262,7 +517,8 @@ test('remaining effort follows the current assignment across aggregate and selec
   const bar={type:'Progress' as const,label:'#8 estimated implementation effort remaining, 4 of 10 planned units'}
   function checkAssignmentHeader() {
     assert.ok(view.find({type:'Row',text:/Rebuild search index.*Implementing/}))
-    assert.ok(view.find({type:'Text',text:'Mira'}))
+    assert.ok(view.find({type:'Text',text:'Studio Desktop'}))
+    assert.equal(view.find({type:'Row',text:'Mira Connected'}),null)
   }
   checkAssignmentHeader()
   assert.equal(view.findAll(bar).length,1)
@@ -279,13 +535,13 @@ test('remaining effort follows the current assignment across aggregate and selec
   }
   await change({effort:{...task.effort!,observedAt:now-16*60_000}})
   assert.equal(view.find(bar),null)
-  assert.ok(view.find({text:'Last agent estimate · Stale'}))
+  assert.ok(view.find({text:'Estimating…'}))
   await change({state:'Paused / IMPLEMENTING'})
   assert.equal(view.find(bar),null)
-  assert.ok(view.find({text:'Paused · Last agent estimate'}))
+  assert.equal(view.find({type:'Text',text:'story/search-index'}),null)
   await change({state:'REVIEWING',stage:'review',role:'reviewer',effort:undefined})
   assert.equal(view.find({type:'Progress'}),null)
-  assert.ok(view.find({text:'Awaiting agent estimate'}))
+  assert.ok(view.find({text:'Estimating…'}))
   await change({state:'REVIEWING',stage:'review',role:'reviewer',effort:{...task.effort!,completedUnits:10,remainingUnits:0,percentRemaining:0}})
   assert.equal(view.find({type:'Progress',label:'#8 estimated review effort remaining, 0 of 10 planned units'})?.props.value,0)
   assert.ok(view.find({type:'Badge',text:'Reviewing'}))
@@ -308,8 +564,10 @@ test('a newer peer handoff replaces cached stages while verified local controls 
   const shared:OverviewProject={projectId:'one',repository:'team/repo',tasks:[peer,{...localTask,actions:[]}],
     claims:[],stations:[],sources:{tasks:'current',claims:'current',stations:'current'}}
   let observedAt=30
+  const commands=operatorCommands(), confirmations:unknown[]=[]
   const actions:DashboardAction[]=[]
   const view=await mount(panel,{host:mockHost({requests:{
+    'operator.accept':()=>true,'operator.selection':commands.select,'operator.confirm':value=>{confirmations.push(value);return data},
     'dashboard.inventory':()=>inventory,'dashboard.get':()=>data,
     'dashboard.overview':()=>({observedAt,partial:false,projects:[shared]}),
     'dashboard.action':action=>{actions.push(action);return data}
@@ -324,11 +582,13 @@ test('a newer peer handoff replaces cached stages while verified local controls 
   assert.equal(view.find({text:'Open workspace'}),null)
   await view.press({label:'Inspect #2'})
   await view.press({text:'Retry'})
-  await view.toggle({type:'Collapsible',label:'Workflow policies'})
+  const intent=await commands.open(view,'mode')
   await view.select({label:'Automation mode'},'observe')
-  assert.deepEqual(actions,[{type:'task',taskId:'current-local',action:'retry'},{type:'setMode',mode:'observe'}])
+  assert.deepEqual(actions,[{type:'task',taskId:'current-local',action:'retry'}])
+  assert.deepEqual(confirmations,[{intent,mode:'observe'}])
   observedAt=50
   shared.tasks[1]={...localTask,head:'f'.repeat(40),actions:[]}
+  if(view.find(backToDashboard)) await view.press(backToDashboard)
   await view.press({label:'Refresh'})
   assert.equal(view.find({text:'Retry'}),null)
   assert.deepEqual(view.errors,[])
@@ -406,7 +666,11 @@ test('the first interaction is a native dropdown; browsing and optional search p
   assert.equal(view.valueOf(projectSelect),'project:two')
   assert.equal(view.find(projectField),null)
   assert.deepEqual(options(),[])
-  assert.ok(view.find({text:'Read-only project view.'}))
+  assert.equal(view.find({text:'Read-only project view.'}),null)
+  await view.press(activityButton)
+  assert.ok(view.find({type:'Heading',text:'Project activity'}))
+  assert.equal(view.find({text:'Read-only project view.'}),null)
+  await view.press(backToDashboard)
 
   await search()
   await type('ALPHA')
@@ -474,12 +738,14 @@ test('a full 500-project directory stays searchable and keeps the chosen out-of-
 })
 
 test('discovery is read-only and onboarding is explicit', async () => {
+  const commands=operatorCommands(), confirmations:unknown[]=[]
   const actions: DashboardAction[] = []
   const host = mockHost({ requests: {
     'dashboard.inventory':()=>inventory, 'dashboard.overview':()=>({observedAt:1,partial:false,projects:[]}), 'dashboard.get': () => ({...fresh,repositoryId:null}),
+    'operator.accept':()=>true,'operator.selection':commands.select,'operator.confirm':value=>{confirmations.push(value);return {...fresh,onboarded:true,revision:3}},
     'dashboard.action': action => {
       actions.push(action)
-      return { ...fresh, revision: 2, repositoryId: 'one', controls: ['finishOnboarding'] }
+      return { ...fresh, revision: 2, operatorRepository:operatorRepo, repositoryId: 'one', controls: ['finishOnboarding'] }
     }
   } })
   const view = await mount(panel, { host })
@@ -489,10 +755,12 @@ test('discovery is read-only and onboarding is explicit', async () => {
   await view.type(projectField,'exam')
   assert.deepEqual(actions,[])
   await view.press(projectOption('Example'))
+  assert.equal(view.find({text:'Finish setup'}),null)
+  const intent=await commands.open(view,'finishOnboarding')
   await view.press({ text: 'Finish setup' })
-  assert.deepEqual(actions, [{ type: 'selectRepository', repositoryId: 'one' }, { type: 'finishOnboarding' }])
-  await view.post('dashboard.changed', fresh)
-  assert.ok(view.find({ text: 'Finish setup' }))
+  assert.deepEqual(actions, [{ type: 'selectRepository', repositoryId: 'one' }])
+  assert.deepEqual(confirmations,[{intent}])
+  assert.ok(view.find({type:'Heading',text:'Live task pipeline'}))
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()
@@ -521,40 +789,100 @@ test('shows reported task actions and worker failures', async () => {
 })
 
 test('project policies retain supported controls and omit the automatic readiness and permission report', async () => {
-  const actions: DashboardAction[] = []
-  const data: DashboardSnapshot = { ...fresh, mode: 'assisted', modes: ['observe','assisted','automatic'],
-    readiness:[{label:'Automation',ready:true,detail:'Verbose automation report'},{label:'Issue label',ready:false,detail:'Missing task label'}],
+  const commands=operatorCommands(), confirmations:unknown[]=[]
+  const data: DashboardSnapshot = { ...fresh,issueRepository:operatorRepo,observedRepository:operatorRepo.fullName,mode:'assisted', modes: ['observe','assisted','automatic'],
+    readiness:[{label:'Automation',ready:true,detail:'Verbose automation report'},{label:'Issue label',ready:false,detail:'Missing task label'},
+      {label:'Branch protection',ready:false,detail:'Disabled'}],
     permissions:[{label:'terminal:send',granted:false,detail:'Missing terminal grant'}],
+    ledger:{status:'current',observedAt:Date.now(),claims:[]},
     status: 'Idle', onboarded: true, settingsEditable: true }
   const host = mockHost({ requests: {
     'dashboard.inventory':()=>inventory, 'dashboard.overview':()=>({observedAt:1,partial:false,projects:[]}), 'dashboard.get': () => data,
-    'dashboard.action': action => { actions.push(action); return data }
+    'operator.accept':()=>true,'operator.selection':commands.select,'operator.confirm':value=>{confirmations.push(value);return data}
   } })
   const view = await mount(panel, { host })
   await chooseProject(view,'Example')
-  await view.toggle({type:'Collapsible',label:'Workflow policies'})
-  assert.equal(view.findAll({type:'Card'}).some(card=>card.props.title==='Readiness and permissions'),false)
+  assert.equal(view.find({type:'Badge',text:'Idle'}),null)
+  assert.equal(view.find({type:'Collapsible',label:'Workflow policies'}),null)
+  assert.ok(view.find({type:'Row',text:'Protected default branch Disabled'}))
+  assert.ok(view.find({type:'Row',text:'Distributed task ownership Observed'}))
+  assert.ok(view.find({type:'Row',text:'Quality-gated merging Supervised'}))
+  assert.deepEqual(view.findAll({type:'Text'}).slice(-6).map(node=>node.text),[
+    'Protected default branch','Disabled','Distributed task ownership','Observed','Quality-gated merging','Supervised'
+  ])
+  const headerRow=view.find({type:'Row',text:'Activity'})
+  assert.ok(headerRow)
+  assert.ok(view.find(activityButton)?.path.startsWith(headerRow.path))
+  assert.ok(view.find({type:'IconButton',label:'Refresh'})?.path.startsWith(headerRow.path))
+  assert.equal(view.find({label:'Automation mode'}),null)
+  assert.equal(view.find({text:'Tasks'}),null)
+  assert.equal(view.find({text:'Manage project'}),null)
+  await view.press(activityButton)
+  assert.equal(view.find({type:'Heading',text:'Live task pipeline'}),null)
+  assert.ok(view.find({type:'Heading',text:'Project activity'}))
+  assert.equal(view.find({type:'Card',label:'Audit log'}),null)
+  assert.equal(view.find({text:'Manage project'}),null)
+  assert.equal(view.find({label:'Automation mode'}),null)
   assert.equal(view.find({text:/Verbose automation report|Missing task label|Missing terminal grant/}),null)
+  await view.press(backToDashboard)
+  const intent=await commands.open(view,'mode')
+  await view.select({label:'Automation mode'},'automatic')
+  assert.deepEqual(confirmations,[{intent,mode:'automatic'}])
+  if(view.find(backToDashboard)) await view.press(backToDashboard)
+  assert.ok(view.find({type:'Heading',text:'Live task pipeline'}))
+  assert.equal(view.find({label:'Automation mode'}),null)
+  await view.unmount()
+})
+
+test('palette readiness is read-only and start and pause require separate project-bound confirmations',async()=>{
+  const commands=operatorCommands()
+  const confirmed:OperatorIntent[]=[]
+  let data:DashboardSnapshot={...fresh,onboarded:true,mode:'assisted',observedRepository:operatorRepo.fullName,
+    controls:['start'],issueRepository:operatorRepo}
+  const view=await mount(panel,{host:mockHost({requests:{
+    'dashboard.inventory':()=>inventory,'dashboard.overview':()=>({observedAt:1,partial:false,projects:[]}),
+    'dashboard.get':()=>data,'operator.selection':commands.select,'operator.accept':()=>true,
+    'operator.confirm':({intent})=>{
+      confirmed.push(intent)
+      const running=intent.kind==='start'
+      data={...data,revision:data.revision+1,status:running?'Running':'Paused',controls:running?['pause','emergencyStop']:['start','emergencyStop']}
+      return data
+    },
+    'dashboard.studioReadiness':repository=>{
+      assert.deepEqual(repository,operatorRepo)
+      return {repository:repository.fullName,base:'main',commit:'b'.repeat(40),viewer:'writer',readyLabel:'ai:ready',findings:[]}
+    }
+  }})})
+  await chooseProject(view,'Example')
+  await commands.open(view,'readiness')
+  await view.press({text:'Inspect studio readiness'})
+  assert.ok(view.find({type:'Text',text:/studio\/tools · main · bbbbbbbbbbbb · writer/}))
   assert.equal(view.find({type:'Button',text:'Start'}),null)
-  await view.post('dashboard.changed',{...data,revision:data.revision+1,controls:['start']})
-  assert.ok(view.find({type:'Button',text:'Start'}))
-  assert.equal(view.find({text:/Verbose automation report/}),null)
-  await view.select({ label: 'Automation mode' }, 'automatic')
-  assert.deepEqual(actions, [{ type: 'setMode', mode: 'automatic' }])
+  await view.press(backToDashboard)
+  const start=await commands.open(view,'start')
+  assert.equal(confirmed.length,0)
+  await view.press({type:'Button',text:'Start'})
+  assert.deepEqual(confirmed,[start])
+  const pause=await commands.open(view,'pause')
+  assert.equal(confirmed.length,1)
+  await view.press({type:'Button',text:'Pause'})
+  assert.deepEqual(confirmed,[start,pause])
+  assert.deepEqual(view.errors,[])
   await view.unmount()
 })
 
 test('issue creation requires submission and opens links only in the observed repository', async () => {
   const repository = { projectId:'one', fullName:'example/repo', nodeId: 'repo-node' }
-  const data: DashboardSnapshot = { ...fresh, issueRepository: repository, canOpenWorkspace: true, tasks: [{
+  const data: DashboardSnapshot = { ...fresh,onboarded:true,observedRepository:repository.fullName,issueRepository:repository,canOpenWorkspace:true, tasks: [{
     id: '2', issue: '#2', title: 'Work', state: 'Review', stage: 'review', workspace: 'workspace',
     pr: 'https://github.com/another/repo/pull/22', validation: 'Pending', dependencies: [], retries: 0,
     activity: [], actions: []
   }] }
+  const commands=operatorCommands()
   const submissions: unknown[] = []
   const host = mockHost({ requests: {
     'dashboard.inventory':()=>inventory, 'dashboard.overview':()=>({observedAt:1,partial:false,projects:[]}), 'dashboard.get': () => data,
-    'dashboard.createIssue': input => { submissions.push(input); return { number: 31 } }
+    'operator.accept':()=>true,'operator.selection':commands.select,'dashboard.createIssue': input => { submissions.push(input); return { number: 31 } }
   } })
   const view = await mount(panel, { host })
   await chooseProject(view,'Example')
@@ -562,19 +890,24 @@ test('issue creation requires submission and opens links only in the observed re
   assert.ok(view.find({ text: 'Open issue' }))
   assert.ok(view.find({ text: 'Open workspace' }))
   assert.equal(view.find({ text: 'Open pull request' }), null)
-  await view.press({text:'Tasks'})
+  const intent=await commands.open(view,'createIssue')
   await view.type({ label: 'Issue title' }, 'New task')
   await view.type({ label: 'Description' }, 'Some details', {replace:true})
   assert.equal(submissions.length, 0)
   await view.press({ text: 'Create issue' })
-  assert.deepEqual(submissions, [{ repository, title: 'New task', body: 'Some details' }])
+  assert.deepEqual(submissions, [{ repository, title: 'New task', body: 'Some details',intent }])
   assert.ok(view.find({ text: 'Open created issue #31' }))
+  await chooseProject(view,'All')
+  await view.post('operator.open',{...intent,token:crypto.randomUUID()})
+  assert.equal(view.find({label:'Issue title'}),null)
+  assert.equal(submissions.length,1)
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })
 
 test('emergency stop reaches the viewed project while a manual sync is still pending', async () => {
-  const running: DashboardSnapshot = { ...fresh, status: 'Running', repositoryId: 'one', controls: ['pause','emergencyStop'] }
+  const commands=operatorCommands(), confirmations:unknown[]=[]
+  const running: DashboardSnapshot = { ...fresh, status:'Running',onboarded:true,observedRepository:operatorRepo.fullName,issueRepository:operatorRepo,repositoryId:'one', controls: ['pause','emergencyStop'] }
   let tickStarted!: () => void, stopStarted!: () => void
   const syncing = new Promise<void>(resolve => { tickStarted = resolve })
   const stopping = new Promise<void>(resolve => { stopStarted = resolve })
@@ -584,19 +917,24 @@ test('emergency stop reaches the viewed project while a manual sync is still pen
   const actions: DashboardAction[] = []
   const view = await mount(panel, { host: mockHost({ requests: {
     'dashboard.inventory':()=>inventory, 'dashboard.overview':()=>({observedAt:1,partial:false,projects:[]}), 'dashboard.get': () => running,
-    'dashboard.tick': () => { tickStarted(); return tickResult },
+    'operator.accept':()=>true,'operator.selection':commands.select,'operator.confirm':value=>{confirmations.push(value);tickStarted();return tickResult},
     'dashboard.action': action => { actions.push(action); stopStarted(); return stopResult }
   } }) })
   await chooseProject(view,'Example')
+  assert.ok(view.find({text:'Emergency stop'}))
+  assert.equal(view.find({text:'Sync now'}),null)
+  const intent=await commands.open(view,'sync')
   const tick = view.press({ text: 'Sync now' })
   await syncing
+  assert.deepEqual(confirmations,[{intent}])
   const stop = view.press({ text: 'Emergency stop' })
   await stopping
   assert.deepEqual(actions, [{ type: 'emergencyStop', projectId: 'one' }])
   finishStop({ ...running, revision: 3, status: 'Stopped', controls: [] })
   finishTick({ ...running, revision: 2 })
   await Promise.all([stop,tick])
-  assert.ok(view.find({ text: 'Stopped' }))
+  assert.equal(view.find({ text: 'Sync now' }),null)
+  assert.equal(view.find({ text: 'Emergency stop' }),null)
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })
@@ -606,18 +944,20 @@ test('a maintainer reviews the full issue and digest before a separate ready con
   const selection = {repository,issueNumber:15}
   const digest = 'd'.repeat(64)
   const body = '<script>literal issue text</script>\n\n## Checks\n- Preserve whitespace'
+  const commands=operatorCommands()
   const writes: unknown[] = []
   const view = await mount(panel,{host:mockHost({requests:{
-    'dashboard.inventory':()=>inventory, 'dashboard.overview':()=>({observedAt:1,partial:false,projects:[]}), 'dashboard.get':()=>({...fresh,issueRepository:repository}),
-    'dashboard.previewIssue': input => {
-      assert.deepEqual(input,selection)
+    'dashboard.inventory':()=>inventory, 'dashboard.overview':()=>({observedAt:1,partial:false,projects:[]}), 'dashboard.get':()=>({...fresh,onboarded:true,observedRepository:repository.fullName,issueRepository:repository}),
+    'operator.accept':()=>true,'operator.selection':commands.select,'dashboard.previewIssue': input => {
+      assert.deepEqual(input.repository,selection.repository)
+      assert.equal(input.issueNumber,15)
       return {issueNumber:15,title:'Review me',body,digest,readyLabel:'team:ready',maintainer:'dev',alreadyDesignated:false}
     },
     'dashboard.confirmReady':input=>{writes.push(input);return {issueNumber:15}}
   }})})
   assert.equal(view.find({text:'Confirm ready designation'}),null)
   await chooseProject(view,'Example')
-  await view.press({text:'Tasks'})
+  const intent=await commands.open(view,'designate')
   await view.type({label:'Open issue number'},'15')
   await view.press({text:'Preview issue'})
   assert.ok(view.find({text:'Review me'}))
@@ -625,32 +965,38 @@ test('a maintainer reviews the full issue and digest before a separate ready con
   assert.ok(view.find({text:digest}))
   assert.equal(writes.length,0)
   await view.press({text:'Confirm ready designation'})
-  assert.deepEqual(writes,[{...selection,digest}])
+  assert.deepEqual(writes,[{...selection,digest,intent}])
   assert.ok(view.find({text:'Ready designation confirmed for #15'}))
   await view.unmount()
 })
 
-test('workstation reports show assigned agents, expire, and require explicit sharing', async () => {
-  const target = {projectId:'one',fullName:'team/repo',nodeId:'repo'}
-  const actions: DashboardAction[] = []
-  const data: DashboardSnapshot = {...fresh,onboarded:true,repositoryId:'one',presence:{
-    enabled:false,target,status:'waiting',rows:[
-      {id:'11111111-1111-4111-8111-111111111111',at:Date.now(),assigned:0},
-      {id:'22222222-2222-4222-8222-222222222222',at:Date.now()-31*60_000,assigned:2}
+test('project stations require a fresh named report, ignore the local duplicate, and share a name only after confirmation',async()=>{
+  const target={projectId:'one',fullName:'team/repo',nodeId:'repo'}
+  const commands=operatorCommands(), confirmations:unknown[]=[]
+  const now=Date.now(), here='11111111-1111-4111-8111-111111111111'
+  const data:DashboardSnapshot={...fresh,onboarded:true,repositoryId:'one',observedRepository:target.fullName,issueRepository:target,localInstallation:here,
+    presence:{enabled:false,target,status:'waiting',rows:[
+      {id:here,name:'Obsolete local display',at:now,assigned:0},
+      {id:'peer',name:'Studio Peer',at:now,assigned:0},
+      {id:'stale',name:'Stale host',at:now-31*60_000,assigned:1},
+      {id:'future',name:'Future host',at:now+600_000,assigned:2},
+      {id:'anonymous',at:now,assigned:1}
     ]}}
-  const host = mockHost({requests:{'dashboard.inventory':()=>inventory, 'dashboard.overview':()=>({observedAt:1,partial:false,projects:[]}), 'dashboard.get':()=>data,'dashboard.action':action=>{
-    actions.push(action)
-    return data
-  }}})
-  const view = await mount(panel,{host})
-  assert.deepEqual(actions,[])
+  const view=await mount(panel,{host:mockHost({requests:{
+    'dashboard.inventory':()=>({...inventory,localStation:{name:'Local studio',at:now}}),
+    'dashboard.overview':()=>({observedAt:1,partial:false,projects:[]}), 'dashboard.get':()=>data,
+    'operator.accept':()=>true,'operator.selection':commands.select, 'operator.confirm':input=>{confirmations.push(input);return data}
+  }})})
   await chooseProject(view,'Example')
-  assert.ok(view.find({text:/0 agents assigned/}))
-  assert.ok(view.find({type:'Badge',text:'Idle'}))
-  assert.ok(view.find({text:/Offline or sharing stopped/}))
-  await view.toggle({type:'Collapsible',label:'Workflow policies'})
-  await view.press({text:'Share workstation presence'})
-  assert.deepEqual(actions,[{type:'setPresence',repository:target,enabled:true}])
+  assert.ok(view.find({type:'Row',text:'Local studio Connected'}))
+  assert.ok(view.find({type:'Row',text:'Studio Peer Connected'}))
+  assert.equal(view.findAll({type:'Badge',text:'Connected'}).length,2)
+  assert.equal(view.find({type:'Text',text:/This workstation|Obsolete local display|Stale host|Future host|anonymous/}),null)
+  assert.deepEqual(confirmations,[])
+  const intent=await commands.open(view,'presence')
+  await view.press({text:'Share Local studio with the team'})
+  assert.deepEqual(confirmations,[{intent,enabled:true,shareName:'Local studio'}])
+  await view.unmount()
 })
 test('All lists projects in the picker and distinguishes partial project discovery from partial session counts',async()=>{
   const projects: ProjectInventory['projects'] = Array.from({length:10},(_,i)=>({
@@ -689,17 +1035,32 @@ test('locked coordinator leaves other projects inspectable and All targets emerg
   const running:DashboardSnapshot={...fresh,status:'Running',controls:['emergencyStop'],repositoryId:'one',resources:{assigned:7}}
   const view=await mount(panel,{host:mockHost({requests:{
     'dashboard.inventory':()=>({partial:false,projects:[local,secondary,remote]}),'dashboard.overview':()=>({observedAt:1,partial:false,projects:[]}), 'dashboard.get':()=>running,
+    'dashboard.repositoryActivity':({projectId})=>{assert.equal(projectId,secondary.id);const a=ordinary('studio/secondary'); a.pulls[0].updatedAt=Date.now(); return a},
     'dashboard.action':action=>{actions.push(action);return {...running,revision:2,status:'Stopped',controls:[]}}
   }})})
   await chooseProject(view,'Other repository')
-  assert.ok(view.find({text:'Read-only project view.'}))
-  await view.toggle({type:'Collapsible',label:'Project details'})
-  assert.ok(view.find({text:'7'}))
+  assert.equal(view.find({type:'Row',text:'Live task pipeline GitHub'})?.props.justify,'between')
+  assert.equal(view.find({type:'Link',text:'GitHub'})?.props.href,'https://github.com/studio/secondary')
+  assert.ok(view.find({type:'Row',text:'Quality-gated merging Unknown'}))
+  assert.equal(view.find({text:'Read-only project view.'}),null)
+  assert.equal(view.find({type:'Collapsible',label:'Project details'}),null)
+  assert.equal(view.find({type:'Button',text:'Manage project'}),null)
+  await view.press(activityButton)
+  assert.ok(view.find({type:'Heading',text:'Project activity'}))
+  assert.equal(view.find({text:'Read-only project view.'}),null)
+  assert.equal(view.find({type:'Button',text:'Manage project'}),null)
+  assert.equal(view.find({type:'Collapsible',label:'Project details'}),null)
+  assert.ok(view.find({text:/Restore Windows cache/}))
   assert.equal(view.find({text:'7 Autopilot roles assigned'}),null)
   assert.equal(view.find({text:'Settings'}),null)
+  await view.press(backToDashboard)
   await chooseProject(view,'Remote folder')
-  if (!view.find({text:/Folder.*Remote.*Hidden/})) await view.toggle({type:'Collapsible',label:'Project details'})
-  assert.ok(view.find({text:/Folder.*Remote.*Hidden/}))
+  assert.equal(view.find({type:'Link',text:'GitHub'}),null)
+  await view.press(activityButton)
+  assert.ok(view.find({type:'Heading',text:'Project activity'}))
+  assert.equal(view.find({text:/Folder.*Remote.*Hidden/}),null)
+  assert.equal(view.find({text:/Restore Windows cache/}),null)
+  await view.press(backToDashboard)
   await chooseProject(view,'All')
   assert.deepEqual(actions,[])
   await view.press({text:/Emergency stop.*Example/})
@@ -749,7 +1110,9 @@ test('All and selected views show active native work once with no completed sess
   const session={projectId:'one',workspaceId:'other',workspaceName:'feature',branch:'feat/docs',provider:'codex',state:'working' as const,
     local:true,terminalId:'terminal',title:'Edit documentation'}
   const view=await mount(panel,{host:mockHost({requests:{
-    'dashboard.inventory':()=>({...inventory,nativeSessions:[session,{...session,workspaceId:'linked',branch:'feat/guide',terminalId:'independent',title:'Separate local session'},
+    'dashboard.inventory':()=>({...inventory,projects:[local,{...local,id:'two',name:'Second project'}],localStation:{name:'Main desktop',at:Date.now()},
+      nativeSessions:[session,{...session,projectId:'two',workspaceId:'other-workspace',branch:'feat/another-project'},
+      {...session,workspaceId:'linked',branch:'feat/guide',terminalId:'independent',title:'Separate local session'},
       {...session,workspaceId:'finished',terminalId:'closed',state:'done',title:'Completed local session'}]}),
     'dashboard.get':()=>({...fresh,repositoryId:null}),
     'dashboard.overview':()=>({observedAt:1,partial:false,projects:[{projectId:'one',repository:'team/repo',
@@ -757,9 +1120,12 @@ test('All and selected views show active native work once with no completed sess
       sources:{tasks:'current',stations:'current',claims:'current'}}]})
   }})})
   function verifyActiveWork() {
-    assert.ok(view.find({text:'This workstation'}))
-    assert.equal(view.findAll({type:'Text',text:'Edit documentation'}).length,1)
-    assert.equal(view.findAll({type:'Text',text:'Separate local session'}).length,1)
+    assert.ok(view.find({type:'Heading',text:'Active branches'}))
+    assert.ok(view.find({type:'Row',text:'Main desktop Connected'}))
+    assert.equal(view.find({text:'This workstation'}),null)
+    assert.equal(view.findAll({type:'Text',text:'feat/docs'}).length,1)
+    assert.equal(view.findAll({type:'Text',text:'feat/guide'}).length,1)
+    assert.equal(view.find({type:'Text',text:'feat/another-project'}),null)
     assert.equal(view.find({text:'Completed local session'}),null)
     assert.equal(view.find({type:'Collapsible',label:'Orca activity'}),null)
     assert.equal(view.find({type:'Collapsible',label:'Orca sessions'}),null)
@@ -771,8 +1137,8 @@ test('All and selected views show active native work once with no completed sess
   assert.equal(view.find({text:'Protected default branch'}),null)
   assert.equal(view.find({text:'Pat'}),null)
   await view.press({type:'ListItem',text:/Review update/})
-  assert.ok(view.find({text:'Open issue'}))
-  assert.ok(view.find({text:'Open project'}))
+  assert.ok(view.find({type:'Button',text:'Open agent'})?.props.disabled)
+  assert.ok(view.find({type:'Row',text:'Open agent View on GitHub Orca Tasks'}))
   const live:DashboardSnapshot={...fresh,onboarded:true,revision:3,issueRepository:{projectId:'one',fullName:'team/repo',nodeId:'node'},
     tasks:[{...dashboardTask,title:'Live reviewer handoff',state:'AWAITING_APPROVAL'}]}
   await view.post('dashboard.changed',live)

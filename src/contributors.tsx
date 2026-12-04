@@ -69,12 +69,11 @@ export function contributors(activities: readonly RepositoryActivity[]) {
   const rows = [...people.values()].sort((a, b) =>
     (b.pulls.size + b.issues.size) - (a.pulls.size + a.issues.size) || a.login.localeCompare(b.login))
   return <Stack gap="sm">
-    {partial && <Text size="xs" muted>Partial activity</Text>}
     {rows.slice(0, limit).map(({login, pulls, issues, item}) => <Stack key={login} gap="none">
       <Row gap="xs" align="center">
         <Box grow minWidth={0}><Text size="sm" weight="semibold" truncate>{'@' + login}</Text></Box>
-        <Text size="xs" muted truncate>{[pulls.size && (pulls.size + (pulls.size === 1 ? ' open PR' : ' open PRs')),
-          issues.size && (issues.size + (issues.size === 1 ? ' assigned issue' : ' assigned issues'))].filter(Boolean).join(' · ')}</Text>
+        <Text size="xs" muted truncate>{[pulls.size && (pulls.size + (partial ? '+ open PRs' : pulls.size === 1 ? ' open PR' : ' open PRs')),
+          issues.size && (issues.size + (partial ? '+ assigned issues' : issues.size === 1 ? ' assigned issue' : ' assigned issues'))].filter(Boolean).join(' · ')}</Text>
         <Box shrink={false}>{workReference(item)}</Box>
       </Row>
       {repositories.size > 1 && <Text size="xs" muted truncate>{item.repository}</Text>}

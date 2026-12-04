@@ -1,10 +1,10 @@
 import { Stack } from 'orca'
-import { assert, mount, test } from 'orca/testing'
+import { assert, mockHost, mount, test } from 'orca/testing'
 import type { DashboardTask } from './protocol'
 import type { RepositoryActivity } from './repository-activity'
 import { collectRepositoryWork, linkedPulls, repositoryWork } from './repository-work'
 
-const tabs={type:'Tabs',label:'Repository work'}
+const filter={type:'Tabs',label:'Repository work'}
 const title='Align the Windows cache layout with the Linux runner and preserve pinned artifacts'
 const pull={number:14,title,url:'',author:'mira',base:'main',head:'a'.repeat(40),
   draft:false,merged:false,review:'APPROVED',reviewers:['dan'],checks:'SOME_SKIPPED',checkNote:'1 skipped',
@@ -15,9 +15,21 @@ function activity(repository:string):RepositoryActivity {
     issues:[{number:9,title:'Windows cache layout',url:'',labels:['working','infrastructure'],assignees:['mira','jules']}]}
 }
 
-test('open, issue and merged disclosures retain full evidence and verified links in a shared repository list',async()=>{
+test('all three disclosures show only two adjacent buttons and open the matching item on GitHub',async()=>{
   const app=activity('team/app'), docs=activity('team/docs')
-  const view=await mount(()=>repositoryWork(collectRepositoryWork([app,docs].map(activity=>({activity,tasks:[]}))),false)!)
+  let opened=0
+  const host=mockHost({results:{'shell.openExternal':{opened:true}},
+    requests:{'dashboard.openTasks':()=>{opened++; return {ran:true as const}}}})
+  const view=await mount(()=>repositoryWork(collectRepositoryWork([app,docs].map(activity=>({activity,tasks:[]}))),false)!,{host})
+  assert.deepEqual(view.findAll({type:'Tab'}).map(tab=>tab.label),['Open PRs 2','Issues 2','Merged 2'])
+  const strip=view.findAll({type:'Row'}).find(row=>row.props.justify==='center')
+  assert.ok(strip)
+  assert.ok(view.find(filter)?.path.startsWith(strip.path))
+  assert.ok(view.find({type:'Text',text:'Open PRs, results 1 to 2 of 2'}))
+  const list=view.find({type:'List',label:'Open PRs results'})
+  assert.ok(list)
+  assert.equal(list.path.startsWith(strip.path),false)
+  assert.equal(view.find({text:'Partial repository activity'}),null)
   const pulls=view.findAll({type:'ListItem',text:/^#14 /})
   assert.deepEqual(pulls.map(row=>row.text),[
     '#14 '+title+' File overlap #21 +1 @mira · team/app',
@@ -26,61 +38,119 @@ test('open, issue and merged disclosures retain full evidence and verified links
   assert.equal(view.find({type:'Link'}),null)
   await view.press(pulls[0])
   assert.equal(view.find({type:'Text',text:'#14 '+title})?.props.truncate,false)
-  assert.ok(view.find({text:'Approved · @dan'}))
-  assert.ok(view.find({text:'Head '+pull.head}))
-  assert.ok(view.find({text:'Some checks skipped (1 skipped)'}))
-  assert.ok(view.find({text:'File overlap check incomplete'}))
-  assert.ok(view.find({text:'Repository evidence is incomplete'}))
-  assert.deepEqual(view.findAll({type:'Link'}).map(link=>link.props.href),[
-    'https://github.com/team/app/pull/14','https://github.com/team/app/issues/9',
-    'https://github.com/team/app/pull/21','https://github.com/team/app/pull/22'])
+  function checkButtons() {
+    const row=view.find({type:'Row',text:'Open Orca Tasks View on GitHub'})
+    assert.ok(row)
+    assert.deepEqual(view.findAll({type:'Button'}).map(button=>[button.text,button.path.startsWith(row.path)]),
+      [['Open Orca Tasks',true],['View on GitHub',true]])
+    assert.equal(view.find({type:'Input'}),null)
+    assert.equal(view.find({type:'Link'}),null)
+    const detail=view.findAll({type:'ListItem'}).find(item=>item.text.includes('Open Orca Tasks'))
+    assert.equal(detail?.text,'Open Orca Tasks View on GitHub')
+  }
+  checkButtons()
+  assert.deepEqual(host.callsOf('shell.openExternal'),[])
+  await view.press({type:'Button',text:'View on GitHub'})
+  assert.equal(opened,0)
+  await view.press({type:'Button',text:'Open Orca Tasks'})
+  assert.equal(opened,1)
+  assert.equal(view.find(filter)?.props.value,'open')
+  checkButtons()
 
-  await view.select(tabs,'issues')
+  await view.select(filter,'issues')
+  await view.rerender()
+  assert.equal(view.find(filter)?.props.value,'issues')
+  assert.ok(view.find({type:'List',label:'Issues results'}))
+  assert.equal(view.find({type:'List',label:'Open PRs results'}),null)
   assert.equal(view.find({type:'Link'}),null)
   const issue=view.findAll({type:'ListItem',text:/^#9 Windows cache layout/})[1]
   assert.match(issue.text,/2 linked PRs.*@mira \+1 · team\/docs/)
   await view.press(issue)
-  assert.ok(view.find({text:'team/docs · @mira · @jules'}))
-  assert.ok(view.find({text:'working · infrastructure'}))
-  assert.deepEqual(view.findAll({type:'Link'}).map(link=>link.props.href),[
-    'https://github.com/team/docs/issues/9','https://github.com/team/docs/pull/14','https://github.com/team/docs/pull/3'])
+  checkButtons()
+  await view.press({type:'Button',text:'View on GitHub'})
+  await view.press({type:'Button',text:'Open Orca Tasks'})
+  assert.equal(opened,2)
 
-  await view.select(tabs,'merged')
+  await view.select(filter,'merged')
   const merged=view.findAll({type:'ListItem',text:/^#3 Fix startup/})[0]
   assert.match(merged.text,/Merged.*@mira · team\/app/)
   assert.equal(view.find({type:'Link'}),null)
   await view.press(merged)
-  assert.equal(view.find({type:'Link',text:'PR #3'})?.props.href,'https://github.com/team/app/pull/3')
-  await view.select(tabs,'open')
+  checkButtons()
+  await view.press({type:'Button',text:'View on GitHub'})
+  await view.press({type:'Button',text:'Open Orca Tasks'})
+  assert.equal(opened,3)
+  assert.deepEqual(host.callsOf('shell.openExternal'),[
+    {url:'https://github.com/team/app/pull/14'},{url:'https://github.com/team/docs/issues/9'},
+    {url:'https://github.com/team/app/pull/3'}])
+  assert.deepEqual(host.refusals,[])
+  await view.select(filter,'open')
   assert.equal(view.find({type:'Link'}),null)
   assert.deepEqual(view.errors,[])
   assert.deepEqual(view.warnings,[])
   await view.unmount()
 })
 
-test('a new head, repository or page closes expanded PR evidence',async()=>{
+test('a new head, repository or page closes the old item actions',async()=>{
   const app=activity('team/app')
-  app.pulls=Array.from({length:4},(_,i)=>({...pull,number:14+i}))
-  const view=await mount(()=>repositoryWork(collectRepositoryWork([{activity:app,tasks:[]}]),false)!)
+  app.pulls=Array.from({length:6},(_,i)=>({...pull,number:14+i}))
+  const host=mockHost({results:{'shell.openExternal':{opened:true}}})
+  const view=await mount(()=>repositoryWork(collectRepositoryWork([{activity:app,tasks:[]}]),false)!,{host})
+  const action={type:'Button' as const,text:'View on GitHub'}
+  assert.equal(view.find({type:'RelativeTime'}),null)
+  assert.equal(view.find({text:'team/app · main'}),null)
   const row={type:'ListItem',text:/^#14 /}
   await view.press(row)
   app.pulls[0]={...pull,head:'b'.repeat(40),checks:'PENDING',checkNote:'',review:'REVIEW_REQUIRED',reviewers:[]}
   await view.rerender()
-  assert.equal(view.find({type:'Link'}),null)
+  assert.equal(view.find(action),null)
   await view.press(row)
-  assert.ok(view.find({text:'Checks pending'}))
-  assert.equal(view.find({text:'Approved · @dan'}),null)
+  assert.ok(view.find(action))
   await view.press({text:'Next items'})
   assert.equal(view.find(row),null)
+  assert.ok(view.find({type:'Text',text:'Open PRs, results 6 to 6 of 6'}))
   await view.press({text:'Previous items'})
-  assert.equal(view.find({type:'Link'}),null)
+  assert.equal(view.find(action),null)
   await view.press(row)
   app.repository='team/replacement'
   await view.rerender()
-  assert.equal(view.find({type:'Link'}),null)
+  assert.equal(view.find(action),null)
   await view.press(row)
-  assert.equal(view.find({type:'Link',text:'PR #14'})?.props.href,'https://github.com/team/replacement/pull/14')
+  await view.press(action)
+  assert.deepEqual(host.callsOf('shell.openExternal'),[{url:'https://github.com/team/replacement/pull/14'}])
   assert.deepEqual(view.errors,[])
+  await view.unmount()
+})
+
+test('all three tabs page through dated then undated results in fives',async()=>{
+  const app=activity('team/app')
+  const stamps=[undefined,20,10,40,20,undefined,30]
+  app.issues=stamps.map((updatedAt,i)=>({...app.issues[0],number:i+1,updatedAt}))
+  app.pulls=stamps.flatMap((updatedAt,i)=>[
+    {...pull,number:101+i,updatedAt},{...pull,number:201+i,merged:true,updatedAt}])
+  const view=await mount(()=>repositoryWork(collectRepositoryWork([{activity:app,tasks:[]}]),false)!)
+  for (const [tab,label,offset] of [['open','Open PRs',100],['issues','Issues',0],['merged','Merged',200]] as const) {
+    await view.select(filter,tab)
+    assert.ok(view.find({text:label+', results 1 to 5 of 7'}))
+    const numbers=()=>view.findAll({type:'ListItem'}).map(row=>Number(/^#(\d+)/.exec(row.text)?.[1])-offset)
+    assert.deepEqual(numbers(),[4,7,5,2,3])
+    await view.press({text:'Next items'})
+    assert.ok(view.find({text:label+', results 6 to 7 of 7'}))
+    assert.deepEqual(numbers(),[1,6])
+  }
+  await view.unmount()
+})
+
+test('an unavailable Tasks command can be retried and the GitHub button remains available',async()=>{
+  const app=activity('team/app')
+  const view=await mount(()=>repositoryWork(collectRepositoryWork([{activity:app,tasks:[]}]),false)!,{
+    host:mockHost({requests:{'dashboard.openTasks':()=>{throw new Error('Desktop unavailable')}}})})
+  await view.select(filter,'issues')
+  await view.press({type:'ListItem',text:/^#9 /})
+  await view.press({type:'Button',text:'Open Orca Tasks'})
+  assert.ok(view.find({type:'Text',text:/Could not open Orca Tasks/}))
+  assert.ok(view.find({type:'Button',text:'View on GitHub'}))
+  assert.ok(!view.find({type:'Button',text:'Open Orca Tasks'})?.props.disabled)
   await view.unmount()
 })
 
@@ -96,6 +166,10 @@ test('tracked issues disclose their own paginated PR evidence',async()=>{
   await view.rerender()
   await view.press({type:'ListItem',text:/^#14 /})
   assert.equal(view.find({type:'Link',text:'Pipeline #9'})?.props.href,'https://github.com/team/app/issues/9')
+  assert.ok(view.find({text:'Approved · @dan'}))
+  assert.ok(view.find({text:'Some checks skipped (1 skipped)'}))
+  assert.ok(view.find({text:'Head '+pull.head}))
+  assert.ok(view.find({text:'File overlap check incomplete'}))
   await view.press({text:'Next PR'})
   assert.ok(view.find({type:'ListItem',text:/^#3 Fix startup/}))
   assert.equal(view.find({type:'Link'}),null)
