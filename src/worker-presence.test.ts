@@ -87,6 +87,7 @@ test('fresh desktops exchange consented working branches while scheduler discove
     assert.equal(result.onboarded,false)
     assert.equal(result.status,'Idle')
     assert.deepEqual(result.presence?.rows[0].branches,[{branch:'feature/a',provider:'codex'}])
+    assert.equal(result.presence?.rows[0].workingAgents,2)
     assert.equal(result.localInstallation,result.presence?.rows[0].id)
     const connected=await reader.select('a')
     assert.equal(connected.presence?.enabled,false)
@@ -98,6 +99,7 @@ test('fresh desktops exchange consented working branches while scheduler discove
     const writes=producer.calls.filter(c=>c.own)
     assert.deepEqual(writes.map(c=>c.node),['node-team/a','node-team/a'])
     assert.deepEqual(writes[1].own?.branches,[{branch:'feature/a',provider:'codex'}])
+    assert.equal(writes[1].own?.workingAgents,2)
     assert.equal(writes[1].account,'viewer')
     const dashboard=producer.host.data().storage['dashboard.v1'] as {profiles:{consent:string}[]}
     assert.ok(dashboard.profiles.every(p=>p.consent===''))
