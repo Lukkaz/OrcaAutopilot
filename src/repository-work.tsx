@@ -1,4 +1,4 @@
-import { atom, Badge, Box, Button, Link, read, RelativeTime, Row, set, Stack, Tab, Tabs, Text, type Tone } from 'orca'
+import { atom, Badge, Box, Button, Link, List, ListItem, read, RelativeTime, Row, set, Stack, Tab, Tabs, Text, type Tone } from 'orca'
 import type { DashboardTask } from './protocol'
 import type { RepositoryActivity } from './repository-activity'
 
@@ -7,25 +7,27 @@ type Issue = RepositoryActivity['issues'][number]
 export type RepositorySource = { activity:RepositoryActivity; tasks:DashboardTask[] }
 const tab = atom<string | null>(null)
 const page = atom(0)
+const expandedItem=atom<string|null>(null)
 const linkedPage=atom<{key:string;page:number}|null>(null)
 export function resetRepositoryView() {
+  set(expandedItem,null)
   set(tab,null)
   set(page,0)
   set(linkedPage,null)
 }
 
-function pullState(pr:Pull):{label:string;tone:Tone;priority:number} {
-  if (pr.merged) return {label:'Merged',tone:'success',priority:5}
-  if (pr.baseStatus==='conflict') return {label:'Merge conflict',tone:'danger',priority:-1}
-  if (pr.baseStatus==='behind') return {label:'Update branch',tone:'warning',priority:0}
-  if (pr.baseStatus==='blocked') return {label:'Merge blocked',tone:'warning',priority:0}
-  if (/fail|error|cancel/i.test(pr.checks)) return {label:'Checks failed',tone:'danger',priority:0}
-  if (/changes.requested/i.test(pr.review)) return {label:'Changes requested',tone:'warning',priority:0}
-  if (pr.draft) return {label:'Draft',tone:'neutral',priority:4}
-  if (/required|requested|no_current_head_approval|commented|^none$/i.test(pr.review)) return {label:'Awaiting review',tone:'warning',priority:1}
-  if (/expected|pending|running|progress|queued/i.test(pr.checks)) return {label:'Checks pending',tone:'accent',priority:2}
-  if (/^approved$/i.test(pr.review)) return {label:'Approved',tone:'success',priority:3}
-  return {label:'Open',tone:'neutral',priority:3}
+function pullState(pr:Pull):{label:string;priority:number} {
+  if (pr.merged) return {label:'Merged',priority:5}
+  if (pr.baseStatus==='conflict') return {label:'Merge conflict',priority:-1}
+  if (pr.baseStatus==='behind') return {label:'Update branch',priority:0}
+  if (pr.baseStatus==='blocked') return {label:'Merge blocked',priority:0}
+  if (/fail|error|cancel/i.test(pr.checks)) return {label:'Checks failed',priority:0}
+  if (/changes.requested/i.test(pr.review)) return {label:'Changes requested',priority:0}
+  if (pr.draft) return {label:'Draft',priority:4}
+  if (/required|requested|no_current_head_approval|commented|^none$/i.test(pr.review)) return {label:'Awaiting review',priority:1}
+  if (/expected|pending|running|progress|queued/i.test(pr.checks)) return {label:'Checks pending',priority:2}
+  if (/^approved$/i.test(pr.review)) return {label:'Approved',priority:3}
+  return {label:'Open',priority:3}
 }
 function itemUrl(repository:string, kind:'issues'|'pull', number:number) {
   if (/^[a-z0-9-]+\/[a-z0-9_.-]+$/i.test(repository) && Number.isSafeInteger(number) && number>0)
@@ -45,44 +47,90 @@ function checkEvidence(pr:Pull) {
     SOME_SKIPPED:'Some checks skipped',NEUTRAL:'Neutral checks',UNKNOWN:'Checks unknown'}
   return (labels[pr.checks] ?? 'Checks '+evidence(pr.checks))+(pr.checkNote?' ('+pr.checkNote+')':'')
 }
-function pullRow(repository:string, pr:Pull, showRepository:boolean, trackedIssues: Set<number>) {
-  const state=pullState(pr)
-  return <Stack key={repository+'/'+pr.number} gap="xs">
-    <Row justify="between" gap="sm" align="start">
-      <Box grow minWidth={0}><Text weight="semibold"><Link href={itemUrl(repository,'pull',pr.number)}>{'#'+pr.number}</Link>{' '+pr.title}</Text></Box>
-      <Box shrink={false}><Badge tone={state.tone}>{state.label}</Badge></Box>
+type PullRow = {activity:RepositoryActivity; pr:Pull; tracked:Set<number>}
+type IssueRow = {activity:RepositoryActivity; issue:Issue}
+const activeLabel=/^(?:(?:status|state)[:/ -]+)?(?:taken|working|in[ -]progress)$/i
+
+function itemHeading(key:string, open:boolean, title:string, owner:string, signal:string, tone?:Tone) {
+  return <List><ListItem icon={open?'collapse':'next'} current={open}
+    onPress={()=>set(expandedItem,open?null:key)}>
+    <Text size="sm" weight="semibold" truncate={!open}>{title}</Text>
+    <Row gap="sm" align="center">
+      {tone ? <Badge tone={tone}>{signal}</Badge> : <Text size="xs">{signal}</Text>}
+      <Box grow minWidth={0}><Text size="xs" muted truncate>{owner}</Text></Box>
     </Row>
-    <Text size="sm">{(pr.author?'@'+pr.author:'Unknown author')+' → '+pr.base+(showRepository?' · '+repository:'')}</Text>
-    <Text muted size="xs">{reviewEvidence(pr)+' · '+checkEvidence(pr)+' · '+pr.head.slice(0,7)}</Text>
-    {pr.issues.length>0 && <Row gap="xs" wrap>{pr.issues.map(n=><Link key={n} href={itemUrl(repository,'issues',n)}>{(trackedIssues.has(n)?'Pipeline #':'Issue #')+n}</Link>)}</Row>}
-    {!!pr.overlaps?.length && <Row gap="xs" wrap><Text tone="warning" size="xs">Files also changed in</Text>
-      {pr.overlaps.map(n=><Link key={n} href={itemUrl(repository,'pull',n)}>{'PR #'+n}</Link>)}</Row>}
-    {pr.pathsPartial && <Text muted size="xs">File overlap check incomplete</Text>}
+  </ListItem></List>
+}
+
+function pullRow({activity,pr,tracked}:PullRow, showRepository:boolean, group:string) {
+  const {repository}=activity
+  const key=JSON.stringify([group,repository,pr.number,pr.head])
+  const open=read(expandedItem)===key
+  const state=pullState(pr)
+  const overlaps=pr.overlaps ?? []
+  const showOverlap=!pr.merged && state.priority>0 && overlaps.length>0
+  const signal=showOverlap
+    ? 'File overlap #'+overlaps[0]+(overlaps.length>1?' +'+(overlaps.length-1):'')
+    : state.label
+  const author=pr.author?'@'+pr.author:'Unknown author'
+  const tone=pr.baseStatus==='conflict' || state.label==='Checks failed' ? 'danger' :
+    showOverlap || state.priority===0 ? 'warning' : undefined
+  return <Stack key={key} gap="xs">
+    {itemHeading(key,open,'#'+pr.number+' '+pr.title,showRepository?author+' · '+repository:author,signal,tone)}
+    {open && <Box gap="xs" paddingX="sm">
+      <Text size="xs" muted>{[repository,author,'Base '+pr.base].join(' · ')}</Text>
+      <Text size="xs">{'Head '+pr.head}</Text>
+      <Text size="sm">{reviewEvidence(pr)}</Text>
+      <Text size="sm">{checkEvidence(pr)}</Text>
+      {showOverlap && pr.draft && <Text size="xs">Draft</Text>}
+      <Row gap="sm" wrap>
+        <Link href={itemUrl(repository,'pull',pr.number)}>{'PR #'+pr.number}</Link>
+        {pr.issues.map(n=><Link key={n} href={itemUrl(repository,'issues',n)}>{(tracked.has(n)?'Pipeline #':'Issue #')+n}</Link>)}
+      </Row>
+      {overlaps.length>0 && <Row gap="sm" wrap><Text size="xs">Files also changed in</Text>
+        {overlaps.map(n=><Link key={n} href={itemUrl(repository,'pull',n)}>{'PR #'+n}</Link>)}</Row>}
+      {pr.pathsPartial && <Text muted size="xs">File overlap check incomplete</Text>}
+      {activity.partial && <Text muted size="xs">Repository evidence is incomplete</Text>}
+    </Box>}
   </Stack>
 }
 
-function issueRow(repository:string, issue:Issue, showRepository:boolean) {
-  return <Stack key={repository+'/'+issue.number} gap="xs">
-    <Text weight="semibold"><Link href={itemUrl(repository,'issues',issue.number)}>{'#'+issue.number}</Link>{' '+issue.title}</Text>
-    <Text size="sm">{[issue.assignees.map(name=>'@'+name).join(', ') || 'Unassigned',showRepository?repository:''].filter(Boolean).join(' · ')}</Text>
-    {issue.labels.length>0 && <Text size="xs" muted>{issue.labels.join(' · ')}</Text>}
+function issueRow({activity,issue}:IssueRow, showRepository:boolean) {
+  const {repository}=activity
+  const key=JSON.stringify(['issues',repository,issue.number])
+  const open=read(expandedItem)===key
+  const linked=activity.pulls.filter(pr=>pr.issues.includes(issue.number))
+  const signal=linked.length ? linked.length+(linked.length===1?' linked PR':' linked PRs') :
+    issue.labels.find(label=>activeLabel.test(label)) ?? 'Open'
+  const owner=issue.assignees.length ? '@'+issue.assignees[0]+(issue.assignees.length>1?' +'+(issue.assignees.length-1):'') : 'Unassigned'
+  return <Stack key={key} gap="xs">
+    {itemHeading(key,open,'#'+issue.number+' '+issue.title,showRepository?owner+' · '+repository:owner,signal)}
+    {open && <Box gap="xs" paddingX="sm">
+      <Text size="xs" muted>{[repository,...issue.assignees.map(name=>'@'+name)].join(' · ')}</Text>
+      {issue.labels.length>0 && <Text size="xs">{issue.labels.join(' · ')}</Text>}
+      <Row wrap gap="sm">
+        <Link href={itemUrl(repository,'issues',issue.number)}>{'Issue #'+issue.number}</Link>
+        {linked.map(pr=><Link key={pr.number} href={itemUrl(repository,'pull',pr.number)}>{'PR #'+pr.number}</Link>)}
+      </Row>
+      {activity.partial && <Text muted size="xs">Repository evidence is incomplete</Text>}
+    </Box>}
   </Stack>
 }
 export function collectRepositoryWork(sources:RepositorySource[], unavailable?:string, loading=false) {
-  const pulls:{repository:string;pr:Pull;tracked:Set<number>}[]=[]
-  const issues:{repository:string;issue:Issue}[]=[]
-  const taskPulls=new Map<DashboardTask,{repository:string;pr:Pull;tracked:Set<number>}[]>()
+  const pulls:PullRow[]=[]
+  const issues:IssueRow[]=[]
+  const taskPulls=new Map<DashboardTask,PullRow[]>()
   const totals={Queued:0,Active:0,Review:0,Merged:0}
   for (const {activity,tasks} of sources) {
     const tracked=new Set(tasks.map(t=>Number(t.issue.replace(/^#/,''))))
     const closing=new Set(activity.pulls.flatMap(pr=>pr.issues))
     for (const issue of activity.issues) {
       if (tracked.has(issue.number)) continue
-      issues.push({repository:activity.repository,issue})
-      if (!closing.has(issue.number) && issue.assignees.length && issue.labels.some(label=>/^(?:(?:status|state)[:/ -]+)?(?:taken|working|in[ -]progress)$/i.test(label))) totals.Active++
+      issues.push({activity,issue})
+      if (!closing.has(issue.number) && issue.assignees.length && issue.labels.some(label=>activeLabel.test(label))) totals.Active++
     }
     for (const pr of activity.pulls) {
-      const row={repository:activity.repository,pr,tracked}
+      const row={activity,pr,tracked}
       const owner=tasks.find(t=>t.pr?.toLowerCase()===pr.url.toLowerCase()) ??
         tasks.find(t=>pr.issues.includes(Number(t.issue.replace(/^#/,''))))
       if (owner) {
@@ -105,18 +153,18 @@ export function collectRepositoryWork(sources:RepositorySource[], unavailable?:s
 export type RepositoryWork = ReturnType<typeof collectRepositoryWork>
 export function linkedPulls(work:RepositoryWork, task:DashboardTask, expanded:boolean) {
   const linked=work.taskPulls.get(task) ?? []
-  if (!linked.length) return null
-  const key=linked[0].repository+'/'+task.issue
+  if (!expanded || !linked.length) return null
+  const key=linked[0].activity.repository+'/'+task.id
   const saved=read(linkedPage)
-  const current=expanded && saved?.key===key ? Math.min(saved.page,linked.length-1) : 0
+  const current=saved?.key===key ? Math.min(saved.page,linked.length-1) : 0
   const row=linked[current]
   return <Stack gap="xs">
-    {pullRow(row.repository,row.pr,false,row.tracked)}
-    {linked.length>1 && (expanded ? <Row gap="xs" align="center">
+    {pullRow(row,false,'task/'+key)}
+    {linked.length>1 && <Row gap="xs" align="center">
       <Button size="xs" variant="ghost" disabled={!current} onPress={()=>set(linkedPage,{key,page:current-1})}>Previous PR</Button>
       <Text muted size="xs">{current+1} / {linked.length}</Text>
       <Button size="xs" variant="ghost" disabled={current+1===linked.length} onPress={()=>set(linkedPage,{key,page:current+1})}>Next PR</Button>
-    </Row> : <Text muted size="xs">{linked.length+' linked PRs · Expand task to inspect'}</Text>)}
+    </Row>}
   </Stack>
 }
 export function repositoryWork(work:RepositoryWork, hasTasks:boolean) {
@@ -126,6 +174,7 @@ export function repositoryWork(work:RepositoryWork, hasTasks:boolean) {
   const group=groups.find(g=>g.key===read(tab) && g.count) ?? groups.find(g=>g.count)
   const pages=group ? Math.ceil(group.count/3) : 1
   const current=Math.min(read(page),pages-1)
+  function changePage(next:number) { set(expandedItem,null); set(page,next) }
   const start=current*3
   const many=sources.length>1
   const single=sources.length===1 && sources[0].activity
@@ -134,15 +183,15 @@ export function repositoryWork(work:RepositoryWork, hasTasks:boolean) {
     {loading && <Text muted>Reading repository work…</Text>}
     {unavailable && <Text muted size="sm">{unavailable}</Text>}
     {work.partial && <Text muted size="xs">Partial repository activity</Text>}
-    {group && <Tabs label="Repository work" value={group.key} onChange={value=>{set(tab,value);set(page,0)}}>
+    {group && <Tabs label="Repository work" value={group.key} onChange={value=>{set(expandedItem,null);set(tab,value);set(page,0)}}>
       {groups.filter(g=>g.count).map(g=><Tab key={g.key} value={g.key} label={g.name+' '+g.count}>
         {group.key===g.key && <Stack gap="sm">
-          {g.key==='issues' ? issues.slice(start,start+3).map(row=>issueRow(row.repository,row.issue,many)) :
-            (g.key==='merged'?merged:open).slice(start,start+3).map(row=>pullRow(row.repository,row.pr,many,row.tracked))}
+          {g.key==='issues' ? issues.slice(start,start+3).map(row=>issueRow(row,many)) :
+            (g.key==='merged'?merged:open).slice(start,start+3).map(row=>pullRow(row,many,g.key))}
           {pages>1 && <Row justify="between" align="center">
-            <Button size="xs" variant="ghost" disabled={!current} onPress={()=>set(page,current-1)}>Previous items</Button>
+            <Button size="xs" variant="ghost" disabled={!current} onPress={()=>changePage(current-1)}>Previous items</Button>
             <Text size="xs" muted>{current+1} / {pages}</Text>
-            <Button size="xs" variant="ghost" disabled={current+1>=pages} onPress={()=>set(page,current+1)}>Next items</Button>
+            <Button size="xs" variant="ghost" disabled={current+1>=pages} onPress={()=>changePage(current+1)}>Next items</Button>
           </Row>}
         </Stack>}
       </Tab>)}

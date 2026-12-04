@@ -43,23 +43,28 @@ test('All and an unonboarded selection show reviewed PRs and deduplicated studio
     'dashboard.overview':()=>({observedAt:1,partial:false,projects:[project]}),
     'dashboard.action':()=>fresh,'dashboard.repositoryActivity':({projectId})=>{assert.equal(projectId,local.id);return activity}
   }})})
-  const verify=()=>{
-    assert.ok(view.find({type:'Grid',text:/0\s*Queued\s*1\s*Active\s*1\s*Review\s*1\s*Merged/}))
-    assert.ok(view.find({text:/Restore Windows cache/}))
-    assert.ok(view.find({text:'Merge conflict'}))
-    assert.ok(view.find({text:/@mira · 1 open PR/}))
-    assert.ok(view.find({text:/Approved · @dan.*Some checks skipped.*1 skipped.*aaaaaaa/}))
+  const verify=async()=>{
+    assert.ok(view.find({type:'Grid',text:/Queued\s*0\s*Active\s*1\s*Review\s*1\s*Merged\s*1/}))
+    const row={type:'ListItem',text:/^#144 Restore Windows cache.*Merge conflict.*@mira/}
+    if (!view.find({type:'Text',text:'@mira'})) await view.toggle({type:'Collapsible',label:'GitHub contributors'})
+    assert.ok(view.find({type:'Row',text:/@mira\s*1 open PR/}))
+    assert.equal(view.find({type:'Badge',text:'Merge conflict'})?.props.tone,'danger')
+    assert.equal(view.find({text:'Approved · @dan'}),null)
+    await view.press(row)
+    assert.ok(view.find({text:'Approved · @dan'}))
+    assert.ok(view.find({text:'Some checks skipped (1 skipped)'}))
+    assert.ok(view.find({text:'Head '+'a'.repeat(40)}))
     assert.ok(view.find({text:'PR #145'}))
     assert.ok(view.find({text:'File overlap check incomplete'}))
     assert.equal(view.find({text:'No issue activity reported.'}),null)
     assert.equal(view.find({text:'Approve'}),null)
   }
-  verify()
+  await verify()
   await chooseProject(view,'Example')
-  verify()
+  await verify()
   await view.select({type:'Tabs',label:'Repository work'},'issues')
-  assert.ok(view.find({text:'@jules'}))
-  assert.ok(view.find({text:'taken'}))
+  assert.ok(view.find({type:'ListItem',text:/^#23 Inspect runner image.*taken.*@jules/}))
+  assert.equal(view.find({text:'Approved · @dan'}),null)
   assert.deepEqual(view.errors,[])
   assert.deepEqual(view.warnings,[])
   await view.unmount()
@@ -78,8 +83,9 @@ test('a tracked issue owns its linked pull and partial metrics stay lower bounds
   }})})
   await chooseProject(view,'Example')
   assert.ok(view.find({text:'Scheduled cache fix'}))
-  assert.equal(view.findAll({type:'Link',text:'#144'}).length,1)
-  assert.ok(view.find({type:'Grid',text:/—\s*Queued\s*2\+\s*Active\s*—\s*Review/}))
+  assert.equal(view.find({type:'Link',text:'PR #144'}),null)
+  assert.ok(view.find({type:'Grid',text:/Queued\s*—\s*Active\s*2\+\s*Review\s*—/}))
+  await view.toggle({type:'Collapsible',label:'Other GitHub activity'})
   assert.equal(view.find({type:'Tab',label:'Open PRs 1'}),null)
   assert.ok(view.find({text:'Partial repository activity'}))
   await view.unmount()
@@ -133,6 +139,7 @@ test('a newer overview identity failure hides stale coordinator titles and repos
   }})})
   assert.ok(view.find({text:'Private task'}))
   await chooseProject(view,'Example')
+  await view.toggle({type:'Collapsible',label:'Other GitHub activity'})
   assert.ok(view.find({text:/Restore Windows cache/}))
   project={projectId:local.id,repository:'',tasks:[],stations:[],claims:[],sources:{tasks:'unavailable',claims:'unavailable',stations:'unavailable'}}
   await view.press({label:'Refresh'})
@@ -237,31 +244,31 @@ test('inventory events refresh active estimates once per interval and back off o
 test('remaining effort follows the current assignment across aggregate and selected views',async()=>{
   const now=Date.now()
   const task:DashboardTask={id:'task-8',issue:'#8',title:'Rebuild search index',stage:'active',state:'IMPLEMENTING',role:'author',
-    journal:true,effort:{percentRemaining:40,completedUnits:6,remainingUnits:4,observedAt:now},validation:'Awaiting review',
+    effort:{percentRemaining:40,completedUnits:6,remainingUnits:4,observedAt:now},validation:'Awaiting review',
     retries:0,actions:[],dependencies:[],activity:[]}
   task.agent='codex'
   let dashboard:DashboardSnapshot={...fresh,revision:now,onboarded:true,observedRepository:'team/repo',tasks:[task],
+    totals:{queued:0,active:1,review:0,merged:0},
     ledger:{status:'current',observedAt:now,claims:[{issue:8,developer:'Mira',installation:'peer',execution:'test',
       heartbeatAt:now,expiresAt:now+60_000}]}}
   const view=await mount(panel,{host:mockHost({requests:{
     'dashboard.get':()=>dashboard,'dashboard.inventory':()=>inventory,
     'dashboard.overview':()=>({observedAt:1,partial:false,projects:[]})
   }})})
-  const bar={type:'Progress' as const,label:'#8 estimated implementation effort remaining'}
+  const bar={type:'Progress' as const,label:'#8 estimated implementation effort remaining, 4 of 10 planned units'}
   function checkAssignmentHeader() {
-    const titleRow=view.find({type:'Row',text:/Rebuild search index/})
-    assert.ok(titleRow && !titleRow.text.includes('Implementing'))
-    assert.ok(view.find({type:'Row',text:/Mira · codex.*Implementing/}))
+    assert.ok(view.find({type:'Row',text:/Rebuild search index.*Implementing/}))
+    assert.ok(view.find({type:'Text',text:'Mira'}))
   }
   checkAssignmentHeader()
-  assert.ok(view.find({text:'1 active claim'}))
+  assert.equal(view.findAll(bar).length,1)
   assert.equal(view.find(bar)?.props.value,40)
   assert.ok(view.find({text:'40% remaining'}))
   await chooseProject(view,'Example')
   checkAssignmentHeader()
   assert.equal(view.find(bar)?.props.value,40)
   await view.press({label:'Inspect #8'})
-  assert.ok(view.find({text:'4 of 10 planned effort units remaining'}))
+  assert.equal(view.findAll(bar).length,1)
   async function change(next:Partial<DashboardTask>) {
     dashboard={...dashboard,revision:dashboard.revision+1,tasks:[{...task,...next}]}
     await view.post('dashboard.changed',dashboard)
@@ -274,9 +281,9 @@ test('remaining effort follows the current assignment across aggregate and selec
   assert.ok(view.find({text:'Paused · Last agent estimate'}))
   await change({state:'REVIEWING',stage:'review',role:'reviewer',effort:undefined})
   assert.equal(view.find({type:'Progress'}),null)
-  assert.ok(view.find({text:'Review · Awaiting agent estimate'}))
+  assert.ok(view.find({text:'Awaiting agent estimate'}))
   await change({state:'REVIEWING',stage:'review',role:'reviewer',effort:{...task.effort!,completedUnits:10,remainingUnits:0,percentRemaining:0}})
-  assert.equal(view.find({type:'Progress',label:'#8 estimated review effort remaining'})?.props.value,0)
+  assert.equal(view.find({type:'Progress',label:'#8 estimated review effort remaining, 0 of 10 planned units'})?.props.value,0)
   assert.ok(view.find({type:'Badge',text:'Reviewing'}))
   await change({stage:'complete',state:'COMPLETE'})
   assert.equal(view.find({type:'Progress'}),null)
@@ -313,7 +320,7 @@ test('a newer peer handoff replaces cached stages while verified local controls 
   assert.equal(view.find({text:'Open workspace'}),null)
   await view.press({label:'Inspect #2'})
   await view.press({text:'Retry'})
-  await view.press({text:'Settings'})
+  await view.toggle({type:'Collapsible',label:'Workflow policies'})
   await view.select({label:'Automation mode'},'observe')
   assert.deepEqual(actions,[{type:'task',taskId:'current-local',action:'retry'},{type:'setMode',mode:'observe'}])
   observedAt=50
@@ -389,7 +396,7 @@ test('the first interaction is a native dropdown; browsing and optional search p
   assert.equal(view.find(projectSelect),null)
   assert.deepEqual(options(),expected)
   await type(' PROJect ')
-  assert.ok(view.find({text:'All projects'}))
+  assert.equal(view.find({text:'Read-only project view.'}),null)
   assert.deepEqual(options(),['project 2','Project 10'])
   await view.submit(projectField)
   assert.equal(view.valueOf(projectSelect),'project:two')
@@ -519,7 +526,7 @@ test('sends a supported mode change for the selected project', async () => {
   } })
   const view = await mount(panel, { host })
   await chooseProject(view,'Example')
-  await view.press({text:'Settings'})
+  await view.toggle({type:'Collapsible',label:'Workflow policies'})
   await view.select({ label: 'Automation mode' }, 'automatic')
   assert.deepEqual(actions, [{ type: 'setMode', mode: 'automatic' }])
   await view.unmount()
@@ -628,9 +635,8 @@ test('workstation reports show assigned agents, expire, and require explicit sha
   await chooseProject(view,'Example')
   assert.ok(view.find({text:/0 agents assigned/}))
   assert.ok(view.find({type:'Badge',text:'Idle'}))
-  await view.press({text:'Next workstations'})
   assert.ok(view.find({text:/Offline or sharing stopped/}))
-  await view.press({text:'Settings'})
+  await view.toggle({type:'Collapsible',label:'Workflow policies'})
   await view.press({text:'Share workstation presence'})
   assert.deepEqual(actions,[{type:'setPresence',repository:target,enabled:true}])
 })
@@ -647,6 +653,7 @@ test('All starts read-only, pages every project and updates partial counts from 
   assert.ok(view.find({text:'Live task pipeline'}))
   assert.equal(view.find({text:'Settings'}),null)
   assert.equal(view.find({text:'Next projects'}),null)
+  await view.toggle({type:'Collapsible',label:'Orca activity'})
   await view.press({text:'Project directory'})
   assert.ok(view.find({text:'0'}))
   await view.press({text:'Next projects'})
@@ -671,10 +678,12 @@ test('locked coordinator leaves other projects inspectable and All targets emerg
   }})})
   await chooseProject(view,'Other repository')
   assert.ok(view.find({text:'Read-only project view.'}))
+  await view.toggle({type:'Collapsible',label:'Project details'})
   assert.ok(view.find({text:'7'}))
   assert.equal(view.find({text:'7 Autopilot roles assigned'}),null)
   assert.equal(view.find({text:'Settings'}),null)
   await chooseProject(view,'Remote folder')
+  if (!view.find({text:/Folder.*Remote.*Hidden/})) await view.toggle({type:'Collapsible',label:'Project details'})
   assert.ok(view.find({text:/Folder.*Remote.*Hidden/}))
   await chooseProject(view,'All')
   assert.deepEqual(actions,[])
@@ -690,6 +699,7 @@ test('failed inventory can refresh without selecting a project',async()=>{
   }})})
   assert.ok(view.find({text:/Read failed/}))
   await view.press({label:'Refresh'})
+  await view.toggle({type:'Collapsible',label:'Orca activity'})
   await view.press({text:'Project directory'})
   assert.ok(view.find({text:'Example'}))
   assert.equal(view.find({text:'Settings'}),null)
@@ -723,26 +733,27 @@ test('All combines owned issues with unlinked native sessions before onboarding'
   const session={projectId:'one',workspaceId:'other',workspaceName:'feature',provider:'codex',state:'working' as const,
     local:true,terminalId:'terminal',title:'Edit documentation'}
   const view=await mount(panel,{host:mockHost({requests:{
-    'dashboard.inventory':()=>({...inventory,nativeSessions:[session,{...session,workspaceId:'linked',title:'Duplicate session'}]}),
+    'dashboard.inventory':()=>({...inventory,nativeSessions:[session,{...session,workspaceId:'linked',terminalId:'independent',title:'Separate local session'}]}),
     'dashboard.get':()=>({...fresh,repositoryId:null}),
     'dashboard.overview':()=>({observedAt:1,partial:false,projects:[{projectId:'one',repository:'team/repo',
       policy:{branchProtection:'enabled',base:'main',mode:'assisted'},tasks:[dashboardTask],stations:[],claims:[{issue:1,developer:'Pat',installation:'stationA',execution:'x',heartbeatAt:5,expiresAt:Date.now()+60000}],
       sources:{tasks:'current',stations:'current',claims:'current'}}]})
   }})})
   assert.ok(view.find({text:'Review update'}))
+  await view.toggle({type:'Collapsible',label:'Orca activity'})
+  await view.toggle({type:'Collapsible',label:'Orca sessions'})
   assert.ok(view.find({text:'Edit documentation'}))
-  await view.toggle({type:'Collapsible',label:'Workflow policies'})
   assert.ok(view.find({text:'Protected default branch'}))
   assert.ok(view.find({text:'Enabled'}))
   assert.ok(view.find({text:'Supervised'}))
   assert.ok(view.find({text:/Orca session.*Example.*codex/}))
-  assert.equal(view.find({text:'Duplicate session'}),null)
+  assert.equal(view.findAll({type:'Text',text:'Separate local session'}).length,1)
   assert.ok(view.find({text:'Pat'}))
   await view.press({label:'Inspect Autopilot \u00b7 team/repo #1 \u00b7 Pat'})
   assert.ok(view.find({text:'Checks complete'}))
   assert.ok(view.find({text:'Open pull request'}))
   assert.ok(view.find({text:'Open project'}))
-  assert.ok(view.find({text:'Orca sessions'}))
+  assert.ok(view.find({type:'Collapsible',label:'Orca sessions'}))
   const live:DashboardSnapshot={...fresh,onboarded:true,revision:3,issueRepository:{projectId:'one',fullName:'team/repo',nodeId:'node'},
     tasks:[{...dashboardTask,title:'Live reviewer handoff',state:'AWAITING_APPROVAL'}]}
   await view.post('dashboard.changed',live)
