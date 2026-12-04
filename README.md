@@ -29,7 +29,7 @@ The pipeline below combines issues and PRs from visible local GitHub projects, n
 
 <img src="docs/images/studio-sidebar.png" alt="Two active development branches. One shows 38% remaining and one shows Estimating…. A single task timeline combines the Build tools and Studio web projects." width="360">
 
-*Local native preview with two fictional projects.*
+*The native All view with two fictional projects.*
 
 ## Run an issue together
 

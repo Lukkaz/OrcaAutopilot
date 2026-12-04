@@ -520,9 +520,11 @@ test('shows reported task actions and worker failures', async () => {
   await view.unmount()
 })
 
-test('sends a supported mode change for the selected project', async () => {
+test('project policies retain supported controls and omit the automatic readiness and permission report', async () => {
   const actions: DashboardAction[] = []
   const data: DashboardSnapshot = { ...fresh, mode: 'assisted', modes: ['observe','assisted','automatic'],
+    readiness:[{label:'Automation',ready:true,detail:'Verbose automation report'},{label:'Issue label',ready:false,detail:'Missing task label'}],
+    permissions:[{label:'terminal:send',granted:false,detail:'Missing terminal grant'}],
     status: 'Idle', onboarded: true, settingsEditable: true }
   const host = mockHost({ requests: {
     'dashboard.inventory':()=>inventory, 'dashboard.overview':()=>({observedAt:1,partial:false,projects:[]}), 'dashboard.get': () => data,
@@ -531,6 +533,12 @@ test('sends a supported mode change for the selected project', async () => {
   const view = await mount(panel, { host })
   await chooseProject(view,'Example')
   await view.toggle({type:'Collapsible',label:'Workflow policies'})
+  assert.equal(view.findAll({type:'Card'}).some(card=>card.props.title==='Readiness and permissions'),false)
+  assert.equal(view.find({text:/Verbose automation report|Missing task label|Missing terminal grant/}),null)
+  assert.equal(view.find({type:'Button',text:'Start'}),null)
+  await view.post('dashboard.changed',{...data,revision:data.revision+1,controls:['start']})
+  assert.ok(view.find({type:'Button',text:'Start'}))
+  assert.equal(view.find({text:/Verbose automation report/}),null)
   await view.select({ label: 'Automation mode' }, 'automatic')
   assert.deepEqual(actions, [{ type: 'setMode', mode: 'automatic' }])
   await view.unmount()

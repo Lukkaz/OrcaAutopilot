@@ -1,6 +1,6 @@
 # Implementation status
 
-## Compact All preview
+## Compact All in 0.1.12
 
 All shows workstations with active branches and one timeline sorted by item update across visible local GitHub projects. Switching Git origins drops the former journal and retains read-only access to the newly verified repository. Onboarding and scheduling remain per project. Undated items sort last. Incomplete GitHub reads are marked in the panel.
 

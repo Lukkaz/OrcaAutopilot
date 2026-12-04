@@ -863,18 +863,10 @@ export default function Panel() {
         {policyRow('assets/merge.png','Quality-gated merging',queue && !stale ? 'Automatic' : data.mode === 'automatic' ? 'Unavailable' : modeLabels[data.mode],queue && !stale ? 'success' : 'neutral')}
       {presenceSettings(data)}
       {data.issueRepository && studioReadiness(data.issueRepository,pending)}
-      <Card title="Readiness and permissions"><Stack gap="xs">
-        {!data.readiness.length && <Text>Readiness has not been reported.</Text>}
-        {data.readiness.map((item, i) => <Text key={i}>{item.label} · {item.ready ? 'Ready' : 'Blocked'} · {item.detail}</Text>)}
-        {!data.permissions.length && <Text>Permissions have not been reported.</Text>}
-        {data.permissions.map((item, i) => <Text key={i}>{item.label} · {item.granted ? 'Granted' : 'Unavailable'} · {item.detail}</Text>)}
-      </Stack></Card>
       <Select label="Automation mode" value={data.mode} disabled={pending || !data.modes.length}
         options={(Object.keys(modeLabels) as AutomationMode[]).map(mode => ({ value: mode, label: modeLabels[mode], disabled: !data.modes.includes(mode) }))}
         onChange={value => { const mode = data.modes.find(item => item === value); if (mode) return request({ type: 'setMode', mode },data.repositoryId) }} />
       </Stack></Collapsible>
-      {(data.controls.includes('finishOnboarding') || data.controls.includes('start')) &&
-        <Text size="xs" muted>{data.readiness.find(item => item.label === (data.onboarded ? 'Automation' : 'Read-only onboarding'))?.detail}</Text>}
       {!!data.controls.length && <Row wrap>{data.controls.map(type => {
         if (type === 'emergencyStop') {
           const projectId = data.repositoryId
