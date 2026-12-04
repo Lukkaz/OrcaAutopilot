@@ -58,7 +58,7 @@ test('a partial ledger still shows confirmed local branch activity without attac
 
 test('All shows the whole issue checklist when the review assignment reports completion',async()=>{
   const review=task(8,'Review parser',{journal:true,state:'REVIEWING',stage:'review',role:'reviewer',agent:'Claude',workspace:'author-tree',
-    nativeSession:{workspace:'review-tree',terminal:'owned'},effort:{completedUnits:10,remainingUnits:0,percentRemaining:0,observedAt:Date.now()}})
+    nativeSession:{workspace:'review-tree',terminal:'owned',branch:'user/review-8'},effort:{completedUnits:10,remainingUnits:0,percentRemaining:0,observedAt:Date.now()}})
   const p=project('atlas',[review],[claim(8,'mine',{branch:'story/issue-8'})],{repositoryActivity:activity([8],1,9)})
   const native=session('atlas','review-tree',{terminalId:'owned',branch:'user/review-8',provider:'Claude'})
   const peer=session('atlas','author-tree',{terminalId:'owned',branch:'user/author-8',provider:'codex'})
@@ -75,7 +75,7 @@ test('All shows the whole issue checklist when the review assignment reports com
 })
 
 test('All omits paused, expired and inactive assignments and stations with no working branches',async()=>{
-  const owned=task(8,'Local task',{journal:true,nativeSession:{workspace:'w',terminal:'term'}})
+  const owned=task(8,'Local task',{journal:true,nativeSession:{workspace:'w',terminal:'term',branch:'observed'}})
   const run=project('atlas',[owned],[claim(8,'mine',{branch:'claimed'})])
   const native=session('atlas','w',{branch:'observed'})
   const cases:[OverviewProject,NativeSession,string?][]=[
@@ -137,7 +137,7 @@ function selectedBranches(projects:OverviewProject[], sessions:NativeSession[], 
 
 test('selected project pairs a reviewer with the exact native worktree, groups shared work on the same branch and isolates parallel projects',async()=>{
   const review=task(8,'Review parser',{journal:true,state:'REVIEWING',stage:'review',role:'reviewer',agent:'Claude',workspace:'author-tree',
-    nativeSession:{workspace:'review-tree',terminal:'owned'},effort:{completedUnits:10,remainingUnits:0,percentRemaining:0,observedAt:Date.now()}})
+    nativeSession:{workspace:'review-tree',terminal:'owned',branch:'feature/review'},effort:{completedUnits:10,remainingUnits:0,percentRemaining:0,observedAt:Date.now()}})
   const atlas=project('atlas',[review,task(12,'Publish docs')],[claim(8,'mine',{branch:'story/issue-8'}),claim(12,'peer',{branch:'feature/docs'})],{repositoryActivity:activity([8,12])})
   const tools=project('tools',[{...review,agent:'Tools provider'}],[claim(8,'mine',{branch:'tools/8'})])
   const v=await selectedBranches([tools,atlas],[
@@ -174,8 +174,36 @@ test('selected project keeps working branches visible without stale, malformed o
   await v.unmount()
 })
 
+test('a reused native terminal cannot give its replacement branch the previous assignment',async()=>{
+  const receipt={workspace:'w',terminal:'term'}
+  const native=session('atlas','w',{branch:'replacement'})
+  for (const nativeSession of [receipt,{...receipt,branch:'original'}]) {
+    const old=task(8,'Previous execution',{journal:true,nativeSession})
+    const p=project('atlas',[old],[claim(8,'mine',{branch:'original'})],{repositoryActivity:activity([8])})
+    for (const v of [await compact([p],[native]),await selectedBranches([p],[native])]) {
+      try {
+        assert.ok(v.find({text:'replacement'}))
+        assert.equal(v.find({type:'Progress'}),null)
+        assert.equal(v.find({text:/#8/}),null)
+      } finally { await v.unmount() }
+    }
+  }
+})
+
+test('a paused journal cannot revive a finished or missing session in the selected project',async()=>{
+  const paused=task(8,'Old assignment',{state:'Paused / IMPLEMENTING',journal:true,nativeSession:{workspace:'w',terminal:'term'}})
+  const p=project('atlas',[paused],[claim(8,'mine',{branch:'original'})],{repositoryActivity:activity([8])})
+  for (const sessions of [[session('atlas','w',{state:'done',branch:'original'})],[]]) {
+    const v=await selectedBranches([p],sessions)
+    try {
+      assert.ok(v.find({text:'No local agents are working on a branch in Atlas.'}))
+      assert.equal(v.find({type:'Progress'}),null)
+    } finally { await v.unmount() }
+  }
+})
+
 test('selected project distinguishes confirmed local idle from incomplete or paused observations',async()=>{
-  const owned=task(1,'Local author',{journal:true,nativeSession:{workspace:'local',terminal:'term'}})
+  const owned=task(1,'Local author',{journal:true,nativeSession:{workspace:'local',terminal:'term',branch:'local/observed'}})
   const atlas=project('atlas',[owned,task(2,'Idle peer')],[claim(1,'mine',{branch:'local/old'}),claim(2,'peer',{branch:'peer/old'})],{repositoryActivity:activity([1])})
   const local=session('atlas','local',{branch:'local/observed'})
   const stations=[station,{...station,key:'peer',title:'Build-PC',state:'Connected',assigned:0}]

@@ -684,9 +684,12 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
         const launches=assignment && t.nativeLaunches?.filter(l=>!l.closed && l.assignment===assignment.id &&
           l.workspace===assignment.workspace && t.terminals.includes(l.terminal))
         const native=launches?.length===1 ? launches[0] : undefined
+        const nativeBranch=native && (assignment?.role==='reviewer'
+          ? t.reviewWorkspaces?.find(review=>review.workspace===native.workspace && review.terminal===native.terminal)?.branch
+          : native.workspace===t.workspace ? t.localBranch : undefined)
         const activityAt = latestTime(t.activityAt,sourceTime(t.history?.at(-1)?.at))
         return {activityAt,id:String(t.number),issue:'#' + t.number,title:t.title,stage:stages[t.phase],execution:run!.config.id+'-'+t.number,
-        ...(native ? {nativeSession:{workspace:native.workspace,terminal:native.terminal}} : {}),
+        ...(native ? {nativeSession:{workspace:native.workspace,terminal:native.terminal,...(nativeBranch && {branch:nativeBranch})}} : {}),
         ...effort,
         ...(assignment ? {role:assignment.role} : {}),
         state:t.paused ? 'Paused / ' + workflowState(t) : workflowState(t),agent:provider(run!.config,t,['review','reviewing'].includes(t.phase) ? 'review' : t.attempts ? 'remediation' : 'implementation'),...(t.workspace ? {workspace:t.workspace} : {}),...(t.pr && t.url ? {pr:t.url} : {}),dependencies:t.dependsOn.map(n => '#' + n),

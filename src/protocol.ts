@@ -40,7 +40,7 @@ export interface DashboardTask {
   /** Public GitHub claim execution ID. The private per-role assignment ID stays in the worker. */
   execution?: string
   /** Exact local host receipt for the active role. The ordinary workspace field still opens the implementation tree. */
-  nativeSession?: {workspace:string; terminal:string}
+  nativeSession?: {workspace:string; terminal:string; branch?:string}
   effort?: ReportedEffort
   effortState?: EffortState
   /** Estimated finish of the current assignment, in Unix milliseconds. */

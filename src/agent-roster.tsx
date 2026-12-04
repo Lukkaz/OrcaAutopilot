@@ -144,9 +144,13 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
     const key=native && sessionKey(project.projectId,native.workspace,native.terminal)
     const session=key ? sessionIndex.get(key) : undefined
     // A reused terminal can belong to a different agent entirely.
-    if (session && providerName(session.provider)!==providerName(task.agent)) continue
+    if (task.journal && (!session || session.state==='done' || providerName(session.provider)!==providerName(task.agent))) continue
     if (session?.linkedIssue && (session.linkedIssue.repository.toLowerCase()!==project.repository.toLowerCase() ||
         session.linkedIssue.number!==claim?.issue)) continue
+    // The local review or author checkout can differ from the published claim branch.
+    const receiptBranch=task.nativeSession?.branch
+    if (session && (!session.branch || (receiptBranch && session.branch!==receiptBranch) ||
+        (!receiptBranch && !session.linkedIssue && session.branch!==claim?.branch))) continue
     const paused=(project.projectId===pausedProject && claim?.installation===project.localInstallation) || task.state.startsWith('Paused / ')
     if (key && (!claim || task.execution===claim.execution) && (paused || (claim && claim.expiresAt<=now))) linked.add(key)
     const phase=task.state.replace(/^Paused \/ /,'')
@@ -168,7 +172,7 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
     const empty=!!proof?.empty && proof.at>=claim.heartbeatAt && now-proof.at<branchFreshFor
     if ((witness || empty) && (!projectId || !goal)) continue
     if (task.journal) {
-      if (!local || (!session && !suspended)) continue
+      if (!local) continue
       if (!suspended && session?.state!=='working' && !(projectId && goal && (session?.state==='waiting' || session?.state==='blocked'))) continue
     } else {
       // Shared role reports are read from the claim's exact heartbeat, generation and execution.
