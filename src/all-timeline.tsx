@@ -15,12 +15,15 @@ type Repo = {
 }
 const validRepo=/^[\w.-]+\/[\w.-]+$/
 const taskTones:Record<DashboardTask['stage'],Tone>={queue:'neutral',active:'accent',review:'warning',ci:'accent',merge:'accent',blocked:'danger',complete:'success'}
+const beforeMerge=new Set(['IMPLEMENTING','REMEDIATING','IMPLEMENTATION_VALIDATION','PR_CREATED','REVIEWING',
+  'CI_PENDING','REMEDIATION_REQUIRED','READY_TO_MERGE','MERGING'])
 
 function time(value:number|undefined) {
   return typeof value==='number' && Number.isFinite(value) && value>0 ? value : 0
 }
 function prettyState(task:DashboardTask) {
-  if (task.stage==='complete' || task.state==='MERGED' || task.state==='CLEANUP_PENDING') return 'Merged'
+  if (task.state==='CLEANUP_PENDING') return 'Cleanup pending'
+  if (task.stage==='complete' || task.state==='MERGED') return 'Merged'
   return task.state.slice(0,1).toUpperCase()+task.state.slice(1).toLowerCase().replace(/_/g,' ')
 }
 function groupRepositories(projects:readonly OverviewProject[]) {
@@ -80,9 +83,16 @@ export function timelineRows(projects:readonly OverviewProject[]):FeedRow[] {
       if (issue) {
         if (!issue.pulls) {
           issue.pulls=[]
-          if (!tasks.has(issue.number)) {
+          const managed=tasks.get(issue.number)?.task
+          if (!managed) {
             issue.status=pr.merged?'PR merged':closed?'PR closed':signal.label
             issue.tone=tone
+          } else if (pr.merged && managed.pr?.toLowerCase()===url && (!pr.url || pr.url.toLowerCase()===url) &&
+              managed.head===pr.head && /^[a-f0-9]{40}$/.test(pr.head) && beforeMerge.has(managed.state) &&
+              ['active','review','ci','merge'].includes(managed.stage) &&
+              time(managed.activityAt)>0 && time(pr.updatedAt)>time(managed.activityAt)) {
+            issue.status='PR merged'
+            issue.tone='success'
           }
         }
         issue.pulls.push(pr.number)
