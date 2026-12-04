@@ -61,3 +61,32 @@ test('item handoffs preserve repository, type and number and reject ambiguous UR
   for (const number of [0,-1,1.2,Infinity,Number.MAX_SAFE_INTEGER+1])
     assert.equal(itemUrl('team/app','pull',number),undefined)
 })
+
+test('return from a later issue page verifies current repository, viewer and continued issue membership',async()=>{
+  const host=mockHost({capabilities:['workspace:read','workspace:write'],results:{
+    'workspace.readContext':{workspaceId:'desk',branch:'main',displayName:'Desk',terminals:[]},'commands.run':{ran:true}}})
+  const target:TasksReturn={projectId:'p',repository:'team/app',group:'issues',number:91,page:18,
+    issueWindow:{after:'c80',offset:80,repositoryId:'R1',viewerId:'V1'}}
+  const info={total:94,after:'c40',viewerId:'V1',repositoryId:'R1'}
+  const activity:RepositoryActivity={repository:target.repository,base:'main',observedAt:1,partial:true,issues:[],pulls:[],issuePage:info}
+  let reads=0
+  const issue={number:91,title:'Later issue',url:'https://github.com/team/app/issues/91',labels:[],assignees:[]}
+  const worker=await mountWorker({default:orca=>registerTasksNavigation(orca,async()=>activity,async input=>{
+    assert.equal(input.after,'c80')
+    reads++
+    return {repository:target.repository,issues:[issue],issuePage:{...info,after:null}}
+  })},{host})
+  try {
+    await worker.request('dashboard.openTasks',target)
+    const back=await worker.request('dashboard.takeTasksReturn')
+    assert.equal(back?.issueContinuation?.issues[0].number,91)
+    assert.equal(back?.target.issueWindow?.offset,80)
+    issue.number=92
+    await worker.request('dashboard.openTasks',target)
+    assert.equal(await worker.request('dashboard.takeTasksReturn'),null)
+    info.viewerId='V2'
+    await worker.request('dashboard.openTasks',target)
+    assert.equal(await worker.request('dashboard.takeTasksReturn'),null)
+    assert.equal(reads,2)
+  } finally {await worker.deactivate()}
+})

@@ -49,6 +49,10 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
         return {repository:repo,base:'main',observedAt:Date.now(),partial:false,issues:[],pulls:[]}
       },
       presenceIdentity:async repo=>({account:'viewer-node',nodeId:'node-'+repo}),
+      issuePage:async input=>{
+        if (redirectDuringRead) origin='wrong/checkout'
+        return {repository:input.repository,issuePage:{total:94,after:null,viewerId:'V1',repositoryId:'R1'},issues:[]}
+      },
       presence: async (_node,own) => { samples.push(own); return own ? [own] : [] },
       ledger: async () => ({ claims: [], partial: false }), cliAgents: async () => installed,
       sharedProgress: async () => ({partial:false,tasks:unavailable ? [{id:'3',issue:'#3',title:'Peer task',stage:'review',
@@ -129,6 +133,15 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
     assert.equal(first.repository,origin)
     assert.deepEqual(second,first)
     assert.equal(activityReads,2)
+    const requestedPage={projectId:'p',repository:origin,after:'next',viewerId:'V1',repositoryId:'R1'}
+    assert.equal((await worker.request('dashboard.issuePage',requestedPage)).issuePage.total,94)
+    await assert.rejects(worker.request('dashboard.issuePage',{...requestedPage,projectId:'other'}),/visible local Git project/)
+    await assert.rejects(worker.request('dashboard.issuePage',{...requestedPage,repository:'wrong/repo'}),/origin changed/)
+    await assert.rejects(worker.request('dashboard.issuePage',{...requestedPage,viewerId:'prior-viewer'}),/account or repository changed/)
+    redirectDuringRead=true
+    await assert.rejects(worker.request('dashboard.issuePage',requestedPage),/origin changed/)
+    origin='example/repo'
+    redirectDuringRead=false
     const passive = await worker.request('dashboard.overview')
     assert.deepEqual(passive.projects.map(row=>row.projectId),['p'])
     assert.equal(passive.projects[0].observationOnly,true)
