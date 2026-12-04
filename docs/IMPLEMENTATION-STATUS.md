@@ -1,5 +1,9 @@
 # Implementation status
 
+## Follow the active workspace
+
+On Windows with Orca Desktop 1.4.287, revision `8fc3561` passed `npm run verify` with 324 plugin tests, 18 script tests, five panel renders and TypeScript. In a local read-only preview, `orca worktree activate` switched between two registered projects. Native 360-pixel `orca plugin shot` captures showed the corresponding picker label and repository pipeline in both directions.
+
 ## All timeline navigation in 0.1.13
 
 On Windows with Orca Desktop 1.4.287, the release candidate passed `npm run verify` with 320 plugin tests, 18 script tests, five render scenarios and TypeScript. A 360-pixel `orca plugin shot` of the local preview showed all three buttons on one line.
