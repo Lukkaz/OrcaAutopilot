@@ -6,15 +6,19 @@ Install Autopilot on each Orca machine and connect a local checkout of the GitHu
 
 Use Orca Desktop 1.4.287 or later, Git and GitHub CLI (`gh`). Run the commands in a terminal on the computer running Orca. On Linux outside an Orca terminal, use `orca-ide` for the Orca commands.
 
-Install the public plugin from its Git URL.
+Install the public plugin from Orca’s built-in community catalog on each computer.
 
 ```sh
-orca plugin install Lukkaz/OrcaAutopilot
+orca plugin install lukkaz.autopilot --catalog community
 ```
 
 Review the publisher, repository and requested access. Autopilot runs code under your host account and can launch agents, create worktrees and send terminal commands. For the first installation, run the exact approval command Orca prints, then run `orca plugin list`. Look for `lukkaz.autopilot` and its version. Use the same version across the team.
 
-Alternatively, download the plugin ZIP asset from the [latest release](https://github.com/Lukkaz/OrcaAutopilot/releases/latest). Extract the entire ZIP into a dedicated directory, open a terminal in the directory containing `orca-plugin.json`, and run the following. Review and approve the folder installation when prompted.
+For an existing direct Git install, compare your installed version to the release shown in Orca’s community catalog. When the catalog offers the same version or newer, run the catalog install command above. The plugin keeps its key and storage. If Orca still lists an older version, keep the current copy until the catalog catches up. A folder install can have a different plugin key and separate storage.
+
+Enable **Update plugins automatically** in **Settings → Plugins → Plugin settings** on each machine. Orca checks at startup and every six hours while running. Community releases have a 12-hour hold from first discovery. Orca verifies the pinned commit and content hash and pauses updates that request additional access for review. [Orca’s update policy](https://github.com/stablyai/orca/blob/main/docs/reference/plugin-authoring.md)
+
+For a manually maintained folder installation, download the plugin ZIP asset from the [latest release](https://github.com/Lukkaz/OrcaAutopilot/releases/latest). Extract the entire ZIP into a dedicated directory, open a terminal in the directory containing `orca-plugin.json`, and run the following. Review and approve the folder installation when prompted.
 
 ```sh
 orca plugin validate .
@@ -83,7 +87,7 @@ Designation checks write permission, posts a digest comment and applies the exis
 
 ## Update or remove the plugin
 
-Run `orca plugin list` on each machine to find the installed key. For the Git installation above, update with `orca plugin update lukkaz.autopilot` or remove with `orca plugin uninstall lukkaz.autopilot`. For a folder installation, replace the source folder contents with the reviewed release and use its listed key to update.
+Run `orca plugin list` on each machine to find the installed key. Catalog installations receive eligible releases automatically. To request the available catalog release immediately, run `orca plugin update lukkaz.autopilot`. Remove it with `orca plugin uninstall lukkaz.autopilot`. For a folder installation, replace the source folder contents with the reviewed release and use its listed key to update.
 
 Git version-tag installations update to the newest version tag, branch installations follow their branch, and full commit pins stay fixed. Review the new approval request if an update asks for additional access.
 

@@ -193,6 +193,31 @@ test('overlapping inventory reads share one scan and restarted inventory forecas
   assert.deepEqual(estimated?.map(row => [row.terminalId, row.forecast?.samples]), [['terminal-4', 3]])
 })
 
+test('a turn ending during agents.list trains the next forecast', async () => {
+  const clock=Date.now
+  let now=clock()
+  let done=false
+  let saved:JsonValue=null
+  const start=now-60_000
+  const storage={get:async()=>saved,set:async(_key:string,value:JsonValue)=>{saved=value}}
+  const api=Object.assign(mock(async method=>{
+    if (method==='project.list') return {projects:[projects[0]],truncated:false}
+    if (method==='workspace.list') return {workspaces:[{...workspaces[0],kind:'worktree',hostId:'local'}],truncated:false}
+    const stateStartedAt=done ? now+1000 : start
+    if (done) now+=2000
+    return {agents:[{state:done?'done':'working',agent:'codex',sessionId:'during-read',terminalId:null,stateStartedAt}]}
+  }),{storage})
+  try {
+    Date.now=()=>now
+    await readProjectInventory(api)
+    done=true
+    now+=5000
+    await readProjectInventory(api)
+    const recorded=await storage.get()
+    assert.ok(Array.isArray(recorded) && recorded.length===1)
+  } finally {Date.now=clock}
+})
+
 test('only a sole active session in a complete workspace inherits its verified worktree issue', async () => {
   const workspace = {...workspaces[0], kind: 'worktree', hostId: 'local'}
   const issue = {repository: 'studio/tools', number: 23}

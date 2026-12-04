@@ -102,8 +102,8 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
     while (next < jobs.length) {
       const {project, workspaceId, workspaceName, branch, local, forecastEligible, linkedIssue} = jobs[next++]
       try {
-        const observedAt = Date.now()
         const result = await orca.host.call('agents.list', {workspaceId})
+        const observedAt = Date.now()
         const truncated = 'truncated' in result && result.truncated === true
         const terminals = new Set<string>()
         const sessions = new Set<string>()

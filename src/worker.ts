@@ -899,10 +899,13 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     }).length ?? 0
     const name=consent.name && consent.name===await localName() ? consent.name : undefined
     const sample:Station={id,at:Date.now(),assigned,...(name ? {name} : {})}
-    if (name && consent.shareBranches && orca.grantedCapabilities.includes('agent:read')) {
+    if (name && consent.shareBranches) {
+      // A partial observation can inform the dashboard, but cannot clear a peer's branch for deletion.
+      sample.branches=[]
+      if (!orca.grantedCapabilities.includes('agent:read')) return {...sample,branchesPartial:true}
       const local=await inventory()
       const branches:NonNullable<Station['branches']>=[]
-      let complete=!local.nativeSessionsPartial
+      let complete=Array.isArray(local.nativeSessions) && !local.nativeSessionsPartial
       for (const session of local.nativeSessions ?? []) {
         if (session.projectId!==profile.project || session.local!==true || session.state==='done') continue
         const linked=session.linkedIssue
@@ -925,9 +928,11 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
           if (!prior.state || !row.state) delete prior.state
           if (prior.state && !prior.issue) branches.splice(branches.indexOf(prior),1)
         } else if (branches.length<maxPresenceBranches) branches.push(row)
+        else complete=false
       }
       sample.at=Date.now()
-      if (branches.length || complete) sample.branches=branches
+      sample.branches=branches
+      if (!complete) sample.branchesPartial=true
     }
     return sample
   }
@@ -955,7 +960,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         entry.readAt=Date.now()+60_000
         if (consent) {
           entry.publishFailures=0
-          const recentlyActive=!!sample?.branches?.length
+          const recentlyActive=!!(sample?.branches?.length || sample?.branchesPartial)
           entry.publishAt=Date.now()+(recentlyActive ? 60_000 : presenceInterval)
         }
       } catch {

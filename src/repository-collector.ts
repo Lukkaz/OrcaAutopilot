@@ -214,7 +214,10 @@ async function worktreeGuards(path:string,branch:string,git:Git) {
     const main=dir===normalize(common)
     if (!main && (dirname(dir)!==join(normalize(common),'worktrees') || !safeName(basename(dir)))) return
     // A detached rebase or bisect can still own the branch recorded in its state.
-    for (const marker of ['rebase-merge','rebase-apply','BISECT_START','sequencer']) {
+    const markers=['rebase-merge','rebase-apply','BISECT_START','sequencer']
+    // Single-step operations on a detached HEAD can lack a sequencer directory.
+    if (!ref) markers.push('MERGE_HEAD','CHERRY_PICK_HEAD','REVERT_HEAD')
+    for (const marker of markers) {
       try { await lstat(join(dir,marker)); return }
       catch (error) { if ((error as NodeJS.ErrnoException).code!=='ENOENT') throw error }
     }
@@ -223,6 +226,11 @@ async function worktreeGuards(path:string,branch:string,git:Git) {
     else return
   }
   return guards.length ? guards : undefined
+}
+
+export async function collectionWorktreeMayUseBranch(path:string,branch:string,signal?:AbortSignal) {
+  try { return !await worktreeGuards(path,branch,gitRunner(signal)) }
+  catch { return true }
 }
 
 // Git only accepts HEAD verification in the ref transaction of its own worktree.

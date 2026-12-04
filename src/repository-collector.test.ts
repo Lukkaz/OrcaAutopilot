@@ -172,6 +172,18 @@ test('preserves occupied and dirty linked worktrees and locks their observed HEA
   assert.equal(f.ref(f.root),f.tip)
 }))
 
+test('single-step operation markers in a detached worktree retain both refs',()=>fixture(async f=>{
+  run(f.root,['switch','--detach'])
+  for (const marker of ['MERGE_HEAD','CHERRY_PICK_HEAD','REVERT_HEAD']) {
+    const path=join(run(f.root,['rev-parse','--absolute-git-dir']),marker)
+    await writeFile(path,f.base+'\n',{flag:'wx'})
+    assert.equal((await f.scan()).retained,1)
+    assert.equal(f.ref(f.root),f.tip)
+    assert.equal(f.ref(f.remote),f.tip)
+    await rm(path)
+  }
+}))
+
 test('uses distinct expected-tip leases for races at push and local update',()=>fixture(async f=>{
   f.state.beforePush=()=>run(f.remote,['update-ref','refs/heads/'+f.branch,f.base,f.tip])
   assert.equal((await f.scan()).remoteDeleted,0)

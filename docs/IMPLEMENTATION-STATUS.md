@@ -1,5 +1,11 @@
 # Implementation status
 
+## 0.1.17 automatic updates and stability
+
+On Windows with Orca Desktop 1.4.287, `orca plugin list --environment local --json` identified the existing 0.1.16 install on Apex as a direct Git installation. The built-in community catalog already contained the same plugin key and repository. The effective host update setting was automatic. An isolated test of the installed desktop updater with a simulated clock and installer observed one install after the community hold, no install for unchanged versions or mismatched content, and review for an update requesting new access.
+
+The bug hunt on base `ff4e222` reproduced a peer clock 20 seconds ahead hiding active work and a turn completion being dropped while the agent-list request was outstanding. Regression tests exercise these cases, partial or capped branch lists, rolling upgrades, and a detached Git bisect in a second registered clone. The collector retained the branch while that clone was busy and allowed unrelated repositories to proceed. The checks used local Git repositories and simulated GitHub responses.
+
 ## 0.1.16 progress and branch collection
 
 On Windows with Orca Desktop 1.4.287, the desktop renderer displayed an assignment with 38% of its work remaining and a separate native turn with a 25% estimated remaining duration. Each had its own labeled finish time. The 360-pixel screenshot in the README uses fictional projects and controlled observations. Mounted regressions cover a newer waiting report superseding a live ETA on a second workstation.
