@@ -1,5 +1,5 @@
 import type { PipelineTask } from './pipeline'
-import { comparePullAge } from './queue-order'
+import { comparePullAge } from './queue-order.ts'
 
 export function pathKey(path:string) { return path.normalize('NFC').toLowerCase() }
 

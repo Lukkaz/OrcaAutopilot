@@ -428,7 +428,8 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
         mode:'queue',base:ctx.base,...guarded,sensitivePaths:ctx.policy.sensitivePaths,
         identity:{repositoryId:ctx.repositoryId,viewerId:ctx.viewerId},
         dependencies:[...new Set([...t.dependsOn,...dependencies(t.body ?? '')])],
-        reserveIntent:intent=>gh.reserveMergeIntent(claim,intent)
+        reserveIntent:(intent,paths)=>gh.reserveMergeIntent(claim,intent,paths),
+        confirmIntent:intent=>gh.confirmMergeIntent(claim,intent)
       },runGh).catch(error=>{
         if (error instanceof MergeReservationContention) return 'queueBusy' as const
         throw error

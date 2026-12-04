@@ -3,6 +3,7 @@ import { parseSharedStage, type StageSample } from './shared-stage.ts'
 import { createHash } from 'node:crypto'
 import { Buffer } from 'node:buffer'
 import type { MergeIntent } from './merge'
+import { pathKey } from './merge-admission.ts'
 import { requireClaimPaths, validClaimPaths } from './metadata.ts'
 import { parseWorkflowLabels, type WorkflowLabels } from './labels.ts'
 export type GhRunner = (args: string[]) => Promise<string>
@@ -85,7 +86,11 @@ const queryHeader = 'query($owner:String!,$name:String!,$ref:String!'
 const lookup = queryHeader + '){repository(owner:$owner,name:$name){defaultBranchRef{name target{oid}} ref(qualifiedName:$ref){target{oid}}}}'
 const lookupOwned = queryHeader + ',$path:String!){repository(owner:$owner,name:$name){defaultBranchRef{name} ref(qualifiedName:$ref){target{oid ... on Commit{file(path:$path){object{... on Blob{text isTruncated}}}}}}}}'
 const read = 'query($owner:String!,$name:String!,$expr:String!){repository(owner:$owner,name:$name){object(expression:$expr){... on Blob{text isTruncated}}}}'
-const write = 'mutation($repo:String!,$branch:String!,$oid:GitObjectID!,$path:String!,$content:Base64String!,$message:String!){createCommitOnBranch(input:{branch:{repositoryNameWithOwner:$repo,branchName:$branch},expectedHeadOid:$oid,message:{headline:$message},fileChanges:{additions:[{path:$path,contents:$content}]}}){commit{oid}}}'
+function writeFiles(additional:string[]=[]) {
+  const additions=['{path:$path,contents:$content}',...additional].join(',')
+  return 'mutation($repo:String!,$branch:String!,$oid:GitObjectID!,$path:String!,$content:Base64String!,$message:String!){createCommitOnBranch(input:{branch:{repositoryNameWithOwner:$repo,branchName:$branch},expectedHeadOid:$oid,message:{headline:$message},fileChanges:{additions:['+additions+']}}){commit{oid}}}'
+}
+const write = writeFiles()
 const writeStage = 'mutation($repo:String!,$branch:String!,$oid:GitObjectID!,$path:String!,$content:Base64String!,$stagePath:String!,$stageContent:Base64String!,$effortPath:String!,$effortContent:Base64String!,$message:String!){createCommitOnBranch(input:{branch:{repositoryNameWithOwner:$repo,branchName:$branch},expectedHeadOid:$oid,message:{headline:$message},fileChanges:{additions:[{path:$path,contents:$content},{path:$stagePath,contents:$stageContent},{path:$effortPath,contents:$effortContent}]}}){commit{oid}}}'
 function coordinationHead(response:{errors?:unknown;data?:{repository?:{defaultBranchRef?:{name:string};ref?:{target?:{oid:string}}}}}):string {
   const repo=response.data?.repository
@@ -348,7 +353,76 @@ export class GitHub {
     return {oid,now,claim}
   }
   async verify(expected: Claim) { return (await this.owned(expected)).claim }
-  async reserveMergeIntent(expected: Claim, intent: MergeIntent): Promise<boolean> {
+  // Each changed path (both sides of a rename) has a persistent pointer to its
+  // last reservation on this base. Read only this PR's paths at the pinned tip.
+  // A different checkout may have reserved them before GitHub shows its entry.
+  private async checkMergePaths(oid:string, base:string, markers:string[]) {
+    const {owner,name}=this.variables()
+    const peers=new Map<string,MergeIntent>()
+    for (let offset=0;offset<markers.length;offset+=25) {
+      const batch=markers.slice(offset,offset+25)
+      const files=batch.map((path,i)=>`s${i}:object(expression:"${oid}:${path}"){... on Blob{text isTruncated}}`).join(' ')
+      const query='query($owner:String!,$name:String!,$oid:GitObjectID!){repository(owner:$owner,name:$name){tip:object(oid:$oid){oid} '+files+'}}'
+      const result=JSON.parse(await this.graphql(query,{owner,name,oid}))
+      const repo=result.data?.repository
+      if (result.errors || repo?.tip?.oid!==oid) throw new Error('Incomplete merge scope snapshot')
+      for (let i=0;i<batch.length;i++) {
+        const blob=repo['s'+i]
+        if (blob===null) continue
+        if (blob?.isTruncated!==false || typeof blob.text!=='string' || blob.text.length>8192)
+          throw new Error('Unreadable merge scope reservation')
+        const peer:MergeIntent=JSON.parse(blob.text)
+        if (!peer || peer.repository!==this.repository.toLowerCase() || peer.base!==base || !integer(peer.pr) || !oidPattern.test(peer.head))
+          throw new Error('Invalid merge scope reservation')
+        peers.set(peer.pr+'/'+peer.head,peer)
+      }
+    }
+    const pending=[...peers.values()]
+    for (let offset=0;offset<pending.length;offset+=25) {
+      const batch=pending.slice(offset,offset+25)
+      // An operator may have reconciled and removed an ambiguous original
+      // receipt. Check that removal at the same tip used by the upcoming CAS.
+      const prs=batch.map((p,i)=>`p${i}:pullRequest(number:${p.pr}){number state headRefOid baseRefName mergeQueueEntry{id}}`).join(' ')
+      const receipts=batch.map((p,i)=>`r${i}:object(expression:"${oid}:merge-intents/${p.pr}/${p.head}.json"){... on Blob{text isTruncated}}`).join(' ')
+      const query='query($owner:String!,$name:String!,$oid:GitObjectID!){repository(owner:$owner,name:$name){tip:object(oid:$oid){oid} '+prs+' '+receipts+'}}'
+      const result=JSON.parse(await this.graphql(query,{owner,name,oid}))
+      const repo=result.data?.repository
+      if (result.errors || repo?.tip?.oid!==oid) throw new Error('Incomplete peer merge reservation proof')
+      for (const [i,peer] of batch.entries()) {
+        const receipt=repo['r'+i]
+        if (receipt===null) continue
+        if (receipt?.isTruncated!==false || typeof receipt.text!=='string' || receipt.text.length>8192)
+          throw new Error('Unreadable peer merge intent')
+        const record=JSON.parse(receipt.text)
+        if (record?.repository!==peer.repository || record.base!==base || record.pr!==peer.pr || record.head!==peer.head)
+          throw new Error('Peer merge intent identity changed')
+        const pr=repo['p'+i]
+        if (pr?.number===peer.pr && (pr.state==='MERGED' || (pr.state==='CLOSED' && record.confirmed===true &&
+            pr.headRefOid===peer.head && pr.baseRefName===base && pr.mergeQueueEntry===null))) continue
+        throw new MergeReservationContention('Waiting for merge reservation of PR #'+peer.pr)
+      }
+    }
+  }
+  async confirmMergeIntent(expected:Claim,intent:MergeIntent) {
+    const {claim,oid}=await this.owned(expected)
+    if (intent.repository!==claim.repository || intent.pr!==claim.pr || !oidPattern.test(intent.head))
+      throw new Error('Merge confirmation does not match the owned PR')
+    const path=`merge-intents/${intent.pr}/${intent.head}.json`
+    const {owner,name}=this.variables()
+    const result=JSON.parse(await this.graphql(read,{owner,name,expr:oid+':'+path}))
+    const blob=result.data?.repository?.object
+    if (result.errors || blob?.isTruncated!==false || typeof blob.text!=='string' || blob.text.length>8192)
+      throw new Error('Merge confirmation has no readable intent')
+    const record=JSON.parse(blob.text)
+    if (record?.repository!==intent.repository || record.base!==intent.base || record.head!==intent.head || record.pr!==intent.pr ||
+        record.issue!==claim.issue || record.generation!==claim.generation || record.execution!==claim.execution)
+      throw new Error('Merge reservation changed before confirmation')
+    if (record.confirmed===true) return
+    const response=JSON.parse(await this.graphql(write,{repo:this.repository,branch:coordinationBranch,oid,path,
+      content:encode(JSON.stringify({...record,confirmed:true})),message:`Confirm merge queue entry for PR #${intent.pr}`}))
+    if (response.errors || !oidPattern.test(response.data?.createCommitOnBranch?.commit?.oid)) throw new Error('Merge confirmation unverified')
+  }
+  async reserveMergeIntent(expected: Claim, intent: MergeIntent, paths:string[]): Promise<boolean> {
     const {claim,oid,now} = await this.owned(expected)
     if (intent.repository!==claim.repository || intent.pr!==claim.pr || !integer(intent.pr) ||
         !intent.base || !oidPattern.test(intent.head)) throw new Error('Merge intent does not match the owned PR')
@@ -361,9 +435,17 @@ export class GitHub {
       return repo.object!==null
     }
     if (await exists(oid)) return false
+    if (!paths?.length || paths.length>200 || paths.some(p=>typeof p!=='string' || !p || p.length>4096))
+      throw new Error('Incomplete changed paths for merge reservation')
+    const markers=[...new Set(paths.map(p=>'merge-scopes/'+createHash('sha256')
+      .update(JSON.stringify([intent.base,pathKey(p)])).digest('hex')))].sort()
+    await this.checkMergePaths(oid,intent.base,markers)
     const record = {...intent,issue:claim.issue,generation:claim.generation,execution:claim.execution,reservedAt:now}
     try {
-      const result = JSON.parse(await this.graphql(write,{repo:this.repository,branch:coordinationBranch,oid,path,
+      // One expected-head transaction creates the old-format intent plus all
+      // markers. A loser retries from the new tip and sees the winning scope.
+      const mutation=writeFiles(markers.map(marker=>`{path:"${marker}",contents:$content}`))
+      const result = JSON.parse(await this.graphql(mutation,{repo:this.repository,branch:coordinationBranch,oid,path,
         content:encode(JSON.stringify(record)),message:`Reserve merge for PR #${intent.pr} at ${intent.head}`}))
       if (result.errors || !oidPattern.test(result.data?.createCommitOnBranch?.commit?.oid)) throw new Error('Merge reservation unconfirmed')
       return true

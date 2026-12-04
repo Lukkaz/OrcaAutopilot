@@ -85,6 +85,11 @@ test('the production tick requires deliberate head-bound approval for a supervis
         statusCheckRollup:[{name:'test',conclusion:'SUCCESS'}],changedFiles:1,files:[{path:'src/app.ts'}]})
       if (args.includes('--include') && args.includes('path=claims/8.json')) return 'HTTP/2 200 OK\r\nDate: '+new Date().toUTCString()+'\r\n\r\n'+
         JSON.stringify({data:{repository:{defaultBranchRef:{name:'main'},ref:{target:{oid:head,file:{object:{isTruncated:false,text:JSON.stringify(claim)}}}}}}})
+      const scopeQuery=args.find(a=>a.startsWith('query=') && a.includes('s0:object(expression:'))
+      if (scopeQuery) {
+        const missing=Object.fromEntries([...scopeQuery.matchAll(/(s\d+):object\(/g)].map(([,alias])=>[alias,null]))
+        return JSON.stringify({data:{repository:{tip:{oid:head},...missing}}})
+      }
       if (args.includes('expr='+head+':merge-intents/1/'+head+'.json')) return JSON.stringify({data:{repository:{object:null}}})
       if (args.some(a=>a.startsWith('query=mutation') && a.includes('createCommitOnBranch'))) {
         if (args.includes('path=merge-intents/1/'+head+'.json')) reservations++
@@ -125,6 +130,19 @@ test('serializes competing submissions and reconciles a lost queue response',asy
   assert.deepEqual(await Promise.all([f.attempt(),f.attempt()]),['queued','queued'])
   assert.equal(f.log.filter(x=>x==='enqueue').length,1)
   assert.deepEqual(f.log.slice(-4),['reserve','verify','enqueue','verify'])
+})
+
+test('publishes the normalized rename footprint atomically and only confirms an acknowledged enqueue',async()=>{
+  for (const lost of [false,true]) {
+    const f=fixture(), paths:string[]=[], confirmations:string[]=[]
+    f.data.lose=lost
+    f.policy.reserveIntent=async(_intent,changed)=>{ paths.push(...changed); return true }
+    f.policy.confirmIntent=async intent=>{ confirmations.push(intent.head) }
+    f.data.files[0].previous_filename='SRC/Old.ts'
+    assert.equal(await f.attempt(),'queued')
+    assert.deepEqual(paths,['src/app.ts','src/old.ts'])
+    assert.deepEqual(confirmations,lost ? [] : [head])
+  }
 })
 
 test('actual native queue paths fence admission, including unknown coverage and rename sources',async()=>{

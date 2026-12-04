@@ -13,7 +13,8 @@ export interface MergePolicy {
   identity?: {repositoryId:string;viewerId:string}
   /** Atomically persist intent before enqueue. Return false for any existing intent.
    * Retain across restarts and ambiguous errors. Clear only after operator reconciliation. */
-  reserveIntent(intent: MergeIntent): Promise<boolean>
+  reserveIntent(intent: MergeIntent, paths: string[]): Promise<boolean>
+  confirmIntent?(intent: MergeIntent): Promise<void>
 }
 export type MergeResult = 'waiting' | 'queueBusy' | 'dependency' | 'queued' | 'merged'
 type Run = (args: string[]) => Promise<string>
@@ -187,14 +188,22 @@ export async function mergeEligible(repository: string, pr: number, expectedHead
     if (!queuePathsClear(latest,changed)) return 'queueBusy'
     if (latest.reviewDecision!=='APPROVED' || !independentlyApproved(latestReviews,expectedHead,latestViewer,latest.author.login,policy.humanReviewers)) return 'waiting'
     if (await verifyOwnership(latest.baseRefOid)===false) return 'queueBusy'
-    const reserved = await policy.reserveIntent(intent)
+    const reserved = await policy.reserveIntent(intent,[...changed])
+    let acknowledged=false
     if (reserved) {
       requireFact(await verifyOwnership(latest.baseRefOid)!==false,'Reserved merge intent needs reconciliation after the base changed')
-      try { await graph(enqueue,'-f','pr='+row.id,'-f','head='+expectedHead) }
+      try {
+        const response=await graph(enqueue,'-f','pr='+row.id,'-f','head='+expectedHead)
+        acknowledged=!!response.enqueuePullRequest?.mergeQueueEntry?.id
+      }
       catch { /* GitHub may already have accepted this mutation. Reconcile by reading. */ }
     }
     const result = observed((await snapshot(false)).row,intent)
     requireFact(result,'Merge intent unresolved. Reconcile with GitHub before retrying.')
+    if (acknowledged && result==='queued' && policy.confirmIntent) {
+      try { await policy.confirmIntent(intent) }
+      catch { /* Keep the original reservation on uncertainty. A later verified merge releases the scope. */ }
+    }
     return result
   } finally {
     unlock()
