@@ -1,5 +1,5 @@
 import { atom, Badge, Box, Button, Image, read, RelativeTime, Row, set, Stack, Text, type Tone } from 'orca'
-import { assignmentEffort, assignmentRoles } from './assignment-effort'
+import { assignmentEffort, assignmentRoles, compactEffort } from './assignment-effort'
 import type { DashboardTask, OverviewProject, Ownership, ProjectInventory } from './protocol'
 
 export type RosterStation = { key:string; title:string; detail:string; state:string; tone:Tone; observedAt?:number }
@@ -17,6 +17,30 @@ function providerName(name?:string) {
   if (/^codex$/i.test(name ?? '')) return 'Codex'
   if (/^claude(?:[ -]code)?$/i.test(name ?? '')) return 'Claude Code'
   return name
+}
+
+function issueObservations(scoped:readonly Project[]) {
+  // Checkouts can point at the same remote. Prefer a fresh ledger read and its matching task projection.
+  type Observation={project:Project; task?:DashboardTask; claim?:Ownership}
+  const observed=new Map<string,Observation>()
+  function prefer(a:Observation,b:Observation) {
+    const first=Number(a.project.sources.claims==='current')-Number(b.project.sources.claims==='current')
+    const heartbeat=(a.claim?.heartbeatAt ?? 0)-(b.claim?.heartbeatAt ?? 0)
+    const detail=(o:Observation)=>Number(o.project.sources.tasks==='current')*4+Number(!!o.task?.journal)*2+Number(!!o.task)
+    return (first || heartbeat || detail(a)-detail(b))>0
+  }
+  for (const project of scoped) {
+    const tasks=new Map(project.tasks.map(task=>[task.issue,task]))
+    const claims=new Map(project.claims.map(c=>['#'+c.issue,c]))
+    for (const issue of new Set([...tasks.keys(),...claims.keys()])) {
+      if (!/^#[1-9]\d*$/.test(issue)) continue
+      const key=project.repository.toLowerCase()+'/'+issue
+      const candidate={project,task:tasks.get(issue),claim:claims.get(issue)}
+      const previous=observed.get(key)
+      if (!previous || prefer(candidate,previous)) observed.set(key,candidate)
+    }
+  }
+  return observed
 }
 
 function rosterGroups(stations:readonly RosterStation[],projects:readonly Project[],inventory:ProjectInventory|null,
@@ -43,27 +67,7 @@ function rosterGroups(stations:readonly RosterStation[],projects:readonly Projec
   const linked=new Set<string>()
   const terminalKey=(project:string,workspace:string,terminal:string)=>JSON.stringify([project,workspace,terminal])
   const verifiedStations=new Set<string>()
-  // Checkouts can point at the same remote. Prefer a fresh ledger read and its matching task projection.
-  type Observation={project:Project; task?:DashboardTask; claim?:Ownership}
-  const observed=new Map<string,Observation>()
-  function prefer(a:Observation,b:Observation) {
-    const first=Number(a.project.sources.claims==='current')-Number(b.project.sources.claims==='current')
-    const heartbeat=(a.claim?.heartbeatAt ?? 0)-(b.claim?.heartbeatAt ?? 0)
-    const detail=(o:Observation)=>Number(o.project.sources.tasks==='current')*4+Number(!!o.task?.journal)*2+Number(!!o.task)
-    return (first || heartbeat || detail(a)-detail(b))>0
-  }
-  for (const project of scoped) {
-    const tasks=new Map(project.tasks.map(task=>[task.issue,task]))
-    const claims=new Map(project.claims.map(c=>['#'+c.issue,c]))
-    for (const issue of new Set([...tasks.keys(),...claims.keys()])) {
-      if (!/^#[1-9]\d*$/.test(issue)) continue
-      const key=project.repository.toLowerCase()+'/'+issue
-      const candidate={project,task:tasks.get(issue),claim:claims.get(issue)}
-      const previous=observed.get(key)
-      if (!previous || prefer(candidate,previous)) observed.set(key,candidate)
-    }
-  }
-  for (const [key,{project,task,claim}] of observed) {
+  for (const [key,{project,task,claim}] of issueObservations(scoped)) {
     const state=task?.state.replace(/^Paused \/ /,'') ?? ''
     const role=assignmentRoles.get(state)
     const expired=!!claim && claim.expiresAt<=now
@@ -151,6 +155,74 @@ export function agentRoster(stations:readonly RosterStation[],projects:readonly 
       {page>0 && <Button size="xs" variant="ghost" onPress={()=>set(navigation,{scope,page:page-1,station:'',offset:0})}>Previous workstations</Button>}
       <Text size="xs" muted>{(page*3+1)+'–'+Math.min(page*3+3,groups.length)+' of '+groups.length}</Text>
       {page*3+3<groups.length && <Button size="xs" variant="ghost" onPress={()=>set(navigation,{scope,page:page+1,station:'',offset:0})}>Next workstations</Button>}
+    </Row>}
+    {inventory?.nativeSessionsPartial && <Text muted size="xs">Orca session inventory is incomplete.</Text>}
+  </Stack>
+}
+
+const branchPage = atom(0)
+const branchesPerPage = 3
+type BranchRow = {station:string; branch:string; project:string; provider?:string; task?:DashboardTask; claimed:boolean}
+
+export function compactTeamRoster(stations:readonly RosterStation[], projects:readonly Project[], inventory:ProjectInventory|null,
+    pausedProject?:string) {
+  const now=Date.now()
+  const rows:BranchRow[]=[]
+  const localSessions=(inventory?.nativeSessions ?? []).filter(s=>s.local===true)
+  const projectNames=new Map(inventory?.projects.map(p=>[p.id,p.name]))
+  const stationByKey=new Map(stations.map(s=>[s.key,s]))
+  const sessionKey=(project:string,workspace:string,terminal:string)=>JSON.stringify([project,workspace,terminal])
+  const linked=new Set<string>()
+  const sessionIndex=new Map(localSessions.flatMap(s=>s.terminalId ?
+    [[sessionKey(s.projectId,s.workspaceId,s.terminalId),s] as const] : []))
+  for (const {project,claim,task} of issueObservations(projects.filter(p=>p.repository)).values()) {
+    if (!task) continue
+    const native=task.journal && task.nativeSession
+    const key=native && sessionKey(project.projectId,native.workspace,native.terminal)
+    const session=key ? sessionIndex.get(key) : undefined
+    if (session && key && (claim || project.projectId===pausedProject || task.state.startsWith('Paused / '))) linked.add(key)
+    const role=task.state==='REVIEWING' ? 'reviewer' : 'author'
+    if (!assignmentRoles.has(task.state) || task.role!==role || !['active','review'].includes(task.stage) ||
+        !claim || claim.expiresAt<=now || claim.heartbeatAt>now || task.execution!==claim.execution ||
+        project.sources.claims!=='current' || project.sources.tasks!=='current') continue
+    const local=claim.installation===project.localInstallation
+    if (local && project.projectId===pausedProject) continue
+    const station=local?'local':claim.installation
+    if (task.journal) {
+      if (!local || session?.state!=='working') continue
+    } else {
+      // Shared role reports are read from the claim's exact heartbeat, generation and execution.
+      if (now-claim.heartbeatAt>=15*60_000 || stationByKey.get(station)?.state==='Idle') continue
+    }
+    const branch=session?.branch || claim.branch
+    // A terminal may be reused by a different provider while the old journal is still present.
+    const providerMatches=!session || providerName(session.provider)===providerName(task.agent)
+    if (branch) rows.push({station,branch,project:projectNames.get(project.projectId) || project.repository,
+      provider:session?.provider || task.agent,task:providerMatches ? task : undefined,claimed:!session?.branch})
+  }
+  for (const session of localSessions) {
+    if (session.state!=='working' || !session.branch) continue
+    if (session.terminalId && linked.has(sessionKey(session.projectId,session.workspaceId,session.terminalId))) continue
+    rows.push({station:'local',branch:session.branch,project:projectNames.get(session.projectId) ||
+      projects.find(p=>p.projectId===session.projectId)?.repository || 'Unknown project',provider:session.provider,claimed:false})
+  }
+  rows.sort((a,b)=>Number(b.station==='local')-Number(a.station==='local') ||
+    a.station.localeCompare(b.station) || a.project.localeCompare(b.project) || a.branch.localeCompare(b.branch))
+  const page=Math.min(read(branchPage),Math.max(0,Math.ceil(rows.length/branchesPerPage)-1))
+  const start=page*branchesPerPage
+  return <Stack gap="xs">
+    {rows.slice(start,start+branchesPerPage).map((row,i)=><Box key={String(start+i)} gap="xs" minWidth={0}>
+      {(i===0 || rows[start+i-1].station!==row.station) &&
+        <Text weight="semibold" size="sm" truncate>{stationByKey.get(row.station)?.title ||
+          (row.station==='local'?'This workstation':'Workstation '+row.station.slice(0,8))}</Text>}
+      <Text size="sm" weight="medium" truncate>{row.claimed?'Execution branch · '+row.branch:row.branch}</Text>
+      {compactEffort(row.project+' · '+(providerName(row.provider) || 'Unknown agent'),row.task)}
+    </Box>)}
+    {rows.length===0 && <Text muted size="sm">No active branches reported.</Text>}
+    {rows.length>branchesPerPage && <Row gap="xs" align="center">
+      {page>0 && <Button size="xs" variant="ghost" onPress={()=>set(branchPage,page-1)}>Previous branches</Button>}
+      <Text muted size="xs">{start+1}–{Math.min(start+branchesPerPage,rows.length)} of {rows.length}</Text>
+      {start+branchesPerPage<rows.length && <Button size="xs" variant="ghost" onPress={()=>set(branchPage,page+1)}>Next branches</Button>}
     </Row>}
     {inventory?.nativeSessionsPartial && <Text muted size="xs">Orca session inventory is incomplete.</Text>}
   </Stack>

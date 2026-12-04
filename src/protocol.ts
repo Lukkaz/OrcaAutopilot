@@ -19,7 +19,7 @@ export type IssueSelection = { repository: TaskRepository; issueNumber: number }
 export type IssuePreview = { issueNumber: number; title: string; body: string; digest: string; readyLabel: string; maintainer: string; alreadyDesignated: boolean }
 export type NewIssue = { repository: TaskRepository; title: string; body: string }
 
-export type Ownership = { issue: number; installation: string; developer: string; execution: string; heartbeatAt: number; expiresAt: number }
+export type Ownership = { issue: number; installation: string; developer: string; execution: string; heartbeatAt: number; expiresAt: number; branch?: string }
 
 export interface DashboardTask {
   /** Public GitHub claim execution ID. The private per-role assignment ID stays in the worker. */

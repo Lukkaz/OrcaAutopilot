@@ -59,7 +59,7 @@ export async function readLedger(repository: string, gh: GhRunner, record?: (cla
             expiresAt:c.expiresAt, branch:c.branch, state:c.state, pr:c.pr, generation:c.generation, execution:c.execution })
         }
         if (c.state === 'active') claims.push({ issue:c.issue, installation: display(c.installation,80), developer:display(c.developer,50),
-          execution:display(c.execution,96), heartbeatAt:c.heartbeatAt, expiresAt:c.expiresAt })
+          execution:display(c.execution,96), heartbeatAt:c.heartbeatAt, expiresAt:c.expiresAt, ...displayBranch(c.branch) })
       } catch { partial = true }
     }
   }
@@ -95,6 +95,14 @@ export function projectPull(url:string|undefined,repository:string|undefined) {
   if (match?.[1].toLowerCase()===repository.toLowerCase()) return url
 }
 
+/** Keep branch identity exact. Omit unsafe or oversized refs instead of truncating two names to the same label. */
+export function displayBranch(value:unknown): {branch?:string} {
+  if (typeof value!=='string') return {}
+  const branch=value.replace(/^refs\/heads\//,'')
+  if (!branch || branch!==display(branch,180) || /[\s\\:~^?*\[\x00-\x1f\x7f]|\.\.|@\{|^\/|\/\/|\/$/.test(branch)) return {}
+  return {branch}
+}
+
 /** Forward only exact bounded correlation fields. A truncated handle could match the wrong session. */
 export function taskIdentity(task:DashboardTask): Pick<DashboardTask,'execution'|'nativeSession'|'journal'> {
   const result:Pick<DashboardTask,'execution'|'nativeSession'|'journal'>={}
@@ -118,7 +126,7 @@ export function boundDashboard(view: DashboardSnapshot, completeTaskSources = tr
     const claims = view.ledger.claims
     view.ledger = { ...view.ledger, claims:claims.slice(0,100).map(c=>({
       issue:c.issue, heartbeatAt:c.heartbeatAt, expiresAt:c.expiresAt,
-      installation:display(c.installation,80), developer:display(c.developer,50), execution:display(c.execution,96)
+      installation:display(c.installation,80), developer:display(c.developer,50), execution:display(c.execution,96), ...displayBranch(c.branch)
     })) }
     if (claims.length > 100) view.ledger.status = 'partial'
   }
