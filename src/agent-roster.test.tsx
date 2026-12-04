@@ -1,5 +1,5 @@
 import {Stack} from 'orca'
-import {assert,mount,test} from 'orca/testing'
+import {assert,mount,test,type TreeSnapshot} from 'orca/testing'
 import {compactTeamRoster,projectActiveBranches,type RosterStation} from './agent-roster'
 import type {DashboardTask,OverviewProject,Ownership,ProjectInventory} from './protocol'
 import type {NativeSession} from './protocol'
@@ -352,12 +352,22 @@ test('branch pages clamp after shrink and reset on view, project or repository c
       scope=selected
       await v.rerender()
       assert.ok(v.find({text:'1 / 3'}))
+      function viewport(node:ReturnType<typeof v.tree>):TreeSnapshot|undefined {
+        if (!node || typeof node==='string') return
+        if (node.type==='Box' && node.props?.scroll==='y') return node
+        return node.children?.map(viewport).find(Boolean)
+      }
+      const full=viewport(v.tree())
+      assert.ok(full && Number(full.props?.height)>0)
       await v.press({text:'Next items'})
       await v.press({text:'Next items'})
       assert.ok(v.find({text:'topic/6'}))
+      assert.equal(viewport(v.tree())?.props?.height,full.props?.height)
+      assert.ok(!JSON.stringify(viewport(v.tree())).includes('Next items'))
       inventory.nativeSessions=sessions.slice(0,2)
       await v.rerender()
       assert.equal(v.find({text:'Next items'}),null)
+      assert.equal(viewport(v.tree()),undefined)
       inventory.nativeSessions=sessions
       await v.rerender()
       assert.ok(v.find({text:'1 / 3'}))

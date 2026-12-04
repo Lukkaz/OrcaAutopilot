@@ -11,6 +11,7 @@ import { projectWorkEvidence } from './project-work-evidence'
 import { projectActivity } from './project-activity'
 import { assignmentRoles } from './assignment-effort'
 import {branchFreshFor} from './forecast-display'
+import {pagedSection} from './item-pager'
 import { projectActiveBranches, compactTeamRoster, resetBranchPage, type RosterStation } from './agent-roster'
 import { inspectTimelineAgent, resetTimelineActions, timelineList, timelineRows } from './all-timeline'
 import { contributors } from './contributors'
@@ -1185,18 +1186,13 @@ function pipeline(data: DashboardSnapshot, pending: boolean, allTasks:DashboardT
     READY_TO_MERGE:'Ready to merge', CLEANUP_PENDING:'Cleanup pending'}
   return <Stack key="project-pipeline" gap="sm">
     {projectPipelineHeading(work)}
-    {tasks.map(task => <Stack key={task.id} gap="xs">
+    {pagedSection(page,pages,next=>set(taskPage,next),tasks.map(task => <Stack key={task.id} gap="xs">
       {taskHeading(task,task.id,'Inspect '+task.issue,
         short[task.state] ?? (task.state.includes('_') ? task.state.toLowerCase().replace(/_/g,' ') : task.state),
         stageTones[task.stage],claims.find(c=>'#'+c.issue===task.issue && c.expiresAt>Date.now())?.developer)}
       {linkedPulls(work,task,selected===task.id)}
       {selected === task.id && taskCard(data.repositoryId,task,pending,data.issueRepository,data.tasks.some(t=>t.id===task.id && t.workspace===task.workspace) && data.canOpenWorkspace)}
-    </Stack>)}
-    {pages > 1 && <Row gap="sm" align="center">
-      <Button variant="ghost" size="xs" disabled={page === 0} onPress={() => set(taskPage,page - 1)}>Previous</Button>
-      <Text muted>{page + 1} / {pages}</Text>
-      <Button variant="ghost" size="xs" disabled={page + 1 >= pages} onPress={() => set(taskPage,page + 1)}>Next</Button>
-    </Row>}
+    </Stack>),{height:150,gap:'sm',group:''})}
     {!!data.omittedTasks && <Text muted>{data.omittedTasks} additional tasks omitted from this view.</Text>}
     {repositoryWork(work,data.repositoryId,repositoryListVisible)}
   </Stack>
@@ -1273,6 +1269,7 @@ function issueRows(rows:IssueRow[],work:RepositoryWork) {
   const repositories=new Set(visible.map(row=>row.repository))
   const commonRepository=repositories.size===1 ? visible[0]?.repository : undefined
   return <Stack gap="sm">
+    {pagedSection(page,pages,next=>set(taskPage,next),<>
     {commonRepository && !(work.sources.length===1 && work.open.length && work.sources[0].activity.repository===commonRepository) && <Text size="xs" muted>{commonRepository}</Text>}
     {visible.map((row,index)=><Stack key={row.key} gap="xs">
       {index>0 && <Separator/>}
@@ -1289,7 +1286,7 @@ function issueRows(rows:IssueRow[],work:RepositoryWork) {
       </Row>
     </Stack>}
     </Stack>)}
-    {pageControls(page,pages,n=>set(taskPage,n),'issues')}
+    </>,{height:150,gap:'sm',group:'issues'})}
   </Stack>
 }
 function isMerged(task:DashboardTask) {
@@ -1415,9 +1412,9 @@ function aggregateDashboard(all:ProjectInventory|null,coordinator:DashboardSnaps
       </Stack>
       <Separator/>
       <Stack gap="sm"><Heading level={2}>Live task pipeline</Heading>
-        {feed.length>0 && timelineList(feed.slice(page*pageSize,(page+1)*pageSize),names,read(expandedTask),
-          key=>{returnVersion++;set(expandedTask,key);set(taskPage,page)},page)}
-        {pageControls(page,pages,next=>{returnVersion++;resetTimelineActions();set(expandedTask,null);set(taskPage,next)},'updates')}
+        {pagedSection(page,pages,next=>{returnVersion++;resetTimelineActions();set(expandedTask,null);set(taskPage,next)},
+          feed.length>0 && timelineList(feed.slice(page*pageSize,(page+1)*pageSize),names,read(expandedTask),
+            key=>{returnVersion++;set(expandedTask,key);set(taskPage,page)},page),{height:476,gap:'sm',group:'updates'})}
         {failed ? <Text muted size="xs">Project activity unavailable. Refresh to retry.</Text> :
           read(overviewLoading) && !feed.length ? <Spinner label="Loading latest work"/> :
           report && partial ? <Text muted size="xs">Showing available activity. Some project history is incomplete.</Text> :

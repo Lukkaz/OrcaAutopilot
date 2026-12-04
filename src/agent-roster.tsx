@@ -1,4 +1,4 @@
-import {itemPager} from './item-pager'
+import {pagedSection} from './item-pager'
 import { atom, Box, Heading, Image, read, Row, set, Stack, Text, type Tone } from 'orca'
 import { assignmentRoles, compactEffort, type BranchEvidence, type BranchGoal } from './assignment-effort'
 import {branchFreshFor} from './forecast-display'
@@ -244,7 +244,7 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
   }
   const start=page*branchesPerPage
   return <Stack gap="xs">
-    {branches.slice(start,start+branchesPerPage).map((members,i)=>{
+    {pagedSection(page,pages,changePage,branches.slice(start,start+branchesPerPage).map((members,i)=>{
       const row=members[0]
       const unmanaged=new Map<string,Map<string,number>>()
       const individual=(m:BranchRow)=>!!(m.task || m.evidence?.goal || m.evidence?.state)
@@ -272,10 +272,9 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
       {[...unmanaged].map(([station,providers])=><Box key={station}>{compactEffort([projectId===undefined && row.project,
         [...providers].map(([name,count])=>count===1?name:name+' ×'+count).join(', '),
         projectId!==undefined && stationByKey.get(station)?.title].filter(Boolean).join(' · '),projectId!==undefined)}</Box>)}
-    </Box>})}
+    </Box>}),{height:212,gap:'xs'})}
     {branches.length===0 && <Text muted size="sm">{projectId===undefined ? 'No active branches reported.' : locallyIdle ?
       'No local agents are working on a branch in '+selectedName+'.' : 'No active branches reported for '+selectedName+'.'}</Text>}
-    {itemPager(page,pages,changePage)}
     {inventory?.nativeSessionsPartial && <Text muted size="xs">Orca session inventory is incomplete.</Text>}
   </Stack>
 }
