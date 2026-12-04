@@ -8,6 +8,8 @@ Autopilot coordinates development from an authorized GitHub issue through implem
 
 ### Dashboard acceptance criteria
 
+On an individual project, **Queued** counts distinct work moving toward merge. One issue, its active branch and its PR represent one item when the links agree. The list explains its order and distinguishes a working branch, a change waiting on another PR, and a PR already admitted to GitHub’s merge queue. **Active** counts working agents across visible workstations, including multiple agents on one item. Counts expose incomplete coverage.
+
 Open the sidebar on the project that owns the active Orca workspace. Show **All** when the workspace has no visible project. A developer can choose **All** or another project manually. Keep that choice through refreshes and activity in the same project, and resume following when the active project changes.
 
 The **All** view has two sections. **Connected development team** shows only workstations with an agent actively working on an identified branch. Show the branch and project, then the share of the linked issue’s checklist remaining when available and a relative ETA or **ETA unavailable**. **Live task pipeline** combines managed issues with GitHub work across visible local GitHub projects. Order rows by their latest actual item update, including consecutive rows from the same project. Put undated work after dated work. Joining an issue to its PR or seeing a second checkout must not duplicate the task.
