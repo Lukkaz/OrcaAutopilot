@@ -5,7 +5,7 @@ import { localWorkstationName } from './worker-observability'
 
 const id = '11111111-1111-4111-8111-111111111111'
 const head = 'a'.repeat(40)
-const repo = {id:'repo-id',viewerPermission:'WRITE',defaultBranchRef:{name:'main',target:{oid:head}},ref:{id:'presence-ref',target:{oid:head}}}
+const repo = {id:'repo-id',nameWithOwner:'team/a',visibility:'PRIVATE',isArchived:false,viewerPermission:'WRITE',defaultBranchRef:{name:'main',target:{oid:head}},ref:{id:'presence-ref',target:{oid:head}}}
 const reply = (data: unknown) => JSON.stringify({data})
 test('reading a missing presence branch never creates it', async () => {
   let calls = 0
@@ -285,5 +285,27 @@ test('a concurrent join rereads the winning head and an applied commit with a lo
     assert.deepEqual(rows,collision==='lost commit' ? [own] : [peer,own])
     assert.deepEqual(await syncPresence(remote.gh,repo.id),rows)
     assert.equal(remote.commits,rows.length)
+  }
+})
+
+test('a visibility, permission, name or checkout change during the file read prevents the commit',async()=>{
+  const own={id,at:Date.now(),assigned:1,name:'Studio 2'}
+  for (const change of ['public','read','rename','checkout']) {
+    const mutations:string[]=[]
+    let lookups=0, checkouts=0
+    const run=syncPresence(async args=>{
+      const source=args.find(v=>v.startsWith('query='))!
+      if (source.includes('viewerPermission')) {
+        const changed=++lookups>1
+        return reply({viewer:{id:'viewer'},node:{...repo,visibility:changed && change==='public' ? 'PUBLIC' : 'PRIVATE',
+          viewerPermission:changed && change==='read' ? 'READ' : 'WRITE',nameWithOwner:changed && change==='rename' ? 'other/a' : 'team/a'}})
+      }
+      if (source.includes('mutation')) mutations.push(source)
+      return reply({node:{legacy:null,object:null,names:null}})
+    },repo.id,own,'viewer',{publication:{repository:'team/a',allowPublic:false,async checkCheckout(){
+      if (++checkouts>1 && change==='checkout') throw new Error('Changed checkout')
+    }}})
+    await assert.rejects(run)
+    assert.deepEqual(mutations,[])
   }
 })
