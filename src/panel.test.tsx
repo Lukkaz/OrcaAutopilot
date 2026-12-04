@@ -640,7 +640,7 @@ test('workstation reports show assigned agents, expire, and require explicit sha
   await view.press({text:'Share workstation presence'})
   assert.deepEqual(actions,[{type:'setPresence',repository:target,enabled:true}])
 })
-test('All starts read-only, pages every project and updates partial counts from inventory events',async()=>{
+test('All lists projects in the picker and distinguishes partial project discovery from partial session counts',async()=>{
   const projects: ProjectInventory['projects'] = Array.from({length:10},(_,i)=>({
     ...local,id:'p'+i,name:'Project '+i,workspaces:0,working:0,waiting:0
   }))
@@ -653,15 +653,18 @@ test('All starts read-only, pages every project and updates partial counts from 
   assert.ok(view.find({text:'Live task pipeline'}))
   assert.equal(view.find({text:'Settings'}),null)
   assert.equal(view.find({text:'Next projects'}),null)
-  await view.toggle({type:'Collapsible',label:'Orca activity'})
-  await view.press({text:'Project directory'})
-  assert.ok(view.find({text:'0'}))
-  await view.press({text:'Next projects'})
-  assert.ok(view.find({text:'Project 9'}))
-  await view.post('dashboard.inventoryChanged',{partial:true,projects:[{...local,working:null,partial:true}]})
-  assert.ok(view.find({text:'Unknown'}))
-  assert.ok(view.find({text:/Partial inventory/}))
-  await view.post('dashboard.inventoryChanged',{partial:false,projects:[]})
+  const options=()=>view.find(projectSelect)?.props.options as {label:string;value:string}[]
+  const directoryNotice={text:'Some projects could not be listed.'}
+  assert.deepEqual(options().filter(p=>p.value.startsWith('project:')).map(p=>p.label),projects.map(p=>p.name))
+  assert.equal(view.find({text:'Project directory'}),null)
+  await view.post('dashboard.inventoryChanged',{partial:true,directoryPartial:false,nativeSessionsPartial:true,projects:[{...local,working:null,partial:true}]})
+  assert.deepEqual(options().filter(p=>p.value.startsWith('project:')).map(p=>p.label),['Example'])
+  assert.equal(view.find(directoryNotice),null)
+  await view.post('dashboard.inventoryChanged',{partial:true,directoryPartial:true,projects:[]})
+  assert.ok(view.find(directoryNotice))
+  assert.equal(view.find({text:'No Orca projects found.'}),null)
+  await view.post('dashboard.inventoryChanged',{partial:false,directoryPartial:false,projects:[]})
+  assert.equal(view.find(directoryNotice),null)
   assert.ok(view.find({text:'No Orca projects found.'}))
   assert.deepEqual(actions,[])
   await view.unmount()
@@ -699,9 +702,10 @@ test('failed inventory can refresh without selecting a project',async()=>{
   }})})
   assert.ok(view.find({text:/Read failed/}))
   await view.press({label:'Refresh'})
-  await view.toggle({type:'Collapsible',label:'Orca activity'})
-  await view.press({text:'Project directory'})
-  assert.ok(view.find({text:'Example'}))
+  assert.equal(view.find({text:/Read failed/}),null)
+  assert.equal(view.valueOf(projectSelect),'all')
+  const options=view.find(projectSelect)?.props.options as {value:string;label:string}[]
+  assert.ok(options.some(p=>p.value==='project:one' && p.label==='Example'))
   assert.equal(view.find({text:'Settings'}),null)
   await view.unmount()
 })
@@ -727,33 +731,38 @@ test('All remains selectable during a project switch and hides late coordinator 
   await view.unmount()
 })
 
-test('All combines owned issues with unlinked native sessions before onboarding',async()=>{
+test('All and selected views show active native work once with no completed sessions or duplicate navigation',async()=>{
   const dashboardTask={id:'1',issue:'#1',title:'Review update',state:'REVIEWING',stage:'review' as const,
     workspace:'linked',validation:'Checks complete',pr:'https://github.com/team/repo/pull/3',activity:[],retries:0,actions:[],dependencies:[]}
   const session={projectId:'one',workspaceId:'other',workspaceName:'feature',provider:'codex',state:'working' as const,
     local:true,terminalId:'terminal',title:'Edit documentation'}
   const view=await mount(panel,{host:mockHost({requests:{
-    'dashboard.inventory':()=>({...inventory,nativeSessions:[session,{...session,workspaceId:'linked',terminalId:'independent',title:'Separate local session'}]}),
+    'dashboard.inventory':()=>({...inventory,nativeSessions:[session,{...session,workspaceId:'linked',terminalId:'independent',title:'Separate local session'},
+      {...session,workspaceId:'finished',terminalId:'closed',state:'done',title:'Completed local session'}]}),
     'dashboard.get':()=>({...fresh,repositoryId:null}),
     'dashboard.overview':()=>({observedAt:1,partial:false,projects:[{projectId:'one',repository:'team/repo',
       policy:{branchProtection:'enabled',base:'main',mode:'assisted'},tasks:[dashboardTask],stations:[],claims:[{issue:1,developer:'Pat',installation:'stationA',execution:'x',heartbeatAt:5,expiresAt:Date.now()+60000}],
       sources:{tasks:'current',stations:'current',claims:'current'}}]})
   }})})
+  function verifyActiveWork() {
+    assert.ok(view.find({text:'This workstation'}))
+    assert.equal(view.findAll({type:'Text',text:'Edit documentation'}).length,1)
+    assert.equal(view.findAll({type:'Text',text:'Separate local session'}).length,1)
+    assert.equal(view.find({text:'Completed local session'}),null)
+    assert.equal(view.find({type:'Collapsible',label:'Orca activity'}),null)
+    assert.equal(view.find({type:'Collapsible',label:'Orca sessions'}),null)
+    assert.equal(view.find({text:'Project directory'}),null)
+  }
   assert.ok(view.find({text:'Review update'}))
-  await view.toggle({type:'Collapsible',label:'Orca activity'})
-  await view.toggle({type:'Collapsible',label:'Orca sessions'})
-  assert.ok(view.find({text:'Edit documentation'}))
+  verifyActiveWork()
   assert.ok(view.find({text:'Protected default branch'}))
   assert.ok(view.find({text:'Enabled'}))
   assert.ok(view.find({text:'Supervised'}))
-  assert.ok(view.find({text:/Orca session.*Example.*codex/}))
-  assert.equal(view.findAll({type:'Text',text:'Separate local session'}).length,1)
   assert.ok(view.find({text:'Pat'}))
   await view.press({label:'Inspect Autopilot \u00b7 team/repo #1 \u00b7 Pat'})
   assert.ok(view.find({text:'Checks complete'}))
   assert.ok(view.find({text:'Open pull request'}))
   assert.ok(view.find({text:'Open project'}))
-  assert.ok(view.find({type:'Collapsible',label:'Orca sessions'}))
   const live:DashboardSnapshot={...fresh,onboarded:true,revision:3,issueRepository:{projectId:'one',fullName:'team/repo',nodeId:'node'},
     tasks:[{...dashboardTask,title:'Live reviewer handoff',state:'AWAITING_APPROVAL'}]}
   await view.post('dashboard.changed',live)
@@ -764,5 +773,6 @@ test('All combines owned issues with unlinked native sessions before onboarding'
   assert.equal(view.find({text:'Review update'}),null)
   await chooseProject(view,'Example')
   assert.ok(view.find({label:'Inspect #1'}))
+  verifyActiveWork()
   await view.unmount()
 })
