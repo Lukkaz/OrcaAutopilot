@@ -150,9 +150,9 @@ function refreshInterval(now:number) {
   const nativeWork=directory?.projects.some(p=>(!selected || p.id===selected) && eligibleRepository(p) && (p.working ?? 0)>0) ||
     directory?.nativeSessions?.some(s=>(!selected || s.projectId===selected) && s.local && s.branch && s.state==='working' &&
       eligibleRepository(directory.projects.find(p=>p.id===s.projectId)))
-  const active=eligible && (projects.some(project=>project.repositoryActivity?.pulls.some(pr=>!pr.merged)) ||
-    !report.partial && (nativeWork || local?.status==='Running' && (!selected || local.repositoryId===selected) ||
-      projects.some(project=>project.sources.tasks==='current' && project.tasks.some(task=>assignmentRoles.has(task.state)))))
+  const active=eligible && (nativeWork || projects.some(project=>project.repositoryActivity?.pulls.some(pr=>!pr.merged)) ||
+    local?.status==='Running' && (!selected || local.repositoryId===selected) ||
+    projects.some(project=>project.sources.tasks==='current' && project.tasks.some(task=>assignmentRoles.has(task.state))))
   const watchingTeam=eligible && projects.some(p=>p.sources.stations==='current' && p.stations.some(s=>s.name && s.at<=now &&
     now-s.at<branchFreshFor && (s.assigned>0 || s.branches?.some(b=>!b.state))))
   return active || watchingTeam ? activeRefreshMs : idleRefreshMs

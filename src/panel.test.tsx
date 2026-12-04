@@ -92,6 +92,29 @@ test('demand profile uses the selected scope and sleeps while hidden',async()=>{
   } finally {Date.now=clock;await view?.unmount()}
 })
 
+test('visible native work keeps one-minute refresh when repository history is partial and no PR has opened',async()=>{
+  const clock=Date.now
+  let now=clock(),reads=0
+  Date.now=()=>now
+  let view:Awaited<ReturnType<typeof mount>>|undefined
+  try {
+    const activity={...ordinary(),pulls:[],partial:true}
+    view=await mount(panel,{host:mockHost({requests:{
+      'dashboard.get':()=>fresh,'dashboard.inventory':()=>inventory,'dashboard.workspaceProject':()=>local.id,
+      'dashboard.repositoryActivity':()=>activity,
+      'dashboard.overview':()=>{reads++;return {observedAt:now,partial:true,projects:[{projectId:local.id,repository:activity.repository,
+        repositoryActivity:activity,claims:[],tasks:[],stations:[],sources:{tasks:'partial',claims:'current',stations:'current'}}]}}
+    }})})
+    assert.equal(reads,1)
+    now+=59_999
+    await view.post('dashboard.inventoryChanged',inventory)
+    assert.equal(reads,1)
+    now++
+    await view.post('dashboard.inventoryChanged',inventory)
+    assert.equal(reads,2)
+  } finally {Date.now=clock;await view?.unmount()}
+})
+
 test('a hidden mount defers discovery and a quiet selected project waits five minutes between reads',async()=>{
   const clock=Date.now
   let now=clock()
