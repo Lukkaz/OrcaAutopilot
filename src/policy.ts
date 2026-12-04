@@ -1,3 +1,4 @@
+import { beforePassiveGitHubCommand, passiveGitHubFailure } from './observation-budget.ts'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { promisify } from 'node:util'
@@ -42,6 +43,7 @@ export function requiredTool(program:DesktopTool) {
   return file
 }
 async function invoke(program:DesktopTool,args:string[],cwd?:string,partialActivity=false) {
+  if (program==='gh') beforePassiveGitHubCommand()
   const file=requiredTool(program)
   const env:NodeJS.ProcessEnv={...process.env,GH_PROMPT_DISABLED:'1',GIT_TERMINAL_PROMPT:'0',GIT_NO_REPLACE_OBJECTS:'1'}
   if (program==='git' && args[0]==='-C') {
@@ -54,6 +56,8 @@ async function invoke(program:DesktopTool,args:string[],cwd?:string,partialActiv
     })
     return stdout.trimEnd()
   } catch (error) {
+    const failure=commandFailure(program,error)
+    if (program==='gh') passiveGitHubFailure(failure,error as {stdout?:string;stderr?:string})
     // gh exits 1 for partial GraphQL responses. Only the observational query may
     // consume this data; its reader still verifies nameWithOwner and missing groups.
     const failed=error as {code?:unknown;stdout?:unknown}
@@ -64,7 +68,7 @@ async function invoke(program:DesktopTool,args:string[],cwd?:string,partialActiv
       } catch { /* Use the redacted process error. */ }
     }
     // Command arguments and stderr may contain repository data or authenticated URLs.
-    throw commandFailure(program,error)
+    throw failure
   }
 }
 

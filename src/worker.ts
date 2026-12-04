@@ -1,3 +1,4 @@
+import { ObservationBudget, observationSlot } from './observation-budget'
 import { StopInterlock, stopScope } from './interlock'
 import { registerTasksNavigation } from './worker-tasks-navigation'
 import { registerTimelineNavigation } from './timeline-navigation'
@@ -85,8 +86,11 @@ function decisionKey(repo:string, identity:{nodeId:string;account:string}) {
   return 'presence.choice.'+taskKey(repo,identity.nodeId,identity.account)
 }
 type PresenceConsent = {repository:string; nodeId:string; account?:string; installation?:string; name?:string; shareBranches?:boolean; automatic?:boolean}
+type ObservationIdentity = PresenceIdentity & {
+  permission?:string; updated?:string; base?:string; coordination?:string; stations?:string
+}
 type PresenceEntry = {
-  identity?:PresenceIdentity; readAt:number; publishAt:number; readFailures:number; publishFailures:number; rows:Station[]; pending?:Promise<void>
+  scope?:symbol; stationHead?:string; identity?:PresenceIdentity; readAt:number; publishAt:number; readFailures:number; publishFailures:number; rows:Station[]; pending?:Promise<void>
 }
 
 type Adapters = {
@@ -98,6 +102,7 @@ type Adapters = {
   issuePage?: typeof readRepositoryIssuePage
   sharedProgress?: (repo:string) => Promise<TeamProgress>
   checkPresenceCheckout?: (path:string)=>Promise<string|void>
+  observationIdentity?: (repository:string)=>Promise<ObservationIdentity>
   presenceIdentity?: (repository:string)=>Promise<PresenceIdentity>
   presence?: (nodeId: string, own?: Station, expectedViewerId?:string, publication?:PresencePublication) => Promise<Station[]>
   origin(path: string): Promise<string>
@@ -130,6 +135,37 @@ function reportInspection(view: DashboardSnapshot, info: Awaited<ReturnType<GitH
   )
   return write && active && hasLabel
 }
+export async function readObservationIdentity(repo:string,gh:(args:string[])=>Promise<string>):Promise<ObservationIdentity> {
+  const [owner,name]=repo.split('/')
+  const query=`query ObservationIdentity($owner:String!,$name:String!) {
+    viewer { id }
+    repository(owner:$owner,name:$name) {
+      id nameWithOwner viewerPermission visibility isArchived updatedAt
+      defaultBranchRef { name target { oid } }
+      coordination:ref(qualifiedName:"refs/heads/autopilot/coordination") { target { oid } }
+      stations:ref(qualifiedName:"refs/heads/autopilot/presence") { target { oid } }
+      issues(first:1,orderBy:{field:UPDATED_AT,direction:DESC}) { totalCount nodes { updatedAt } }
+      pullRequests(first:1,orderBy:{field:UPDATED_AT,direction:DESC}) { totalCount nodes { updatedAt } }
+    }
+  }`
+  const {data,errors}=JSON.parse(await gh(['api','--hostname','github.com','graphql','-f','query='+query,'-f','owner='+owner,'-f','name='+name]))
+  const r=data?.repository
+  const validId=(id:unknown)=>typeof id==='string' && /^[A-Za-z0-9_=-]{1,256}$/.test(id)
+  if (errors?.length || r?.nameWithOwner?.toLowerCase()!==repo || !validId(r.id) || !validId(data.viewer?.id))
+    throw new Error('GitHub account or repository access unavailable.')
+  function revision(ref:{target:{oid:string}}|null) {
+    if (ref===null) return 'absent'
+    if (!/^[a-f0-9]{40}$/.test(ref?.target?.oid)) throw new Error('Repository revision unavailable.')
+    return ref.target.oid
+  }
+  const updated=JSON.stringify([r.updatedAt,r.issues.totalCount,r.issues.nodes[0]?.updatedAt,
+    r.pullRequests.totalCount,r.pullRequests.nodes[0]?.updatedAt])
+  return {nodeId:r.id,account:data.viewer.id,permission:r.viewerPermission,updated,visibility:r.visibility,
+    writable:r.isArchived===false && !!r.defaultBranchRef?.name && ['ADMIN','MAINTAIN','WRITE'].includes(r.viewerPermission),
+    base:JSON.stringify([r.defaultBranchRef?.name,revision(r.defaultBranchRef)]),
+    coordination:revision(r.coordination),stations:revision(r.stations)}
+
+}
 const defaults: Adapters = {
   readLinks:readLinkedIssueBinder, collector:createCollectionScheduler,
   localName: localWorkstationName,
@@ -145,6 +181,7 @@ const defaults: Adapters = {
       throw new Error('Presence requires the registered checkout root.')
     return githubOrigin(await command('git',['-C',path,'remote','get-url','--all','origin']))
   },
+  observationIdentity: repo=>readObservationIdentity(repo,args=>command('gh',args)),
   async presenceIdentity(repo) {
     const [owner,name] = repo.split('/')
     const query = 'query($owner:String!,$name:String!){viewer{id} repository(owner:$owner,name:$name){id nameWithOwner visibility viewerPermission isArchived defaultBranchRef{name}}}'
@@ -236,14 +273,6 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     if (typeof existing!=='string' || !/^[a-f0-9-]{36}$/i.test(existing)) throw new Error('Workstation identity unavailable')
     return existing
   }
-  const recentIdentities=new Map<string,{until:number; result:Promise<PresenceIdentity>}>()
-  function presenceIdentity(repo:string,fresh=false) {
-    const cached=recentIdentities.get(repo)
-    if (cached && !fresh && cached.until>Date.now()) return cached.result
-    const result=adapters.presenceIdentity!(repo)
-    recentIdentities.set(repo,{until:Date.now()+60_000,result})
-    return result
-  }
   async function publicChoice(repo:string,identity:PresenceIdentity) {
     return orca.storage.get(decisionKey(repo,identity))
   }
@@ -326,31 +355,112 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     }
     return tasks
   }
-  async function discover(repo: string, onboarded: boolean) {
+  const minute=60_000
+  const budget=new ObservationBudget()
+  function sources(repo:string,identity:PresenceIdentity) {
+    const slot=<T>(read:()=>Promise<T>,ttl:(value:T)=>number)=>{
+      const cached=observationSlot(ttl)
+      return (revision:string,fresh:boolean)=>cached(revision,fresh,()=>budget.run(read))
+    }
+    const inspection=slot(async ()=>{
+      const info=await adapters.github(repo).inspect()
+      if (info.repo.nameWithOwner.toLowerCase()!==repo || !info.viewer) throw new Error('GitHub identity could not be verified against origin.')
+      const policy=await adapters.policy(repo,info.repo.defaultBranchRef?.name || 'HEAD')
+      return {info,policy}
+    },()=>5*minute)
+    const ready=observationSlot<DashboardTask[]>(tasks=>tasks.length ? minute : 5*minute)
+    const progress=slot(async ()=>{
+      if (!adapters.sharedProgress) throw new Error('Shared progress unavailable.')
+      return adapters.sharedProgress(repo)
+    },value=>value.partial || value.tasks.length ? minute : 5*minute)
+    const claims=slot(()=>adapters.ledger(repo),value=>value.partial || value.claims.length ? minute : 5*minute)
+    const stations=slot(async ()=>{
+      if (!adapters.presence) throw new Error('Presence unavailable.')
+      return adapters.presence(identity.nodeId,undefined,identity.account)
+    },()=>minute)
+    const activity=slot(async ()=>{
+      if (!adapters.repositoryActivity) throw new Error('Repository activity is unavailable.')
+      const value=await adapters.repositoryActivity(repo)
+      if (value.repository.toLowerCase()!==repo || value.issuePage && (value.issuePage.repositoryId!==identity.nodeId ||
+          value.issuePage.viewerId!==identity.account)) throw new Error('GitHub account or repository changed.')
+      return value
+    },value=>value.partial || value.pulls.some(p=>!p.merged) ? minute : 5*minute)
+    let activityVersion=0
+    let stationVersion=0
+    return {invalidateActivity:()=>{ activityVersion++ },invalidateStations:()=>{ stationVersion++ },read(version:ObservationIdentity,fresh:boolean) {
+      const base=version.base ?? ''
+      let inspectionRead:ReturnType<typeof inspection>|undefined
+      const inspect=()=>inspectionRead ??= inspection(base,fresh)
+      const updated=JSON.stringify([base,version.updated])
+      const coordination=version.coordination ?? ''
+      return {inspection:inspect,ready:()=>ready(updated,fresh,async ()=>{
+        const {info,policy}=await inspect()
+        return budget.run(()=>readyTasks(repo,policy,info.viewer))
+      }),progress:()=>coordination==='absent' ? Promise.resolve<TeamProgress>({tasks:[],partial:false,ledger:{claims:[],partial:false}}) : progress(coordination,fresh),
+      claims:()=>coordination==='absent' ? Promise.resolve({claims:[],partial:false}) : claims(coordination,fresh),
+      stations:()=>version.stations==='absent' ? Promise.resolve([]) : stations(JSON.stringify([version.stations,stationVersion]),fresh),activity:()=>activity(JSON.stringify([updated,activityVersion]),fresh)}
+    }}
+  }
+  type Sources=ReturnType<typeof sources>
+  const scopes=new Map<string,{key:string;id:symbol;sources:Sources;usedAt:number}>()
+  const probes=new Map<string,Promise<ObservationIdentity>>()
+  const probeRetry=new Map<string,number>()
+  async function bindObservation(repo:string,fresh=false) {
+    budget.check()
+    let probe=probes.get(repo)
+    if (!probe) {
+      if (!fresh && (probeRetry.get(repo) ?? 0)>Date.now()) throw new Error('GitHub account or repository access unavailable.')
+      const identify=adapters.observationIdentity ?? adapters.presenceIdentity
+      if (!identify) throw new Error('GitHub observation identity unavailable.')
+      probe=budget.run(()=>identify(repo)).catch(error=>{
+        scopes.delete(repo)
+        probeRetry.set(repo,Date.now()+15_000)
+        throw error
+      }).finally(()=>probes.delete(repo))
+      probes.set(repo,probe)
+    }
+    const identity=await probe
+    probeRetry.delete(repo)
+    const key=JSON.stringify([identity.nodeId,identity.account,identity.permission,identity.visibility,identity.writable])
+    let scope=scopes.get(repo)
+    if (scope?.key!==key) {
+      for (const [name,prior] of scopes) if (prior.usedAt+10*minute<Date.now()) scopes.delete(name)
+      for (const [name,retryAt] of probeRetry) if (retryAt<=Date.now()) probeRetry.delete(name)
+      scope={key,id:Symbol(),sources:sources(repo,identity),usedAt:Date.now()}
+      scopes.set(repo,scope)
+    }
+    scope.usedAt=Date.now()
+    return {scope,identity,remote:scope.sources.read(identity,fresh)}
+  }
+  type Binding=Awaited<ReturnType<typeof bindObservation>>
+  async function stillCurrent(repo:string,binding:Binding,resource:'all'|'activity'|'stations'='all') {
+    const current=await bindObservation(repo)
+    if (current.scope!==binding.scope) return false
+    const sameStations=current.identity.stations===binding.identity.stations
+    if (resource==='stations') return sameStations
+    const sameActivity=current.identity.base===binding.identity.base && current.identity.updated===binding.identity.updated
+    return sameActivity && (resource==='activity' || sameStations && current.identity.coordination===binding.identity.coordination)
+  }
+  async function discover(repo: string, onboarded: boolean,binding:Binding) {
     const observedAt = Date.now()
-    const gh = adapters.github(repo)
-    const info = await gh.inspect()
-    if (info.repo.nameWithOwner.toLowerCase() !== repo || !info.viewer) throw new Error('GitHub identity could not be verified against origin.')
-    const policy = await adapters.policy(repo, info.repo.defaultBranchRef?.name || 'HEAD')
-    const { readyLabel, guardedQueue, requiredChecks, preferredAgent, roleAgents } = policy
-    const [tasks,team,cliAgents,nodeId] = await Promise.all([
-      onboarded ? readyTasks(repo,policy,info.viewer).catch(()=>undefined) : [],
-      onboarded ? teamSources(repo,{claims:adapters.ledger,progress:adapters.sharedProgress}) : undefined,
-      adapters.cliAgents().catch(() => undefined), adapters.identity(repo)
+    const {remote,identity}=binding
+    const [{info,policy},tasks,team,cliAgents]=await Promise.all([
+      remote.inspection(),onboarded ? remote.ready().catch(()=>undefined) : [],
+      onboarded ? teamSources(repo,{claims:remote.claims,progress:adapters.sharedProgress && remote.progress}) : undefined,
+      adapters.cliAgents().catch(()=>undefined)
     ])
+    const {readyLabel,guardedQueue,requiredChecks,preferredAgent,roleAgents}=policy
     const ledger = team?.[0].status==='fulfilled' ? team[0].value : undefined
     const progress = team?.[1].status==='fulfilled' ? team[1].value : undefined
-    return { observedAt, info, readyLabel, guardedQueue, requiredChecks, preferredAgent, roleAgents, tasks, nodeId, ledger, cliAgents, progress }
+    return { observedAt, info, readyLabel, guardedQueue, requiredChecks, preferredAgent, roleAgents, tasks, nodeId:identity.nodeId, ledger, cliAgents, progress }
   }
   type Discovery = {
-    key: string; retryAt: number; failures: number; checkedAt?: number; error?: string
+    key: string; scope:Binding['scope']; retryAt: number; failures: number; checkedAt?: number; error?: string
     pending?: Promise<void>; result?: Awaited<ReturnType<typeof discover>>
   }
   let cache: Discovery | undefined
 
-  let selectedWatchUntil=0
-  async function snapshot(s: State, scan = true): Promise<DashboardSnapshot> {
-    if (scan) selectedWatchUntil=Date.now()+2*60_000
+  async function snapshot(s: State, scan = true, fresh=false): Promise<DashboardSnapshot> {
     lastRevision = Math.max(Date.now(), s.revision, lastRevision + 1)
     const view: DashboardSnapshot = {
       revision: lastRevision, repositories: [], repositoryId: s.project || null, onboarded: false,
@@ -359,12 +469,16 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     }
     view.canOpenWorkspace = orca.grantedCapabilities.includes('workspace:write')
     const check = (label: string, ready: boolean, detail: string) => view.readiness.push({ label, ready, detail })
+    let bindingAtStart:Binding|undefined
     let originAtStart: string | undefined
     async function finish(complete=false, repository?:string): Promise<DashboardSnapshot> {
-      if (originAtStart && await selected(s).catch(()=>undefined) !== originAtStart) {
+      const accessible=!bindingAtStart || !originAtStart || await stillCurrent(originAtStart,bindingAtStart).catch(()=>false)
+      const latest=await load()
+      if (!accessible || latest.project!==s.project || latest.consent!==s.consent ||
+          originAtStart && await selected(s).catch(()=>undefined)!==originAtStart) {
         return {revision:view.revision,repositoryId:view.repositoryId,repositories:view.repositories,
           status:view.status,mode:view.mode,onboarded:false,settingsEditable:false,modes:[],controls:[],
-          tasks:[],activity:[],audit:[],permissions:[],readiness:[{label:'Discovery',ready:false,detail:'Project origin changed. Refresh to reconnect.'}]}
+          tasks:[],activity:[],audit:[],permissions:[],readiness:[{label:'Discovery',ready:false,detail:'Project origin or GitHub access changed. Refresh to reconnect.'}]}
       }
       return boundDashboard(view,complete,repository)
     }
@@ -380,16 +494,31 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       const repo = await adapters.origin(project.path)
       originAtStart = repo
       check('GitHub origin', true, repo)
+      const binding=await bindObservation(repo,fresh).catch(error=>{
+        const entry=presenceEntry(s.project,repo)
+        entry.rows=[]
+        entry.identity=undefined
+        entry.scope=undefined
+        cache=undefined
+        check('Discovery',false,message(error))
+        return undefined
+      })
+      bindingAtStart=binding
       if (adapters.presence && adapters.presenceIdentity && s.project.length<=512 && repo.length<=160) {
         const entry=presenceEntry(s.project,repo)
         const localConsent=await presenceConsent(s,repo)
-        if (scan && !entry.pending && Date.now()>=entry.readAt) {
-          void refreshPresence(s,repo,entry).then(()=>serial(async ()=>{
+        if (binding && (entry.stationHead!==binding.identity.stations || entry.scope!==binding.scope.id || fresh)) {
+          entry.rows=[]
+          entry.readAt=0
+        }
+        if (binding && scan && !entry.pending && Date.now()>=entry.readAt) {
+          void refreshPresence(s,repo,entry,undefined,undefined,inventory,binding).then(()=>serial(async ()=>{
             const latest=await load()
             if (!closed && latest.project===s.project) orca.panels.post('dashboard.changed',await snapshot(latest,false))
           })).catch(error=>orca.log(message(error)))
         }
-        const identity=entry.identity
+        if (fresh) await entry.pending
+        const identity=binding?.identity
         // Saved consent remains revocable locally when GitHub is offline.
         const nodeId=identity?.nodeId ?? (localConsent?.repository===repo ? localConsent.nodeId : undefined)
         if (nodeId) {
@@ -412,10 +541,11 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         }
       }
       view.onboarded = s.consent === repo
-      if (view.onboarded) view.audit = s.audit
       if (view.onboarded && repo.length<=160) view.observedRepository = repo
       if (view.onboarded && ['Running','Paused','Blocked'].includes(s.status)) view.controls.push('emergencyStop')
       if (view.onboarded && s.status === 'Running') view.controls.push('pause')
+      if (!binding) return finish(false,s.consent)
+      if (view.onboarded) view.audit = s.audit
       const journal = view.onboarded ? await adapters.engine(orca, s.project, repo).tasks({readOnly:true}).catch(error=>{
         check('Local tasks',false,message(error))
         return undefined
@@ -440,17 +570,18 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       }
       view.tasks.push(...tracked.map(t => ({...t, id:taskKey(s.project,repo,t.id)})))
       view.activity = tracked.flatMap(t => t.activity.slice(0,3).map(entry => t.issue + ' · ' + entry)).slice(0, 50)
-      const key = JSON.stringify([s.project, repo, view.onboarded])
-      if (cache?.key !== key) cache = { key, retryAt: 0, failures: 0 }
+      const key = JSON.stringify([s.project, repo, view.onboarded,binding.identity.base,binding.identity.updated,binding.identity.coordination])
+      if (cache?.key !== key || cache.scope!==binding.scope) cache = { key, scope:binding.scope, retryAt: 0, failures: 0 }
       const entry = cache
-      if (scan && !entry.pending && Date.now() >= entry.retryAt) {
-        entry.pending = discover(repo, view.onboarded).then(result => {
+      if (scan && !entry.pending && (fresh || Date.now() >= entry.retryAt)) {
+        entry.pending = discover(repo, view.onboarded,binding).then(result => {
           entry.checkedAt = Date.now()
           entry.result = result
           entry.error = undefined
           entry.failures = 0
-          entry.retryAt = Date.now() + jitter(300_000)
+          entry.retryAt = Date.now() + (result.tasks?.length || result.progress?.tasks.length || s.status==='Running' ? minute : 5*minute)
         }, error => {
+          entry.result = undefined
           entry.error = message(error)
           entry.failures++
           entry.retryAt = Date.now() + jitter(Math.min(600_000, 15_000 * 2 ** Math.min(6, entry.failures - 1)))
@@ -462,6 +593,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
           }
         })
       }
+      if (fresh) await entry.pending
       const result = entry.result
       view.discoveryAt = result?.observedAt
       if (entry.error) check('Discovery', false, entry.error + ' · Next retry after ' + new Date(entry.retryAt).toLocaleTimeString())
@@ -533,6 +665,11 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       if (['Running','Paused','Blocked'].includes(s.status)) throw new Error('Stop the current run before switching repositories.')
       if (!(await projects(orca)).some(p => p.id === input.repositoryId)) throw new Error('Unknown local Git repository.')
       if (input.repositoryId !== s.project) {
+        // A deliberate coordinator switch rechecks setup and issue eligibility for its new checkout.
+        if (s.project) {
+          const nextRepo=await selected({project:input.repositoryId}).catch(()=>undefined)
+          if (nextRepo) scopes.delete(nextRepo)
+        }
         operator.clearSelections()
         const { revision, others, ...previous } = s
         const next = others.find(p => p.project === input.repositoryId) ?? freshProfile(input.repositoryId)
@@ -550,9 +687,9 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       if (input.enabled) {
         if (!adapters.presence || !adapters.presenceIdentity || await selected(s,true)!==repo)
           throw new Error('Presence repository changed.')
-        const identity=await presenceIdentity(repo,true)
+        const identity=await adapters.presenceIdentity!(repo)
         if (!entry.identity || entry.identity.account!==identity.account || entry.identity.nodeId!==identity.nodeId) {
-          recentIdentities.delete(repo)
+          scopes.delete(repo)
           entry.readAt=0
           entry.identity=undefined
           entry.rows=[]
@@ -582,7 +719,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       } else {
         if (input.publicAccount!==undefined) {
           if (await selected(s,true)!==repo) throw new Error('Presence checkout changed')
-          const identity=adapters.presenceIdentity && await presenceIdentity(repo,true)
+          const identity=adapters.presenceIdentity && await adapters.presenceIdentity!(repo)
           if (!identity || identity.visibility!=='PUBLIC' || identity.account!==input.publicAccount || identity.nodeId!==target.nodeId)
             throw new Error('Public presence account or repository changed')
           await guard?.()
@@ -593,6 +730,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
           await orca.storage.set(presenceKey(s.project),false)
           if (prior.account) await orca.storage.set(decisionKey(repo,{nodeId:prior.nodeId,account:prior.account}),false)
         }
+        scopes.get(repo)?.sources.invalidateStations()
         entry.readAt=entry.publishAt=entry.publishFailures=0
         entry.rows=[]
       }
@@ -762,6 +900,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     await assertTarget(await load(),repository)
     await guard()
     await adapters.designate(repository.fullName,issueNumber,label,digest)
+    scopes.delete(repository.fullName)
     cache = undefined
     return {issueNumber}
   }))
@@ -775,6 +914,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     await guard()
     try { number = await adapters.createIssue(input.repository.nodeId, input.title.trim(), input.body) }
     catch { throw new Error('GitHub did not confirm issue creation. Check the repository before submitting again.') }
+    scopes.get(input.repository.fullName)?.sources.invalidateActivity()
     try { await save(state, 'Created issue #' + number) }
     catch { orca.log('Created issue #' + number + ' but could not save its audit entry.') }
     return { number }
@@ -788,23 +928,6 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     if (!workspaces.some(w => w.id === task.workspace && w.projectId === state.project)) throw new Error('Task workspace no longer belongs to this project.')
     return orca.host.call('workspace.open', { workspaceId: task.workspace })
   }))
-  // The sidebar and the cross-repository overview often ask for the same observation together.
-  const activityReads = new Map<string,{until:number; result:Promise<RepositoryActivity>}>()
-  function repositoryActivity(repo:string, fresh=false) {
-    const now = Date.now()
-    const existing = activityReads.get(repo)
-    if (existing && (existing.until===Infinity || !fresh && existing.until>now)) return existing.result
-    for (const [key,entry] of activityReads) if (entry.until <= now) activityReads.delete(key)
-    if (!adapters.repositoryActivity) throw new Error('Repository activity is unavailable.')
-    const entry = {until:Infinity,result:adapters.repositoryActivity(repo).then(activity=>{
-      if (activity.repository.toLowerCase() !== repo) throw new Error('GitHub returned a different repository.')
-      return activity
-    })}
-    activityReads.set(repo, entry)
-    entry.result.then(()=>{ entry.until = Date.now()+30_000 },()=>{ entry.until = Date.now()+15_000 })
-    return entry.result
-  }
-
   async function observation(project:{id:string;path:string}):Promise<ObservedOrigin> {
     return adapters.observationOrigin ? adapters.observationOrigin(project) : {repository:await adapters.origin(project.path),source:'checkout'}
   }
@@ -823,13 +946,18 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     return {result,origin:current.origin}
   }
   async function readProjectActivity(projectId:string, expectedRepository?:string, fresh=false) {
-    const {result,origin}=await withObservation(projectId,expectedRepository,repo=>repositoryActivity(repo,!!expectedRepository || fresh))
+    const {result,origin}=await withObservation(projectId,expectedRepository,async repo=>{
+      const binding=await bindObservation(repo,!!expectedRepository || fresh)
+      const activity=await binding.remote.activity()
+      if (!await stillCurrent(repo,binding,'activity')) throw new Error('GitHub account or repository changed.')
+      return activity
+    })
     return origin.source==='registration' ? {...result,registeredOrigin:true as const} : result
   }
   async function readIssuePage(input:IssuePageRequest) {
     if (!input || typeof input.repository!=='string' || !input.repository || !adapters.issuePage)
       throw new Error('Project issue page unavailable.')
-    const {result}=await withObservation(input.projectId,input.repository,()=>adapters.issuePage!(input))
+    const {result}=await withObservation(input.projectId,input.repository,()=>budget.run(()=>adapters.issuePage!(input)))
     if (result.repository!==input.repository || result.issuePage.repositoryId!==input.repositoryId ||
         result.issuePage.viewerId!==input.viewerId) throw new Error('GitHub account or repository changed. Refresh the project.')
     return result
@@ -851,43 +979,67 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       return tasks.map(t=>({...t,journal:true as const}))
     }
   },openTasks)
-  let overviewRead: ReturnType<typeof readOverview> | undefined
-  orca.panels.handle('dashboard.overview', () => {
-    overviewRead ??= (async () => {
-      // Observation also works with legacy profiles without migrating them on read.
-      const state = decode(await orca.storage.get(KEY))
-      const directory = await orca.host.call('project.list')
-      return readOverview([state,...state.others], directory, {
-        currentDirectory: ()=>orca.host.call('project.list'),
-        activity: adapters.repositoryActivity ? repositoryActivity : undefined,
-        origin: adapters.origin,
-        observationOrigin: observation,
-        progress: adapters.sharedProgress,
-        async installation(project,repo) {
-          const id = await orca.storage.get('engine.v1.' + project + '.' + repo.replace('/','.') + '.installation')
-          return typeof id === 'string' && /^[a-f0-9-]{36}$/i.test(id) ? id : undefined
-        },
-        tracked: async (project,repo) => (await adapters.engine(orca,project,repo).tasks({readOnly:true}))
-          .map(task=>({...task,id:taskKey(project,repo,task.id)})),
-        async ready(repo) {
-          const info = await adapters.github(repo).inspect()
-          if (info.repo.nameWithOwner.toLowerCase() !== repo || !info.repo.defaultBranchRef) throw new Error('Repository changed')
-          const policy = await adapters.policy(repo,info.repo.defaultBranchRef.name)
-          return {tasks:await readyTasks(repo,policy,info.viewer),base:info.repo.defaultBranchRef.name,
-            branchProtection:info.protection.available ? info.protection.value ? 'enabled' : 'disabled' : 'unknown'}
-        },
-        claims: adapters.ledger,
-        async stations(repo) {
-          if (!adapters.presence) throw new Error('Presence unavailable')
-          if (adapters.presenceIdentity) {
-            const identity=await presenceIdentity(repo)
-            return adapters.presence(identity.nodeId,undefined,identity.account)
-          }
-          return adapters.presence(await adapters.identity(repo))
-        }
-      })
-    })().finally(() => { overviewRead = undefined })
-    return overviewRead
+  async function overview(input?:{projectId?:string;refresh?:boolean}) {
+    const projectId=input?.projectId
+    const state = decode(await orca.storage.get(KEY))
+    const directory=async ()=>{
+      const result=await orca.host.call('project.list')
+      return projectId===undefined ? result : {...result,projects:result.projects.filter(p=>p.id===projectId)}
+    }
+    const bindings=new Map<string,Promise<Binding>>()
+    function bind(repo:string) {
+      let pending=bindings.get(repo)
+      if (!pending) {
+        pending=bindObservation(repo,input?.refresh===true)
+        bindings.set(repo,pending)
+      }
+      return pending
+    }
+    const profiles=[state,...state.others].filter(p=>projectId===undefined || p.project===projectId)
+    return readOverview(profiles, await directory(), {
+      async currentDirectory() {
+        const latest=decode(await orca.storage.get(KEY))
+        const allowed=new Map([latest,...latest.others].map(p=>[p.project,p.consent]))
+        const current=await directory()
+        const revoked=new Set(profiles.filter(p=>p.consent && allowed.get(p.project)!==p.consent).map(p=>p.project))
+        return {...current,projects:current.projects.filter(p=>!revoked.has(p.id))}
+      },
+      async validRepository(repo) {
+        return stillCurrent(repo,await bind(repo))
+      },
+      activity: projectId===undefined && adapters.repositoryActivity ? async repo=>(await bind(repo)).remote.activity() : undefined,
+      origin: adapters.origin,
+      observationOrigin: observation,
+      progress: adapters.sharedProgress && (async repo=>(await bind(repo)).remote.progress()),
+      async installation(project,repo) {
+        const id = await orca.storage.get('engine.v1.' + project + '.' + repo.replace('/','.') + '.installation')
+        return typeof id === 'string' && /^[a-f0-9-]{36}$/i.test(id) ? id : undefined
+      },
+      tracked: async (project,repo) => (await adapters.engine(orca,project,repo).tasks({readOnly:true}))
+        .map(task=>({...task,id:taskKey(project,repo,task.id)})),
+      async ready(repo) {
+        const {remote}=await bind(repo)
+        const [{info},tasks]=await Promise.all([remote.inspection(),remote.ready()])
+        if (!info.repo.defaultBranchRef) throw new Error('Repository changed')
+        return {tasks,base:info.repo.defaultBranchRef.name,
+          branchProtection:info.protection.available ? info.protection.value ? 'enabled' : 'disabled' : 'unknown'}
+      },
+      claims: async repo=>(await bind(repo)).remote.claims(),
+      stations: async repo=>(await bind(repo)).remote.stations()
+    })
+  }
+  let lastPanelRead=-Infinity
+  function panelWatching() { return Date.now()-lastPanelRead<=6*minute }
+  const overviews=new Map<string,ReturnType<typeof overview>>()
+  orca.panels.handle('dashboard.overview',input=>{
+    lastPanelRead=Date.now()
+    const key=JSON.stringify([input?.projectId,input?.refresh===true])
+    let flight=overviews.get(key)
+    if (!flight) {
+      flight=overview(input).finally(()=>overviews.delete(key))
+      overviews.set(key,flight)
+    }
+    return flight
   })
   const collection=adapters.collector?.(orca,{async coordinatorAllows(project,repository) {
     const state=await load()
@@ -914,10 +1066,11 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
   orca.panels.handle('dashboard.workspaceProject',({workspaceId})=>readWorkspaceProject(orca,workspaceId))
   orca.panels.handle('dashboard.inventory', () => {
     inventoryRequested = true
+    lastPanelRead=Date.now()
     return inventory()
   })
   async function postInventory() {
-    if ((!inventoryRequested && !reports.size) || closed) return
+    if (!inventoryRequested || !panelWatching() || closed) return
     let next: ProjectInventory
     try { next = await inventory() }
     catch {
@@ -925,7 +1078,10 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     }
     if (!closed) orca.panels.post('dashboard.inventoryChanged',next)
   }
-  orca.panels.handle('dashboard.get', async () => snapshot(await load()))
+  orca.panels.handle('dashboard.get', async input => {
+    lastPanelRead=Date.now()
+    return snapshot(await load(),true,input?.refresh===true)
+  })
   orca.panels.handle('dashboard.action', async input => {
     if (input.type !== 'emergencyStop') return serial(() => action(input))
     const selected = activeScope ?? await load()
@@ -936,7 +1092,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     await interlock.request(scope)
     return serial(() => action(input,scope))
   })
-  async function reconcile(s: State, guard?:()=>Promise<void>) {
+  async function advance(s: State, guard?:()=>Promise<void>) {
     const scope = stopScope(s.project,s.consent)
     // Manual sync checks the panel after resolving the engine, before it can touch this run.
     const manual = guard ? await bound(s) : undefined
@@ -953,6 +1109,10 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       s.status = 'Blocked'
       await save(s, 'Polling blocked · ' + message(error))
     }
+  }
+  async function reconcile(s: State, guard?:()=>Promise<void>) {
+    const stopped=await advance(s,guard)
+    if (stopped) return stopped
     const result = await snapshot(s, false)
     orca.panels.post('dashboard.changed', result)
     return result
@@ -1021,7 +1181,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     }
     return sample
   }
-  async function refreshPresence(profile:Profile,repo:string,entry:PresenceEntry,consent?:PresenceConsent,discovered?:PresenceIdentity,readInventory=inventory) {
+  async function refreshPresence(profile:Profile,repo:string,entry:PresenceEntry,consent?:PresenceConsent,discovered?:PresenceIdentity,readInventory=inventory,binding?:Binding) {
     const {presence}=adapters
     if (!presence || !adapters.presenceIdentity) return
     // A snapshot can race the publisher. Recheck its own deadline after the in-flight read or write.
@@ -1031,7 +1191,8 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       let verified=false
       try {
         if (await selected(profile,true)!==repo) throw new Error('Presence checkout changed')
-        const identity=discovered ?? await presenceIdentity(repo)
+        if (!consent) binding ??= await bindObservation(repo)
+        const identity=binding?.identity ?? discovered ?? await adapters.presenceIdentity!(repo)
         if (!identity.nodeId || identity.nodeId.length>256 || !identity.account) throw new Error('Missing presence identity')
         if (entry.identity?.nodeId!==identity.nodeId || entry.identity.account!==identity.account) entry.rows=[]
         entry.identity=identity
@@ -1044,12 +1205,22 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
           throw new Error('Workstation sharing requires a writable repository and current consent')
         const sample=consent ? await stationSample(profile,consent,readInventory) : undefined
         if (await selected(profile,true)!==repo) throw new Error('Presence checkout changed')
-        entry.rows=await presence(identity.nodeId,sample,identity.account,consent ? {repository:repo,allowPublic,
-          async checkCheckout() {
-            if (closed || await selected(profile,true)!==repo) throw new Error('Presence checkout changed')
-          }} : undefined)
+        if (binding) {
+          entry.scope=binding.scope.id
+          entry.stationHead=binding.identity.stations
+          const rows=await binding.remote.stations()
+          if (!await stillCurrent(repo,binding,'stations')) throw new Error('Presence repository or account changed')
+          entry.rows=rows
+        } else {
+          entry.rows=await presence(identity.nodeId,sample,identity.account,consent ? {repository:repo,allowPublic,
+            async checkCheckout() {
+              if (closed || await selected(profile,true)!==repo) throw new Error('Presence checkout changed')
+            }} : undefined)
+          entry.scope=scopes.get(repo)?.id
+          scopes.get(repo)?.sources.invalidateStations()
+        }
         entry.readFailures=0
-        entry.readAt=Date.now()+60_000
+        entry.readAt=Date.now()+(entry.rows.some(s=>s.assigned || s.branches?.length) ? minute : 5*minute)
         if (consent) {
           entry.publishFailures=0
           const recentlyActive=!!(sample?.branches?.length || sample?.branchesPartial)
@@ -1112,7 +1283,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
             return
           }
           if (!entry.identity && entry.readFailures && Date.now()<entry.readAt) return
-          const identity=await presenceIdentity(repo)
+          const identity=await budget.run(()=>adapters.presenceIdentity!(repo))
           if (!identity.nodeId || !identity.account) return
           if (entry.identity?.account!==identity.account || entry.identity.nodeId!==identity.nodeId) entry.rows=[]
           entry.identity=identity
@@ -1147,12 +1318,12 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       })
     }
     if (closed) return
+    if (!panelWatching()) return
     const latest=await load()
     if (latest.project) {
       const repo=candidates.get(latest.project)?.repo
       const entry=repo ? presenceEntry(latest.project,repo) : undefined
-      const watched=Date.now()<selectedWatchUntil
-      const nextRead=entry && entry.readAt+(watched || entry.readFailures ? 0 : presenceInterval-60_000)
+      const nextRead=entry?.readAt
       const read=repo && entry && nextRead!==undefined && Date.now()>=nextRead && await refreshPresence(latest,repo,entry)
       if (!closed && (read || (selectedUpdated && latest.project===state.project))) orca.panels.post('dashboard.changed',await snapshot(await load(),false))
     }
@@ -1167,8 +1338,10 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         const scope = stopScope(state.project,state.consent)
         if (state.project && state.consent && await interlock.restore(scope)) {
           await action({type:'emergencyStop'},scope)
-        } else if (state.status === 'Running') await reconcile(state)
-        else if (state.status==='Idle' && state.consent && Date.now()>=retryCleanupAfter) {
+        } else if (state.status === 'Running') {
+          if (panelWatching()) await reconcile(state)
+          else await advance(state)
+        } else if (state.status==='Idle' && state.consent && Date.now()>=retryCleanupAfter) {
           retryCleanupAfter=Date.now()+5*60_000
           await (await bound(state)).retryMergedCleanup()
         }

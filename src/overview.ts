@@ -11,6 +11,7 @@ type Directory = { truncated: boolean; projects: { id:string; kind:string; hostI
 type Ledger = {claims:Ownership[];partial:boolean}
 export type TeamProgress = {tasks:DashboardTask[];partial:boolean;ledger?:Ledger}
 type Readers = {
+  validRepository?:(repo:string)=>Promise<boolean>
   currentDirectory?: ()=>Promise<Directory>
   activity?: (repo:string)=>Promise<RepositoryActivity>
   installation(project:string,repo:string): Promise<string|undefined>
@@ -294,13 +295,17 @@ export async function readOverview(profiles:Profile[],directory:Directory,read:R
       fillTimeline(row,tasks,binding===primary ? activity : undefined,quota-(size(row)-initial)-12)
       if (binding===primary) {
         activityByRepo.set(repo,{repositoryActivity:row.repositoryActivity,repositoryActivityStatus:row.repositoryActivityStatus})
-        if (row.repositoryActivityStatus!=='current') overview.partial=true
+        if (read.activity && row.repositoryActivityStatus!=='current') overview.partial=true
         delete row.repositoryActivity
       }
       if (Object.values(row.sources).includes('partial') || binding.profile && Object.values(row.sources).some(s=>s!=='current')) overview.partial=true
     }
   })
   // Rebind every projection after remote work, including the local path when an ID is reused.
+  const accessible=new Set<string>()
+  if (read.validRepository) await each([...groups.keys()],async repo=>{
+    if (await read.validRepository!(repo).catch(()=>false)) accessible.add(repo)
+  })
   const current=read.currentDirectory ? await read.currentDirectory().catch(()=>undefined) : directory
   if (current?.truncated) overview.partial=true
   const visibleNow=new Map(current?.projects.filter(visible).map(p=>[p.id,p]))
@@ -308,7 +313,7 @@ export async function readOverview(profiles:Profile[],directory:Directory,read:R
     if (!row.repository || !retained.has(row)) return
     const project=visibleNow.get(local.id)
     const observed=project?.path===local.path ? await origin(project).catch(()=>undefined) : undefined
-    if (observed && observed.repository===row.repository && (observed.source==='registration')===!!row.registeredOrigin) return
+    if ((!read.validRepository || accessible.has(row.repository)) && observed && observed.repository===row.repository && (observed.source==='registration')===!!row.registeredOrigin) return
     delete row.registeredOrigin
     delete row.localInstallation
     delete row.policy

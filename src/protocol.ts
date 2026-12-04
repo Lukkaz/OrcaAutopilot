@@ -159,11 +159,11 @@ declare module 'orca' {
     'dashboard.takeTasksReturn': { output: import('./tasks-navigation').TasksReturnResult | null }
     'dashboard.repositoryActivity': { input: {projectId:string; refresh?:boolean}; output: RepositoryActivity }
     'dashboard.issuePage': {input:import('./repository-activity').IssuePageRequest; output:import('./repository-activity').IssuePageResult}
-    'dashboard.overview': { output: Overview }
+    'dashboard.overview': { input:{projectId?:string; refresh?:boolean}|undefined; output: Overview }
     'dashboard.workspaceProject': { input:{workspaceId?:string}; output:string|null }
     'dashboard.inventory': { output: ProjectInventory }
     'dashboard.studioReadiness': { input: TaskRepository; output: import('./studio').StudioReport }
-    'dashboard.get': { output: DashboardSnapshot }
+    'dashboard.get': { input:{refresh?:boolean}|undefined; output: DashboardSnapshot }
     'dashboard.cleanupHistory': {output:readonly CollectionReceipt[]}
     'dashboard.previewIssue': { input: IssueSelection; output: IssuePreview }
     'dashboard.confirmReady': { input: IssueSelection & { digest: string; intent?:OperatorIntent }; output: { issueNumber: number } }

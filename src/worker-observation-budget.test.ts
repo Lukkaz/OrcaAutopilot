@@ -1,0 +1,210 @@
+import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import * as workerModule from './worker'
+import { GitHub } from './github'
+import { readTeamProgress } from './team-progress'
+import { readLedger } from './worker-observability'
+import { readRepositoryActivity } from './repository-activity'
+import { syncPresence } from './presence'
+import { ObservationBudget, passiveGitHubFailure, beforePassiveGitHubCommand } from './observation-budget'
+import { readConfig } from './config'
+import type { JsonValue } from 'orca/worker'
+
+const sha='a'.repeat(40)
+const projects=Array.from({length:8},(_,i)=>({id:'p'+i,path:'team/p'+i,name:'P'+i,kind:'git',hostId:'local'}))
+const empty={nodes:[],pageInfo:{hasNextPage:false}}
+async function desktop(viewer:string) {
+  const requests:string[]=[]
+  let account=viewer,denied=false,limited=false
+  let stationHead:string|null=null,openPull=false,checkState='PENDING'
+  let hold:Promise<void>|undefined
+  let started:(()=>void)|undefined
+  const gh=async (args:string[])=>{
+    const query=args.find(a=>a.startsWith('query=')) ?? ''
+    const name=args.find(a=>a.startsWith('name='))?.slice(5)
+    const api=args[3]
+    const repo=name ? 'team/'+name : args[0]==='repo' ? args[2].slice(11) : api.split('/').slice(1,3).join('/')
+    const id='R'+repo.split('/')[1]
+    requests.push(query.includes('ObservationIdentity') ? 'identity:'+repo : query.includes('query RepositoryActivity') ? 'activity:'+repo : query || api)
+    // Resolve after a microtask like the subprocess runner; permit overlapping panel requests.
+    await Promise.resolve()
+    if (limited) throw new Error('gh operation failed (rate limit).')
+    if (denied) throw new Error('GitHub account or repository access unavailable.')
+    if (args[0]==='repo') return JSON.stringify({nameWithOwner:repo,defaultBranchRef:{name:'main'},viewerPermission:'WRITE',hasIssuesEnabled:true})
+    if (api==='user') return JSON.stringify({login:account})
+    if (query) {
+      const repository={id,nameWithOwner:repo,visibility:'PRIVATE',isArchived:false,viewerPermission:'WRITE',defaultBranchRef:{name:'main',target:{oid:sha}},
+        updatedAt:'2026-12-01T00:00:00Z',issues:{totalCount:0,nodes:[]},pullRequests:{totalCount:Number(openPull),nodes:[]},
+        coordination:null,stations:stationHead ? {target:{oid:stationHead}} : null,ref:null}
+      if (query.includes('query RepositoryActivity')) {
+        const viewerId=account
+        const gate=hold
+        hold=undefined
+        started?.()
+        await gate
+        const pull={number:12,title:'Build',updatedAt:'2026-12-01T00:00:00Z',author:{login:'alice'},headRefOid:sha,
+          baseRefName:'main',isDraft:false,mergedAt:null,reviewDecision:'APPROVED',latestReviews:empty,latestOpinionatedReviews:empty,
+          files:empty,closingIssuesReferences:empty,commits:{nodes:[{commit:{oid:sha,statusCheckRollup:{state:checkState,
+            contexts:{...empty,totalCount:1,nodes:[{__typename:'StatusContext',state:checkState}]}}}}]}}
+        return JSON.stringify({data:{viewer:{id:viewerId},repository:{...repository,
+          issues:{...empty,totalCount:0,edges:[]},closedIssues:empty,closedPulls:empty,open:{...empty,nodes:openPull ? [pull] : []},merged:empty}}})
+      }
+      if (query.includes('node(id:$repo)')) return JSON.stringify({data:{viewer:{id:account},node:{id:args.find(a=>a.startsWith('repo='))!.slice(5),defaultBranchRef:{name:'main'},ref:null}}})
+      return JSON.stringify({data:{viewer:{id:account},repository}})
+    }
+    if (api.includes('/actions/workflows')) return '[{"workflows":[]}]'
+    if (api.includes('/git/commits/')) return JSON.stringify({sha,tree:{sha}})
+    if (api.includes('/git/trees/')) return JSON.stringify({sha,truncated:false,tree:[]})
+    if (api.includes('/commits/')) return JSON.stringify({sha})
+    if (api.includes('/branches/main') && !api.includes('/rules/')) return '{"protected":true}'
+    if (api.includes('/labels?')) return '[[{"name":"ai:ready"}]]'
+    if (api.includes('/issues?')) return '[[]]'
+    if (api.endsWith('/contents/') || api.includes('/rules/')) return '[]'
+    throw new Error('Unexpected mock request '+api)
+  }
+  const host=mockHost({capabilities:['storage:own','workspace:read'],results:{'project.list':{projects,truncated:false}},
+    storage:{'dashboard.v1':{schemaVersion:3,revision:1,selected:'p0',profiles:projects.map(p=>({
+      project:p.id,consent:p.path,status:'Idle',mode:'assisted',audit:[]
+    }))} as JsonValue}})
+  const unused=()=>{throw new Error('Unexpected mutation or execution')}
+  let runtime!:ReturnType<typeof workerModule.register>
+  const worker=await mountWorker({default(orca){runtime=workerModule.register(orca,{
+    origin:async path=>path,observationIdentity:repo=>workerModule.readObservationIdentity(repo,gh),
+    repositoryActivity:repo=>readRepositoryActivity(repo,gh),
+    github:repo=>new GitHub(repo,gh),
+    async policy(repo,base) {
+      const read=async <T>(r:string,path:string):Promise<T>=>JSON.parse(await gh(['api','--hostname','github.com','repos/'+r+'/'+path]))
+      const {sha}=await read<{sha:string}>(repo,'commits/'+base)
+      const policy=await readConfig(repo,sha,read)
+      return {...policy,preferredAgent:policy.agent,guardedQueue:!!policy.guardedQueue}
+    },
+    ledger:repo=>readLedger(repo,gh),sharedProgress:repo=>readTeamProgress(repo,gh),
+    presenceIdentity:async repo=>{
+      const reply=JSON.parse(await gh(['api','--hostname','github.com','graphql','-f','query=query($owner:String!,$name:String!){viewer{id} repository(owner:$owner,name:$name){id nameWithOwner}}',
+        '-f','owner=team','-f','name='+repo.split('/')[1]]))
+      return {account:reply.data.viewer.id,nodeId:reply.data.repository.id,writable:true,visibility:'PRIVATE'}
+    },
+    presence:(id,own,viewerId)=>syncPresence(gh,id,own,viewerId),cliAgents:async()=>['codex'],
+    identity:async repo=>{requests.push('repository:'+repo);return 'R'+repo.split('/')[1]},
+    engine:()=>({tasks:async()=>[],action:unused,start:unused,tick:unused,retryMergedCleanup:unused,pause:unused,stop:unused}),
+    createIssue:unused,prepare:unused,designate:unused,verify:unused
+  })},deactivate:()=>runtime.close()},{host})
+  return {worker,runtime,requests,account:(id:string)=>{account=id},deny:(value:boolean)=>{denied=value},
+    presenceHead:(value:string|null)=>{stationHead=value},activity:(state:string)=>{openPull=true;checkState=state},
+    limit:(value:boolean)=>{limited=value},hold:(value:Promise<void>,onStart:()=>void)=>{hold=value;started=onStart}}
+}
+
+test('eight managed projects share passive source reads within each developer worker',async()=>{
+  const clock=Date.now
+  let now=clock()
+  Date.now=()=>now
+  const machines=await Promise.all(['developerA','developerB'].map(desktop))
+  try {
+    for (const {worker,runtime,requests} of machines) {
+      const activity=()=>worker.request('dashboard.repositoryActivity',{projectId:'p0'})
+      const all=()=>worker.request('dashboard.overview')
+      const round=async ()=>{
+        const before=requests.length
+        const [a,b,report,second]=await Promise.all([activity(),activity(),all(),all(),worker.request('dashboard.get')])
+        await runtime.discoverySettled()
+        assert.deepEqual(a,b)
+        assert.deepEqual(report,second)
+        assert.equal(report.projects.length,8)
+        assert.equal(report.partial,false)
+        return requests.length-before
+      }
+      const counts=[await round()]
+      now+=30_000
+      counts.push(await round())
+      now+=30_000
+      counts.push(await round())
+      console.log('Eight-project duplicate-panel gh requests (cold, +30s, +60s)',counts)
+      // Baseline 857c494 used 135, 120 and 122 calls per developer for the same rounds.
+      assert.ok(counts[0]<=120 && counts[1]<=19 && counts[2]<=19)
+      assert.equal(requests.filter(s=>s.startsWith('activity:')).length,8)
+      const before=requests.length
+      const scoped=await worker.request('dashboard.overview',{projectId:'p7',refresh:true})
+      assert.deepEqual(scoped.projects.map(p=>p.projectId),['p7'])
+      assert.ok(requests.slice(before).every(s=>!s.startsWith('activity:') && !s.endsWith('/p0')))
+      await activity()
+      await worker.request('dashboard.repositoryActivity',{projectId:'p0',refresh:true})
+      assert.equal(requests.filter(s=>s==='activity:team/p0').length,2)
+    }
+  } finally {Date.now=clock;await Promise.all(machines.map(m=>m.worker.deactivate()))}
+})
+
+test('a late activity read cannot cross an account change, revocation or rate-limit cooldown',async()=>{
+  const clock=Date.now
+  let now=clock()
+  Date.now=()=>now
+  const m=await desktop('first')
+  try {
+    const read=(refresh=false)=>m.worker.request('dashboard.repositoryActivity',{projectId:'p0',refresh})
+    let release!:()=>void
+    const start=new Promise<void>(resolve=>m.hold(new Promise<void>(r=>{release=r}),resolve))
+    const old=read()
+    await start
+    m.account('second')
+    const current=read()
+    assert.equal((await current).issuePage?.viewerId,'second')
+    release()
+    await assert.rejects(old,/changed/)
+    m.deny(true)
+    await assert.rejects(read())
+    m.deny(false)
+    assert.equal((await read(true)).issuePage?.viewerId,'second')
+    m.limit(true)
+    await assert.rejects(read(true),/rate limit/)
+    const count=m.requests.length
+    m.limit(false)
+    await assert.rejects(read(true),/rate limit/)
+    assert.equal(m.requests.length,count)
+    now+=5*60_000
+    assert.equal((await read(true)).issuePage?.viewerId,'second')
+  } finally {Date.now=clock;await m.worker.deactivate()}
+})
+
+test('active PR checks refresh within one minute even when the repository revisions do not change',async()=>{
+  const clock=Date.now
+  let now=clock()
+  Date.now=()=>now
+  const m=await desktop('developer')
+  const read=()=>m.worker.request('dashboard.repositoryActivity',{projectId:'p0'})
+  try {
+    m.activity('PENDING')
+    assert.equal((await read()).pulls[0].checks,'PENDING')
+    m.activity('SUCCESS')
+    now+=59_999
+    assert.equal((await read()).pulls[0].checks,'PENDING')
+    now++
+    assert.equal((await read()).pulls[0].checks,'SUCCESS')
+    assert.equal(m.requests.filter(s=>s==='activity:team/p0').length,2)
+    const overview=()=>m.worker.request('dashboard.overview',{projectId:'p0'})
+    const presenceReads=()=>m.requests.filter(s=>s.includes('node(id:$repo)')).length
+    m.presenceHead(sha)
+    await overview()
+    assert.equal(presenceReads(),1)
+    await overview()
+    assert.equal(presenceReads(),1)
+    m.presenceHead('b'.repeat(40))
+    await overview()
+    assert.equal(presenceReads(),2)
+  } finally {Date.now=clock;await m.worker.deactivate()}
+})
+
+test('a caught gh throttle honors the advertised reset without affecting an active command',async()=>{
+  const clock=Date.now
+  let now=clock()
+  Date.now=()=>now
+  try {
+    const budget=new ObservationBudget()
+    await assert.rejects(budget.run(async ()=>{
+      passiveGitHubFailure(new Error('gh operation failed (rate limit).'),{stderr:'Retry-After: 600'})
+      return []
+    }),/rate limit/)
+    beforePassiveGitHubCommand()
+    now+=599_999
+    await assert.rejects(budget.run(async()=>true),/rate limit/)
+    now++
+    assert.equal(await budget.run(async()=>true),true)
+  } finally {Date.now=clock}
+})
