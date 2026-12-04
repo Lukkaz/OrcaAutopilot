@@ -70,6 +70,14 @@ test('expiry never substitutes for fencing confirmation or matching ownership',(
   f.state.now+=20000
   assert.equal(f.release().claim.state,'released')
 })
+test('fenced operator release preserves path reservations in the released record',()=>{
+  const f=fixture()
+  f.state.claim.allowedPaths=['../lib']
+  assert.throws(f.release,/invalid claim/)
+  assert.equal(f.state.writes,0)
+  f.state.claim.allowedPaths=['Src/lib','tests/lib']
+  assert.deepEqual(f.release().claim.allowedPaths,['Src/lib','tests/lib'])
+})
 test('concurrent renewal is preserved and ambiguous commit delivery is reconciled once',()=>{
   const f=fixture()
   f.state.mode='renew'

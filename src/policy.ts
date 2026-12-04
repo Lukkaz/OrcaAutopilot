@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { promisify } from 'node:util'
+import { verifyIssueOwnership, type IssueOwnership } from './issue-ownership.ts'
 
 const execute = promisify(execFile)
 export function commandFailure(program: 'git'|'gh', error: unknown) {
@@ -28,12 +29,15 @@ export async function githubRead<T>(repository: string, path: string): Promise<T
   return JSON.parse(await command('gh', ['api', '--hostname', 'github.com', 'repos/' + repository + (path ? '/' + path : '')]))
 }
 
-type Issue = { id: number; number: number; pull_request?: unknown; title: string; body: string | null; state: string; labels: {name: string}[] }
+type Issue = { id: number; number: number; pull_request?: unknown; title: string; body: string | null; state: string; labels: {name: string}[]; assignees?: {login:string}[] }
 type LabelEvent = { event: string; label?: { name: string }; created_at: string; actor?: { login: string } | null; user?: { login: string }; updated_at?: string; body?: string }
 export function designationDigest(repository:string,issue:{number:number;id:number;title:string;body:string|null}) {
   return createHash('sha256').update(JSON.stringify([repository.toLowerCase(),issue.number,issue.id,issue.title,issue.body??''])).digest('hex')
 }
-export async function verifyDesignation(repository: string, number: number, expected: { title: string; body?: string }, label = 'ai:ready', read = githubRead) {
+type DesignationContext = {policy:{readyLabel:string; issueOwnership?:IssueOwnership}; viewer:string}
+export async function verifyDesignation(repository: string, number: number, expected: { title: string; body?: string },
+  context: string | DesignationContext = 'ai:ready', read = githubRead) {
+  const label = typeof context === 'string' ? context : context.policy.readyLabel
   if (!Number.isSafeInteger(number) || number < 1) throw new Error('Invalid issue')
   const [issue, events] = await Promise.all([
     read<Issue>(repository, 'issues/' + number),
@@ -55,6 +59,7 @@ export async function verifyDesignation(repository: string, number: number, expe
   }
   const actor = await read<{permission: string}>(repository, 'collaborators/' + encodeURIComponent(login) + '/permission')
   if (!['admin','maintain','write'].includes(actor.permission)) throw new Error('Ready label requires repository write permission')
+  if (typeof context !== 'string' && context.policy.issueOwnership) verifyIssueOwnership(context.policy.issueOwnership,context.viewer,issue)
 }
 
 export function dependencies(body: string): number[] {

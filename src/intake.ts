@@ -1,6 +1,6 @@
 import { dependencies } from './policy'
 import { metadata, taskOrder } from './metadata'
-import type { PipelineIssue, PipelineRun } from './pipeline'
+import { issueBranch, type PipelineIssue, type PipelineRun } from './pipeline'
 
 type Candidate = {number: number; title: string; body: string}
 export type IntakeClock = {next: number; failures: number}
@@ -51,7 +51,7 @@ export async function ingest(run: PipelineRun, candidates: Candidate[],
       if (admitted.has(number) || !issue.dependsOn.every(n => admitted.has(n))) continue
       admitted.add(number)
       changed = true
-      run.tasks.push({...issue, branch:'autopilot-' + number + '-' + run.config.id,
+      run.tasks.push({...issue, branch:issueBranch(run.config,issue),
         history:[{state:'DISCOVERED',at:new Date().toISOString()},{state:'QUEUED',at:new Date().toISOString()}],phase:'queued',attempts:0,activity:['queued'],terminals:[]})
     }
   }

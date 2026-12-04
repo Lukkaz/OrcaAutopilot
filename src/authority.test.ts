@@ -40,6 +40,13 @@ test('retired concurrency settings migrate without masking a change to trusted p
   assert.deepEqual(revised.policy,pin.policy)
   await assert.rejects(validateAuthority('team/repo',legacy,{...live,sha:moved},unexpected,async()=>parseConfig({requiredChecks:['new-ci']})),/policy changed/)
 })
+test('existing pins default to unscoped admission and detect a subsequent opt-in',async()=>{
+  const {requireDisjointPaths,...oldPolicy}=pin.policy
+  const legacy={...pin,policy:oldPolicy} as typeof pin
+  assert.equal((await validateAuthority('team/repo',legacy,{...live,sha:moved},unexpected,async()=>pin.policy)).policy.requireDisjointPaths,false)
+  await assert.rejects(validateAuthority('team/repo',legacy,{...live,sha:moved},unexpected,
+    async()=>parseConfig({requireDisjointPaths:true})),/policy changed/)
+})
 test('legacy authority requires corroborating claim and preserves original policy SHA',async()=>{
   const legacy={viewer:pin.viewer,base:pin.base,sha,policy:pin.policy}
   await assert.rejects(validateAuthority('team/repo',legacy,live,async()=>false,unexpected),/unconfirmed/)

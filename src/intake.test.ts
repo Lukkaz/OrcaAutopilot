@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'orca/testing'
 import { ingest, nextScan } from './intake'
-import type { PipelineRun } from './pipeline'
+import { issueBranch, type PipelineRun } from './pipeline'
 
 function empty(): PipelineRun {
   return {config:{id:'run',agent:'codex',projectId:'p',repository:'team/repo',base:'main',maxRemediations:1},status:'complete',tasks:[]}
@@ -35,6 +35,18 @@ test('externally completed dependencies unblock waiting work deterministically',
   assert.deepEqual(run.tasks.map(t=>[t.number,t.dependsOn]),[[3,[]],[5,[]],[7,[]]])
   assert.equal(run.tasks[1].phase,'blocked')
   assert.equal(run.status,'running')
+})
+
+test('new intake uses pinned branch names while subsequent scans retain earlier task refs',async()=>{
+  const run=empty()
+  const first={...candidate(7),title:'Old task'}
+  await ingest(run,[first],valid,open)
+  run.config.branchPrefix='story/'
+  const second={...candidate(8),title:' Fix  Café: ../A@{B}  🚀 '}
+  await ingest(run,[first,second],valid,open)
+  assert.deepEqual(run.tasks.map(t=>t.branch),['autopilot-7-run','story/8-fix-cafe-a-b-run'])
+  assert.equal(issueBranch(run.config,{number:9,title:'🚀'}),'story/9-issue-run')
+  assert.equal(issueBranch(run.config,{number:10,title:'A'.repeat(60)}),'story/10-'+'a'.repeat(32)+'-run')
 })
 
 test('rate limits stop the scan and exponential polling delays stay bounded',async () => {

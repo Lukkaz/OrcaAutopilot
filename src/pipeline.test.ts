@@ -19,6 +19,12 @@ test('resource pressure renews ownership without launching, then permits all eli
   await controller.tick()
   assert.deepEqual((await controller.get())?.tasks.map(t=>t.phase),['working','working'])
 })
+test('startup persists the story ref and reopening the controller retains the exact name',async()=>{
+  const f=fixture()
+  const run=await f.controller().start({...config,branchPrefix:'story/'},[issue])
+  assert.equal(run.tasks[0].branch,'story/1-implement-local-test')
+  assert.equal((await f.controller().get())!.tasks[0].branch,run.tasks[0].branch)
+})
 test('migration resumes independent tasks from an older full run without retrying blocked work', async () => {
   const f=fixture(), controller=f.controller()
   const run=await controller.start({...config},[issue,{...issue,number:2},{...issue,number:3,dependsOn:[1]}])

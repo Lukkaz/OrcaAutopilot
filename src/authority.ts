@@ -40,6 +40,7 @@ export async function validateAuthority(repository: string, pin: AuthorityPin, l
   const policy = {...pin.policy} as TeamConfig & {maxConcurrency?:unknown;providerCaps?:unknown}
   delete policy.maxConcurrency
   delete policy.providerCaps
+  policy.requireDisjointPaths ??= false // Runs pinned before this option existed.
   if (!mergedCleanup && live.sha !== (pin.verifiedPolicySha ?? pin.sha) && !isDeepStrictEqual(await load(repository,live.sha),policy)) {
     throw new Error('Trusted default-branch policy changed. Pause for reconciliation.')
   }

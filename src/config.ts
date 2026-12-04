@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer'
 import { TextDecoder } from 'node:util'
 import { githubRead } from './policy.ts'
+import { parseIssueOwnership, type IssueOwnership } from './issue-ownership.ts'
 import { parseWorkflowLabels, type WorkflowLabels } from './labels.ts'
 import type { MergePolicy } from './merge'
 import type { RoleAgents, Role } from './metadata'
@@ -8,6 +9,9 @@ import type { RoleAgents, Role } from './metadata'
 type GuardedQueue = Pick<MergePolicy,'checks'|'humanReviewers'>
 
 export interface TeamConfig {
+  branchPrefix?: 'story/'
+  issueOwnership?: IssueOwnership
+  requireDisjointPaths: boolean
   workflowLabels?: WorkflowLabels
   roleAgents?: RoleAgents
   guardedQueue?: GuardedQueue
@@ -20,7 +24,7 @@ export interface TeamConfig {
 
 const oid = /^[a-f0-9]{40}$/
 const maxBytes = 16 * 1024
-const keys = new Set(['schemaVersion', 'readyLabel', 'requiredChecks', 'sensitivePaths', 'maxConcurrency', 'maxRemediations', 'agent','guardedQueue','roleAgents','providerCaps','workflowLabels'])
+const keys = new Set(['schemaVersion', 'readyLabel', 'requiredChecks', 'sensitivePaths', 'maxConcurrency', 'maxRemediations', 'agent','guardedQueue','roleAgents','providerCaps','workflowLabels','requireDisjointPaths','issueOwnership','branchPrefix'])
 
 function invalid(field: string): never {
   throw new Error('Invalid .autopilot/config.json ' + field)
@@ -74,6 +78,8 @@ export function parseConfig(input: unknown): TeamConfig {
   const data = object(input)
   if (Object.keys(data).some(k => !keys.has(k))) invalid('unknown property')
   if ('schemaVersion' in data && data.schemaVersion !== 1) invalid('schemaVersion')
+  if ('branchPrefix' in data && data.branchPrefix !== 'story/') invalid('branchPrefix (expected story/)')
+  if ('requireDisjointPaths' in data && typeof data.requireDisjointPaths !== 'boolean') invalid('requireDisjointPaths')
   const sensitivePaths = names(data.sensitivePaths, 'sensitivePaths')
   for (const path of sensitivePaths) {
     if (!path.split('/').every(part => /^[a-zA-Z0-9._ -]+$/.test(part) && part === part.trim() && part !== '.' && part !== '..')) {
@@ -91,9 +97,12 @@ export function parseConfig(input: unknown): TeamConfig {
     roleAgents[role as Role] = value
   }
   return {
+    requireDisjointPaths: data.requireDisjointPaths === true,
+    ...(data.branchPrefix === 'story/' ? {branchPrefix:data.branchPrefix} : {}),
     ...(data.roleAgents !== undefined ? {roleAgents} : {}),
     ...(queue ? {guardedQueue:queue} : {}),
     readyLabel,
+    ...(data.issueOwnership === undefined ? {} : {issueOwnership:parseIssueOwnership(data.issueOwnership,readyLabel)}),
     ...(data.workflowLabels===undefined ? {} : {workflowLabels:parseWorkflowLabels(data.workflowLabels,readyLabel)}),
     requiredChecks: queue ? queue.checks.map(c=>c.name) : requiredChecks,
     sensitivePaths,

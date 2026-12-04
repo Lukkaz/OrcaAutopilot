@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { parseArgs } from 'node:util'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { validClaimPaths } from '../src/metadata.ts'
 
 const branch = 'autopilot/coordination'
 const sha = /^[0-9a-f]{40}$/
@@ -9,7 +10,7 @@ const tipQuery = 'query($owner:String!,$name:String!,$ref:String!){repository(ow
 const fileQuery = 'query($owner:String!,$name:String!,$path:String!){repository(owner:$owner,name:$name){object(expression:$path){... on Blob{text byteSize isTruncated}}}}'
 const releaseMutation = 'mutation($repo:String!,$branch:String!,$oid:GitObjectID!,$path:String!,$content:Base64String!,$message:String!){createCommitOnBranch(input:{branch:{repositoryNameWithOwner:$repo,branchName:$branch},expectedHeadOid:$oid,message:{headline:$message},fileChanges:{additions:[{path:$path,contents:$content}]}}){commit{oid}}}'
 const usage = 'Inspect with inspect OWNER/REPO ISSUE. For release-idle or release-expired supply --head --generation --execution --heartbeat --expires and --confirm-fenced EXECUTION.'
-const known = new Set(['repository','issue','installation','developer','execution','branch','claimedAt','heartbeatAt','expiresAt','generation','pr','state','maxConcurrency'])
+const known = new Set(['repository','issue','installation','developer','execution','branch','claimedAt','heartbeatAt','expiresAt','generation','pr','state','maxConcurrency','allowedPaths'])
 const positive = n => Number.isSafeInteger(n) && n>0
 function gh(args) {
   try {
@@ -57,6 +58,7 @@ export function claims(args,run=gh) {
       if(!claim || Object.keys(claim).some(k=>!known.has(k)) || claim.repository!==repository || claim.issue!==issue ||
           !['active','released'].includes(claim.state) || ![claim.claimedAt,claim.heartbeatAt,claim.expiresAt,claim.generation].every(positive) ||
           claim.claimedAt>claim.heartbeatAt || claim.heartbeatAt>=claim.expiresAt ||
+          (claim.allowedPaths!==undefined && !validClaimPaths(claim.allowedPaths)) ||
           [claim.execution,claim.installation,claim.developer,claim.branch].some(v=>typeof v!=='string' || !v.length || v.length>1024) ||
           (claim.pr!==undefined && !positive(claim.pr)) || (claim.maxConcurrency!==undefined && (!positive(claim.maxConcurrency)||claim.maxConcurrency>30)))
         throw new Error('Unsupported or invalid claim record.')
