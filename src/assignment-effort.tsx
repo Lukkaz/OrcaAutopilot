@@ -1,14 +1,13 @@
 import { Box, Progress, Row, Stack, Text } from 'orca'
 import { relativeEta } from './forecast-display'
 import type {GoalForecastRange} from './pull-goal'
+import type {PullMergeEstimate} from './pr-merge-forecast'
 
 export const assignmentRoles = new Map([['IMPLEMENTING','Implementation'],['REMEDIATING','Remediation'],['REVIEWING','Review']])
 
-type MergeWindow = {prOpenedAt:number; etaLow:number; etaHigh:number; samples:number}
-
 export type BranchGoal = {
   window?:GoalForecastRange
-  mergeWindow?:MergeWindow
+  mergeWindow?:PullMergeEstimate
   pull?:number
   timingHint?:string
   issue?:number

@@ -100,7 +100,11 @@ function issueProgress(project:Project|undefined, issue:number|undefined, now:nu
   const range=forecast?.etaLow && forecast.etaHigh ? [forecast.etaLow,forecast.etaHigh].map(at=>Math.max(0,Math.ceil((at-now)/60_000))) : undefined
   const window=!gated && !forecast ? pr?.goalForecastRange : undefined
   const timingHint=pr && pr.base!==activity.base ? 'ETA depends on the base branch merging.' :
-    pr?.baseStatus==='conflict' ? 'Resolve the merge conflict for an ETA.' : undefined
+    pr?.baseStatus==='conflict' ? 'Resolve the merge conflict for an ETA.' :
+    pr?.checks==='FAILURE' ? 'Completion timing depends on the failing checks.' :
+    pr?.checks==='PENDING' ? 'Completion timing depends on pending checks.' :
+    pr?.review==='CHANGES_REQUESTED' ? 'Completion timing depends on review changes.' :
+    pr?.goalEligible && !checklist ? 'Too few comparable issue completions for an ETA.' : undefined
   return {issue,checklist,stage,window,timingHint,forecastRemaining:forecast ? 100-forecast.percentComplete : undefined, samples:forecast?.samples,
     range:range?.join('–'),
     eta:gated ? undefined : forecast?.eta ?? (checklist && (!stage || pr?.goalEligible) ? row?.goalEta : undefined)}

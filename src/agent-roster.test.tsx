@@ -477,7 +477,7 @@ test('both views identify exact draft PR stages for unlinked native and shared b
   for (const view of [await compact([projectRow],runs,stations),await selectedBranches([projectRow],runs,{stations})]) {
     try {
       for (const {number} of prs) assert.ok(view.find({text:'Draft PR #'+number+' · CI running'}))
-      assert.equal(view.findAll({text:'ETA unavailable'}).length,3)
+      assert.equal(view.findAll({text:'Completion timing depends on pending checks.'}).length,3)
       assert.equal(view.find({type:'Progress'}),null)
     } finally { await view.unmount() }
   }

@@ -1,6 +1,6 @@
 import { goalHistoryLimit, pullGoalFields, pullGoalModel, type GoalForecastRange, type GoalHistoryEvidence } from './pull-goal.ts'
 import { sourceTime } from './activity-time.ts'
-import { estimatePullMerge } from './pr-merge-forecast.ts'
+import { estimatePullMerge, type PullMergeEstimate } from './pr-merge-forecast.ts'
 import { Buffer } from 'node:buffer'
 import type { GhRunner } from './github'
 import { activityQuery } from './policy.ts'
@@ -50,7 +50,7 @@ export type RepositoryActivity = {
     branchIssue?:number
     goalChecklist?:{completed:number; total:number}
     goalLinkMissing?:true
-    prMergeForecast?:{prOpenedAt:number;etaLow:number;etaHigh:number;samples:number}
+    prMergeForecast?:PullMergeEstimate
     goalEligible?:true
     goalForecast?:{percentComplete:number;eta:number;samples:number;etaLow?:number;etaHigh?:number}
     goalForecastRange?:GoalForecastRange
