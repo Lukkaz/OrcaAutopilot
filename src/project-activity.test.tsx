@@ -32,7 +32,8 @@ test('project activity renders one chronological stream of scoped GitHub, task a
   const data=dashboard()
   data.tasks=[task(5,14),task(5,10)]
   const note=new Date(instant(12)).toISOString()+' · Created issue #7'
-  data.audit=[note,note,'undated entry','2026-02-31T00:00:00Z · impossible date']
+  const switched=new Date(instant(28)).toISOString()+' · '
+  data.audit=[switched+'selectRepository',switched+'Project selected',note,note,'undated entry','2026-02-31T00:00:00Z · impossible date']
   data.activity=['Raw heartbeat telemetry']
   const view=await mount(()=>projectActivity('Team/Desktop',source,data))
   const titles=()=>view.findAll({type:'Text'}).filter(node=>node.props.weight==='semibold').map(node=>node.text)

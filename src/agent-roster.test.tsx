@@ -170,7 +170,7 @@ test('selected project distinguishes confirmed local idle from incomplete or pau
   const stations=[station,{...station,key:'peer',title:'Build-PC',state:'Connected',assigned:0}]
   for (const [state,partial,paused,empty] of [
     ['done',false,undefined,'No local agents are working on a branch in Atlas.'],
-    ['waiting',true,undefined,'Waiting for input · ETA paused'],
+    ['waiting',true,undefined,'Waiting · ETA paused'],
     ['working',false,'atlas','No active branches reported for Atlas.'],
   ] as const) {
     const v=await selectedBranches([atlas],[{...local,state},session('tools','local',{branch:'tools/active'})],{stations,partial,paused})
@@ -253,7 +253,7 @@ test('a waiting peer retains its issue measurement on the project and suppresses
     branchReports:[{branch:'feature',projectId:'atlas',provider:'Codex',state:'waiting',issue:8,at:now-1000}]}
   const view=await selectedBranches([p],[],{stations:[peer]})
   assert.equal(view.find({type:'Progress'})?.props.value,25)
-  assert.ok(view.find({text:'Waiting for input · ETA paused'}))
+  assert.ok(view.find({text:'Waiting · ETA paused'}))
   assert.equal(view.find({text:/Assignment ETA/}),null)
   await view.unmount()
   const all=await compact([p],[],[peer])
@@ -273,7 +273,7 @@ test('an independent agent shows issue progress and a separately scoped turn ETA
   await view.unmount()
   const waiting=await selectedBranches([p],[{...active,state:'waiting'}])
   assert.equal(waiting.find({type:'Progress'})?.props.value,25)
-  assert.ok(waiting.find({text:/Waiting for input · ETA paused/}))
+  assert.ok(waiting.find({text:/Waiting · ETA paused/}))
   assert.equal(waiting.find({text:/Turn ETA/}),null)
   await waiting.unmount()
   p.repositoryActivity!.issues[0].subIssues={completed:3,total:4,eta:now+3_600_000}

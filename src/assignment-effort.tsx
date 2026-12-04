@@ -34,13 +34,13 @@ export function compactEffort(detail:string,task?:DashboardTask,wrapDetail=false
     typeof checklist.eta==='number' && Number.isSafeInteger(checklist.eta) && checklist.eta>now ? checklist.eta : undefined
   const value=remaining ?? forecast?.percentRemaining
   const label=remaining!==undefined ? remaining+'% remaining' : forecast ? forecast.percentRemaining+'% of turn remaining (est.)' :
-    evidence.state==='blocked' ? 'Blocked' : evidence.state==='waiting' ? 'Waiting for input' : task ? 'Awaiting work report' :
+    evidence.state==='blocked' ? 'Blocked' : evidence.state==='waiting' ? 'Waiting' : task ? 'Awaiting work report' :
     evidence.unavailable==='insufficient-tail' ? 'Longer than comparable turns' :
     evidence.unavailable==='insufficient-history' ? 'Needs 3 comparable turns' : 'No turn estimate reported'
   const progressLabel=measured && role && task ? effortLabel(task.issue,role,measured) :
     checklist ? 'Remaining sub-issues on #'+checklist.issue : 'Estimated time remaining in this agent turn'
   const source=!measured && checklist ? '#'+checklist.issue+' · '+checklist.completed+' of '+checklist.total+' sub-issues closed' : undefined
-  const statuses={blocked:'Blocked',waiting:'Waiting for input',paused:'Paused','last-known':'Last reported'}
+  const statuses={blocked:'Blocked',waiting:'Waiting',paused:'Paused','last-known':'Last reported'}
   const timing=suspended ? (value!==undefined ? statuses[suspended]+' · ETA paused' : undefined) :
     eta ? 'Assignment ETA '+finishTime(eta,now) : issueEta ? 'Issue ETA '+finishTime(issueEta,now)+' · sub-issue pace' :
     forecast && !measured ? 'Turn ETA '+finishTime(forecast.finishAt,now)+' · '+forecast.samples+' prior turns' :

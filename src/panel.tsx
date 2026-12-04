@@ -12,7 +12,7 @@ import {branchFreshFor} from './forecast-display'
 import { projectActiveBranches, compactTeamRoster, type RosterStation } from './agent-roster'
 import { inspectTimelineAgent, resetTimelineActions, timelineList, timelineRows } from './all-timeline'
 import { contributors } from './contributors'
-import { collectRepositoryWork, linkedPulls, repositoryWork, resetRepositoryView, restoreRepositoryView, type RepositorySource, type RepositoryWork } from './repository-work'
+import { collectRepositoryWork, linkedPulls, repositoryWork, resetRepositoryView, restoreRepositoryView, syncIssueSource, type RepositorySource, type RepositoryWork } from './repository-work'
 import { matchesTasksReturn } from './tasks-navigation'
 
 type RepositoryRead = {projectId:string; activity?:RepositoryActivity; failure?:string; loading:boolean}
@@ -68,6 +68,7 @@ async function refreshRepository(id:string|null, invalidate=false, fresh=false) 
   try {
     const result=await plugin.request('dashboard.repositoryActivity',{projectId:id,...(fresh?{refresh:true}:{})})
     if (version!==repositoryVersion || read(selectedProject)!==id) return
+    syncIssueSource(id,result,fresh)
     const cached=read(repositoryRead)?.activity
     const report=read(overview)
     repositoryStore.replace({projectId:id,activity:result,loading:false},
@@ -75,6 +76,7 @@ async function refreshRepository(id:string|null, invalidate=false, fresh=false) 
       identityExpired(id,cached,report)!==identityExpired(id,result,report))
   } catch (cause) {
     if (version===repositoryVersion && read(selectedProject)===id) {
+      syncIssueSource(id)
       lastRepositoryRead=Date.now()
       const failed={projectId:id,loading:false,failure:cause instanceof Error?cause.message:String(cause)}
       if (!samePayload(read(repositoryRead),failed)) repositoryStore.replace(failed)
@@ -576,7 +578,7 @@ export function setup(ctx: PanelContext) {
     if (!back || ctx.signal.aborted || version!==returnVersion || Date.now()>=back.expiresAt) return
     const {target,activity}=back
     if (!eligibleRepository(read(inventory)?.projects.find(p=>p.id===target.projectId)) ||
-        !matchesTasksReturn(activity,target)) return
+        !matchesTasksReturn(activity,target,back.issueContinuation)) return
     returnVersion++ // A restored item wins over the initial workspace observation.
     if (target.surface==='all') {
       if (read(selectedProject)!==null) { displayProject(null); void refreshRepository(null) }
@@ -590,7 +592,7 @@ export function setup(ctx: PanelContext) {
     lastRepositoryRead=Date.now()
     repositoryVersion++
     repositoryStore.replace({projectId:target.projectId,activity,loading:false})
-    restoreRepositoryView(target)
+    restoreRepositoryView(target,activity,back.issueContinuation)
   }).catch(()=>{ /* A missing return record or unavailable repository leaves the initial All view. */ })
   void request()
   return ()=>{

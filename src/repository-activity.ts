@@ -3,12 +3,19 @@ import { Buffer } from 'node:buffer'
 import type { GhRunner } from './github'
 import { activityQuery } from './policy.ts'
 
+export type IssuePageInfo = {total:number; after:string|null; repositoryId:string; viewerId:string}
+export type IssuePageRequest = {projectId:string; repository:string; repositoryId:string; viewerId:string; after:string}
+export type IssuePageResult = {repository:string; issues:RepositoryActivity['issues']; issuePage:IssuePageInfo}
+
 export type RepositoryActivity = {
   repository: string
   registeredOrigin?: true
   base: string
   observedAt: number
   partial: boolean
+  issuePage?: IssuePageInfo
+  openIssueTotal?: number
+  issuePageUnavailable?: true
   unavailableGroups?: ('issues'|'open'|'merged')[]
   closedIssues?: RepositoryActivity['issues']
   closedPulls?: RepositoryActivity['pulls']
@@ -28,18 +35,22 @@ const reviewLimit = 20, checkLimit = 30
 const childLimit = 12
 const dayMs = 24 * 60 * 60_000
 const recentActivityMs = 30 * 24 * 60 * 60 * 1000
-const query = `query RepositoryActivity($owner:String!, $name:String!) {
-  repository(owner:$owner, name:$name) {
-    nameWithOwner defaultBranchRef { name }
-    issues(first:${issueLimit}, states:[OPEN], orderBy:{field:UPDATED_AT,direction:DESC}) {
-      pageInfo { hasNextPage }
+const issueFields = `totalCount edges { cursor } pageInfo { hasNextPage }
       nodes {
         number title updatedAt stateReason subIssuesSummary { completed total }
         subIssues(first:${childLimit}) { nodes { id state stateReason closedAt } pageInfo { hasNextPage } }
         labels(first:${detailLimit}) { nodes { name } pageInfo { hasNextPage } }
         assignees(first:${detailLimit}) { nodes { login } pageInfo { hasNextPage } }
-      }
-    }
+      }`
+const issueQuery = `query ProjectIssuePage($owner:String!, $name:String!, $after:String!) {
+  viewer { id } repository(owner:$owner, name:$name) {
+    id nameWithOwner issues(first:${issueLimit}, after:$after, states:[OPEN], orderBy:{field:UPDATED_AT,direction:DESC}) { ${issueFields} }
+  }
+}`
+const query = `query RepositoryActivity($owner:String!, $name:String!) {
+  viewer { id } repository(owner:$owner, name:$name) {
+    id nameWithOwner defaultBranchRef { name }
+    issues(first:${issueLimit}, states:[OPEN], orderBy:{field:UPDATED_AT,direction:DESC}) { ${issueFields} }
     closedIssues:issues(first:${closedLimit}, states:[CLOSED], orderBy:{field:UPDATED_AT,direction:DESC}) {
       nodes { number title updatedAt subIssuesSummary { completed total }
         labels(first:${detailLimit}) { nodes { name } pageInfo { hasNextPage } }
@@ -139,19 +150,52 @@ function checkState(context: Node) {
   return 'unknown'
 }
 
-/** Observational only. A label or closing reference carries no dispatch authority. */
-export async function readRepositoryActivity(repository: string, gh: GhRunner = activityQuery): Promise<RepositoryActivity> {
+function canonicalRepository(repository:string) {
   if (!/^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9_.-]{1,100}$/i.test(repository) ||
       /\/(?:\.|\.\.)$/.test(repository)) throw new Error('Invalid GitHub repository')
-  repository = repository.toLowerCase()
+  return repository.toLowerCase()
+}
+
+function nodeId(value:unknown):value is string {
+  return typeof value==='string' && /^[a-zA-Z0-9_=-]{1,200}$/.test(value)
+}
+
+function cursor(value:unknown):value is string {
+  return typeof value==='string' && /^[!-~]{1,1024}$/.test(value)
+}
+
+async function queryRepository(repository:string, document:string, gh:GhRunner, after?:string) {
   const [owner, name] = repository.split('/')
-  const raw = await gh(['api', '--hostname', 'github.com', 'graphql', '-f', 'query=' + query, '-f', 'owner=' + owner, '-f', 'name=' + name])
+  const raw = await gh(['api', '--hostname', 'github.com', 'graphql', '-f', 'query=' + document,
+    '-f', 'owner=' + owner, '-f', 'name=' + name, ...(after===undefined ? [] : ['-f','after='+after])])
   if (Buffer.byteLength(raw) > 2 * 1024 * 1024) throw new Error('Repository activity exceeds read limit')
   let reply
   try { reply = JSON.parse(raw) } catch { throw new Error('Invalid GitHub activity response') }
   const repo = reply?.data?.repository
   if (typeof repo?.nameWithOwner !== 'string' || repo.nameWithOwner.toLowerCase() !== repository)
     throw new Error('Repository activity identity unavailable')
+  return reply
+}
+
+/** Observational only. A label or closing reference carries no dispatch authority. */
+export async function readRepositoryActivity(repository: string, gh: GhRunner = activityQuery): Promise<RepositoryActivity> {
+  repository=canonicalRepository(repository)
+  return projectActivity(repository,await queryRepository(repository,query,gh))
+}
+
+export async function readRepositoryIssuePage(input:IssuePageRequest, gh:GhRunner=activityQuery):Promise<IssuePageResult> {
+  const repository=canonicalRepository(input.repository)
+  if (!cursor(input.after) || !nodeId(input.viewerId) || !nodeId(input.repositoryId)) throw new Error('Invalid issue page.')
+  const reply=await queryRepository(repository,issueQuery,gh,input.after)
+  if (reply.data.viewer?.id!==input.viewerId || reply.data.repository.id!==input.repositoryId)
+    throw new Error('GitHub account or repository changed. Refresh the project.')
+  const {issues,issuePage}=projectActivity(repository,reply,true)
+  if (!issuePage || issuePage.after===input.after) throw new Error('GitHub could not verify the next issue page. Refresh the project.')
+  return {repository,issues,issuePage}
+}
+
+function projectActivity(repository:string, reply:Awaited<ReturnType<typeof queryRepository>>, onlyIssues=false):RepositoryActivity {
+  const repo=reply.data.repository
   const responsePartial = Boolean(reply.errors?.length)
   const base = repo.defaultBranchRef?.name
   const result: RepositoryActivity = {repository, base: branch(base) ? base : '', observedAt: Date.now(),
@@ -276,7 +320,34 @@ export async function readRepositoryActivity(repository: string, gh: GhRunner = 
       ...(valid && total > 0 ? {subIssues: {completed, total, ...(eta !== undefined && {eta})}} : {}),
       assignees: labels(node.assignees, 'login'), labels: labels(node.labels, 'name')}
   }
-  collect(result.issues, repo.issues, issueLimit, 40 * 1024, node => issue(node, true))
+  const connection=record(repo.issues)
+  const openIssues=nodes(connection,issueLimit)
+  let bytes=40*1024
+  let consumed=0
+  for (const node of openIssues) {
+    const row=issue(node,true)
+    if (row) {
+      bytes-=Buffer.byteLength(JSON.stringify(row))+1
+      if (bytes<0) {result.partial=true; break}
+      result.issues.push(row)
+    }
+    consumed++
+  }
+  const {totalCount,edges}=connection
+  const more=record(connection.pageInfo).hasNextPage
+  const needsCursor=more===true || consumed<openIssues.length
+  const after=needsCursor && Array.isArray(edges) ? record(edges[consumed-1]).cursor : null
+  if (typeof totalCount==='number' && Number.isSafeInteger(totalCount) && totalCount>=openIssues.length)
+    result.openIssueTotal=totalCount
+  const unique=new Set(openIssues.map(item=>item.number))
+  if (nodeId(repo.id) && nodeId(reply.data.viewer?.id) && Array.isArray(connection.nodes) &&
+      connection.nodes.length===openIssues.length && unique.size===openIssues.length && openIssues.every(item=>positive(item.number)) &&
+      typeof totalCount==='number' && totalCount===result.openIssueTotal && typeof more==='boolean' &&
+      (more ? openIssues.length>0 && totalCount>openIssues.length : onlyIssues || totalCount===openIssues.length) &&
+      Array.isArray(edges) && edges.length===openIssues.length && (!needsCursor || cursor(after)))
+    result.issuePage={total:totalCount,after:cursor(after) ? after : null,repositoryId:repo.id,viewerId:reply.data.viewer.id}
+  else if (repo.id!==undefined || totalCount!==undefined || more===true) result.issuePageUnavailable=true
+  if (onlyIssues) return result
   function pull(node: Node, merged: boolean, closed = false): RepositoryActivity['pulls'][number] | undefined {
     if (!positive(node.number) || typeof node.isDraft !== 'boolean' || !branch(node.baseRefName) ||
         typeof node.headRefOid !== 'string' || !/^[a-f0-9]{40}$/.test(node.headRefOid)) {

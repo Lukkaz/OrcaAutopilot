@@ -1,5 +1,11 @@
 # Implementation status
 
+## 0.1.18 project activity and issue browsing
+
+On December 4, 2026, an authenticated read of the affected repository returned 94 open issues. The 0.1.17 project tab displayed the size of its first 40-item response. On Windows with Orca 1.4.287, an SDK-mounted project tab used live GitHub responses and traversed all 19 pages. Its 94 distinct issue numbers matched an independent `gh issue list --state open --limit 500 --json number` read. The three responses held 40, 40 and 14 issues, and the last page disabled **Next items**.
+
+On Windows with Orca Desktop 1.4.287, installing the catalog release over a Git install with identical 0.1.17 content returned success and retained the existing approval. A separate `orca plugin list --json` read still showed the installed source as Git. The migration instructions now call for a newer catalog release and a post-install source check.
+
 ## 0.1.17 automatic updates and stability
 
 On Windows with Orca Desktop 1.4.287, `orca plugin list --environment local --json` identified the existing 0.1.16 install on Apex as a direct Git installation. The built-in community catalog already contained the same plugin key and repository. The effective host update setting was automatic. An isolated test of the installed desktop updater with a simulated clock and installer observed one install after the community hold, no install for unchanged versions or mismatched content, and review for an update requesting new access.

@@ -1,10 +1,161 @@
-import { Stack } from 'orca'
+import { Button, Stack } from 'orca'
 import { assert, mockHost, mount, test } from 'orca/testing'
 import type { DashboardTask } from './protocol'
 import type { RepositoryActivity } from './repository-activity'
-import { collectRepositoryWork, linkedPulls, repositoryWork } from './repository-work'
+import { collectRepositoryWork, linkedPulls, repositoryWork, restoreRepositoryView, syncIssueSource } from './repository-work'
 
 const filter={type:'Tabs',label:'Repository work'}
+function projectIssues(total=94) {
+  const app=activity('team/app')
+  const all=Array.from({length:total},(_,i)=>({...app.issues[0],number:total-i,title:'Task '+(total-i)}))
+  const info={total,repositoryId:'repo-1',viewerId:'viewer-2'}
+  function window(offset:number) {
+    const end=Math.min(total,offset+40)
+    return {repository:app.repository,issues:all.slice(offset,end),issuePage:{...info,after:end===total ? null : 'cursor'+end}}
+  }
+  Object.assign(app,window(0))
+  return {app,window,draw:()=>repositoryWork(collectRepositoryWork([{activity:app,tasks:[]}]),'p')}
+}
+
+test('Issues shows the full GitHub count and pages past 40 through the last issue, with a retry and exact Tasks handoff',async()=>{
+  const {app,window,draw}=projectIssues()
+  const requests:string[]=[]
+  const handoffs:unknown[]=[]
+  const host=mockHost({requests:{'dashboard.issuePage':input=>{
+    requests.push(input.after)
+    assert.equal(input.projectId,'p')
+    assert.equal(input.viewerId,'viewer-2')
+    if (requests.length===1) throw Error('offline')
+    return window(Number(input.after.slice(6)))
+  },'dashboard.openTasks':target=>{handoffs.push(target); return {ran:true}}}})
+  const v=await mount(draw,{host})
+  await v.select(filter,'issues')
+  assert.ok(v.find({type:'Tab',label:'Issues 94'}))
+  for (let i=1;i<8;i++) await v.press({text:'Next items'})
+  assert.deepEqual(requests,[])
+  await v.press({text:'Next items'})
+  assert.ok(v.find({text:/Could not load that issue page/}))
+  assert.ok(v.find({text:'8 / 19'}))
+  await v.press({text:'Next items'})
+  assert.ok(v.find({text:'Issues, results 41 to 45 of 94'}))
+  for (let i=9;i<19;i++) await v.press({text:'Next items'})
+  assert.ok(v.find({text:'19 / 19'}))
+  assert.ok(v.find({text:'Next items'})?.props.disabled)
+  assert.deepEqual(v.findAll({type:'ListItem'}).map(row=>row.text.split(' ')[0]),['#4','#3','#2','#1'])
+  await v.press({type:'ListItem',text:/^#1 Task/})
+  await v.press({text:'Open Orca Tasks'})
+  assert.deepEqual(handoffs,[{projectId:'p',repository:app.repository,number:1,group:'issues',page:18,
+    issueWindow:{offset:80,after:'cursor80',repositoryId:'repo-1',viewerId:'viewer-2'}}])
+  assert.deepEqual(requests,['cursor40','cursor40','cursor80'])
+  await v.unmount()
+})
+
+test('returning from Tasks restores a late issue and Previous items loads a missing earlier window',async()=>{
+  const {app,window,draw}=projectIssues()
+  const after:string[]=[]
+  const v=await mount({default:draw,setup:()=>{restoreRepositoryView({projectId:'p',repository:app.repository,group:'issues',
+    number:14,page:16,issueWindow:{offset:80,after:'cursor80',repositoryId:'repo-1',viewerId:'viewer-2'}},app,window(80))}},
+    {host:mockHost({requests:{'dashboard.issuePage':input=>{after.push(input.after); return window(Number(input.after.slice(6)))}}})})
+  assert.ok(v.find({text:'17 / 19'}))
+  assert.ok(v.find({text:'View on GitHub'}))
+  await v.press({text:'Previous items'})
+  assert.deepEqual(after,['cursor40'])
+  assert.ok(v.find({text:'Issues, results 76 to 80 of 94'}))
+  await v.unmount()
+})
+
+test('a verified total survives a missing cursor and paging ends on actual rows',async()=>{
+  for (const nullCursor of [false,true]) {
+    const {app,draw}=projectIssues()
+    app.openIssueTotal=94
+    if (nullCursor) app.issuePage={...app.issuePage!,after:null}
+    else delete app.issuePage
+    app.issuePageUnavailable=true
+    const v=await mount(draw)
+    await v.select(filter,'issues')
+    assert.ok(v.find({type:'Tab',label:'Issues 94'}))
+    for (let i=1;i<8;i++) await v.press({text:'Next items'})
+    assert.ok(v.find({text:'8 / 8'}))
+    assert.ok(v.find({text:'Issues, results 36 to 40 of 94'}))
+    assert.ok(v.find({text:'Loaded 40 of 94 open issues. Refresh the project to load more.'}))
+    assert.ok(v.find({text:'Next items'})?.props.disabled)
+    assert.equal(v.findAll({type:'ListItem'}).length,5)
+    await v.unmount()
+  }
+})
+
+test('an unknown GitHub total is never replaced by the loaded count or by zero',async()=>{
+  const {app,draw}=projectIssues()
+  delete app.issuePage
+  app.issuePageUnavailable=true
+  app.issues=app.issues.slice(0,2)
+  const v=await mount(draw)
+  await v.select(filter,'issues')
+  assert.ok(v.find({type:'Tab',label:'Issues'}))
+  assert.ok(v.find({text:'Issues, results 1 to 2'}))
+  assert.ok(v.find({text:/open-issue total is unavailable/}))
+  app.issues=[]
+  await v.rerender()
+  assert.ok(v.find({type:'Tab',label:'Issues'}))
+  assert.equal(v.find({text:'No open issues to show.'}),null)
+  app.openIssueTotal=0
+  await v.rerender()
+  assert.ok(v.find({type:'Tab',label:'Issues 0'}))
+  assert.ok(v.find({text:'No open issues to show.'}))
+  await v.unmount()
+})
+
+test('a late page response cannot switch the reader back from another tab',async()=>{
+  const {app,window,draw}=projectIssues()
+  app.issues=app.issues.slice(0,5)
+  let finish!:()=>void, entered!:()=>void
+  const started=new Promise<void>(r=>{entered=r})
+  const v=await mount(draw,{host:mockHost({requests:{'dashboard.issuePage':()=>new Promise(resolve=>{
+    finish=()=>resolve(window(40)); entered()
+  })}})})
+  await v.select(filter,'issues')
+  const pending=v.press({text:'Next items'})
+  await started
+  const switched=v.select(filter,'merged')
+  finish()
+  await Promise.all([pending,switched])
+  assert.equal(v.valueOf(filter),'merged')
+  assert.ok(v.find({type:'List',label:'Merged results'}))
+  await v.unmount()
+})
+
+test('background refresh keeps an expanded deep issue anchored when the first window reorders or grows',async()=>{
+  const {app,window,draw}=projectIssues()
+  const target={projectId:'p',repository:app.repository,group:'issues' as const,number:14,page:16,
+    issueWindow:{offset:80,after:'cursor80',repositoryId:'repo-1',viewerId:'viewer-2'}}
+  const v=await mount({default:()=><Stack>{draw()}<Button onPress={()=>syncIssueSource('p',app)}>Refresh sample</Button></Stack>,
+    setup:()=>restoreRepositoryView(target,app,window(80))})
+  app.issues=[window(80).issues[0],...app.issues.slice(0,-1)]
+  app.issuePage={...app.issuePage!,total:95,after:'new cursor'}
+  await v.press({text:'Refresh sample'})
+  await v.rerender()
+  assert.ok(v.find({type:'Tab',label:'Issues 95'}))
+  assert.ok(v.find({text:'17 / 19'}))
+  assert.ok(v.find({type:'ListItem',text:/^#14 Task/})?.props.current)
+  await v.unmount()
+})
+
+test('bridging a large gap from a restored issue uses at most three reads per gesture',async()=>{
+  const {app,window,draw}=projectIssues(500)
+  const after:string[]=[]
+  const v=await mount({default:draw,setup:()=>restoreRepositoryView({projectId:'p',repository:app.repository,group:'issues',
+    number:100,page:80,issueWindow:{offset:400,after:'cursor400',repositoryId:'repo-1',viewerId:'viewer-2'}},app,window(400))},
+    {host:mockHost({requests:{'dashboard.issuePage':input=>{after.push(input.after);return window(Number(input.after.slice(6)))}}})})
+  await v.press({text:'Previous items'})
+  assert.deepEqual(after,['cursor40','cursor80','cursor120'])
+  assert.ok(v.find({text:/Select the page button again/}))
+  await v.press({text:'Previous items'})
+  assert.deepEqual(after.slice(3),['cursor160','cursor200','cursor240'])
+  await v.press({text:'Previous items'})
+  assert.deepEqual(after.slice(6),['cursor280','cursor320','cursor360'])
+  assert.ok(v.find({text:'80 / 100'}))
+  await v.unmount()
+})
 const title='Align the Windows cache layout with the Linux runner and preserve pinned artifacts'
 const pull={number:14,title,url:'',author:'mira',base:'main',head:'a'.repeat(40),
   draft:false,merged:false,review:'APPROVED',reviewers:['dan'],checks:'SOME_SKIPPED',checkNote:'1 skipped',

@@ -21,7 +21,7 @@ function scopedDashboard(repository:string, data:DashboardSnapshot | null) {
 
 const auditTitles:Record<string,string>={
   start:'Scheduler started', pause:'Scheduler paused', emergencyStop:'Emergency stop completed',
-  finishOnboarding:'Project setup completed', setMode:'Automation mode changed', selectRepository:'Project selected'
+  finishOnboarding:'Project setup completed', setMode:'Automation mode changed'
 }
 
 function entries(repository:string, activity:RepositoryActivity | undefined, data:DashboardSnapshot | null) {
@@ -68,6 +68,7 @@ function entries(repository:string, activity:RepositoryActivity | undefined, dat
     // Additional fields contain diagnostics. The first field after the timestamp names the action.
     const [instant,action]=line.split(' · ',2)
     const note=action?.trim()
+    if (note==='selectRepository' || note==='Project selected') continue
     const at=sourceTime(instant)
     if (at!==undefined && note) {
       const issue=/^(?:Created issue|queue|pause|cancel|retry|review|approve) #([1-9]\d*)$/.exec(note)
