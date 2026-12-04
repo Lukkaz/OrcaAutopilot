@@ -831,6 +831,14 @@ function glyph(src: string, size: number) {
   return <Box width={size} height={size} shrink={false}><Image src={src} size="full" fit="contain" alt=""/></Box>
 }
 
+function headlineMetric(label:string,value:string,caption?:string,onPress?:()=>void) {
+  return <List><ListItem onPress={onPress}><Box gap="xs" minWidth={0}>
+    <Text size="xs" muted>{label}</Text>
+    <Heading>{value}</Heading>
+    {caption && <Text size="xs" muted>{caption}</Text>}
+  </Box></ListItem></List>
+}
+
 function metricStrip(tasks:DashboardTask[],work:RepositoryWork,complete:boolean,visible:boolean,projectId:string,
     inventory:ProjectInventory|null,project:TeamProject|undefined,tasksComplete:boolean) {
   const activity=work.sources[0]?.activity
@@ -863,11 +871,10 @@ function metricStrip(tasks:DashboardTask[],work:RepositoryWork,complete:boolean,
   const exactMerges=activity && mergedTotal(activity,observedMerges)
   const mergedDisplay=!visible ? '\u2014' : exactMerges!==undefined ? String(exactMerges) : observedMerges ? observedMerges+'+' : '\u2014'
   return <Stack gap="sm"><Grid columns={4} gap="sm">
-    <Box gap="xs" minWidth={0}><Button size="sm" variant="ghost" onPress={()=>set(openQueue,opened ? null : {scope,page:0})}>{'Queued '+queued}</Button></Box>
-    <Box gap="xs" minWidth={0}><Text size="xs" muted>Active</Text><Heading>{active}</Heading>
-      <Text size="xs" muted>{evidence.activeComplete ? 'Working agents' : evidence.activeObserved ? 'Working agents observed' : 'Agent count unavailable'}</Text></Box>
-    <Box gap="xs" minWidth={0}><Text size="xs" muted>Review</Text><Heading>{reviewDisplay}</Heading></Box>
-    <Box gap="xs" minWidth={0}><Text size="xs" muted>Merged</Text><Heading>{mergedDisplay}</Heading></Box>
+    {headlineMetric('Queued',queued,opened ? 'Hide queue' : 'Show queue',()=>set(openQueue,opened ? null : {scope,page:0}))}
+    {headlineMetric('Active',active,evidence.activeComplete ? 'Working agents' : evidence.activeObserved ? 'Working agents observed' : 'Agent count unavailable')}
+    {headlineMetric('Review',reviewDisplay)}
+    {headlineMetric('Merged',mergedDisplay)}
   </Grid>{opened && <Card title="Project work queue"><Stack gap="sm">
     <Text>{(completeQueue ? rows.length+' distinct work items' : observed ? 'At least '+observedCount+' distinct work items' : 'Work count unavailable')+
       ' \u00b7 GitHub merge queue: '+(depth===undefined ? 'unavailable' : depth+' admitted')}</Text>
