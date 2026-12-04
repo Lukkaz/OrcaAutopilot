@@ -2,6 +2,7 @@
 
 ## 0.1.19
 
+- The project pipeline uses GitHub’s totals for open and merged PRs. Merged history loads in pages, and a refresh picks up new merges even when the repository’s overall PR count stays the same.
 - Branch progress uses the same pager as the live task pipeline. A percentage represents work remaining and a completion ETA appears beneath the bar when whole-task evidence supports it.
 - **Queued** opens the project’s ordered work list. Linked issues, active branches and PRs count once for the same work. **Active** counts working agents. The project shows GitHub merge queue admission separately.
 - Writable private and internal repositories share workstation activity by default. Public repositories ask once per account. Developers can stop sharing from the project dashboard.
