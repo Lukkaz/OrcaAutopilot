@@ -638,7 +638,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         }
         if (kind==='mode' && input.mode) return action({type:'setMode',mode:input.mode},undefined,guard)
         if (kind==='presence' && typeof input.enabled==='boolean')
-          return action({type:'setPresence',repository,enabled:input.enabled,shareName:input.shareName,shareBranches:input.shareBranches},undefined,guard)
+          return action({type:'setPresence',repository,enabled:input.enabled,shareName:input.shareName,shareBranches:input.shareBranches,publicAccount:input.publicAccount},undefined,guard)
         if (kind==='finishOnboarding' || kind==='start' || kind==='pause') return action({type:kind},undefined,guard)
         throw new Error('Use the confirmation for the requested operation.')
       })
