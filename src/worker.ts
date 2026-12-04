@@ -651,6 +651,8 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       }
       if (!result.tasks) check('Ready issues',false,'GitHub ready issues are unavailable.')
       completeTaskSources = !!journal && !!result.tasks && view.ledger?.status==='current' && !!result.progress && !result.progress.partial
+      const waiting=view.tasks.filter(task=>task.stage==='queue').length
+      if (!entry.pending && !entry.error && (completeTaskSources || journal && result.tasks && waiting===0)) view.waitingIssues=waiting
       const launchReady = !settingsUnlocked || (!missing.length && result.requiredChecks.length > 0)
       if (journal && result.tasks && launchReady && (s.mode !== 'automatic' || eligible) && !entry.error && !entry.pending && writable && consented && !['Running','Blocked'].includes(s.status)) view.controls.push('start')
 

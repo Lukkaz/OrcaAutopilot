@@ -69,6 +69,7 @@ export type StationBranch = {branch:string; provider:string; forecast?:TurnForec
 export type Station = { id: string; at: number; assigned: number; name?: string; branches?: StationBranch[]; branchesPartial?: true }
 export type SourceStatus = 'current' | 'partial' | 'unavailable'
 export interface OverviewProject {
+  waitingIssues?:number
   registeredOrigin?: true
   observationOnly?: true
   /** One transport copy per origin. Visible clones share the repository activity and its status. */
@@ -119,6 +120,7 @@ export type ProjectInventory = {
 }
 
 export interface DashboardSnapshot {
+  waitingIssues?:number
   observedRepository?: string
   discoveryAt?: number
   presence?: { target: TaskRepository; enabled: boolean; shareName?: boolean; shareBranches?: boolean; publicDecision?:{account:string;pending:boolean}; status: 'waiting' | 'reported' | 'unavailable'; rows: Station[] }

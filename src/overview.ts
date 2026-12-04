@@ -189,8 +189,12 @@ async function managed(binding:Binding,shared:Shared,read:Readers,metadataBudget
     row.sources.stations='current'
     appendStations(row,currentNames(stations.value),metadataBudget/2)
   }
-  return observedTasks((tracked ?? []).map(t=>({...t,journal:true})),ready.status==='fulfilled' ? ready.value.tasks : [],
-    report?.tasks ?? [],owners,installation).map(task=>summary(task,repo))
+  const tasks=observedTasks((tracked ?? []).map(t=>({...t,journal:true})),ready.status==='fulfilled' ? ready.value.tasks : [],
+    report?.tasks ?? [],owners,installation)
+  // Only the journal and verified ready list can introduce waiting work.
+  const waiting=tasks.filter(task=>task.stage==='queue').length
+  if (row.sources.tasks==='current' || tracked && ready.status==='fulfilled' && waiting===0) row.waitingIssues=waiting
+  return tasks.map(task=>summary(task,repo))
 }
 
 function fillTimeline(row:OverviewProject, tasks:DashboardTask[], activity:RepositoryActivity|undefined, budget:number) {
@@ -202,6 +206,7 @@ function fillTimeline(row:OverviewProject, tasks:DashboardTask[], activity:Repos
   if (activity && activity.repository.toLowerCase()===row.repository) {
     const result:RepositoryActivity={repository:row.repository,observedAt:activity.observedAt,base:activity.base,
       partial:activity.partial,issues:[],pulls:[],closedIssues:[],closedPulls:[],
+      ...(activity.mergeQueueDepth!==undefined && {mergeQueueDepth:activity.mergeQueueDepth}),
       ...(activity.openIssueTotal!==undefined && {openIssueTotal:activity.openIssueTotal})}
     if (size(result)+32<=budget) {
       row.repositoryActivity=result
@@ -317,6 +322,7 @@ export async function readOverview(profiles:Profile[],directory:Directory,read:R
     delete row.registeredOrigin
     delete row.localInstallation
     delete row.policy
+    delete row.waitingIssues
     delete row.repositoryActivity
     Object.assign(row,unavailable(local.id))
     overview.partial=true

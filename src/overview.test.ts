@@ -223,3 +223,22 @@ test('passive data is removed when visibility changes during observation',async(
   assert.equal(result.projects[0].repositoryActivityStatus,'unavailable')
   assert.ok(!JSON.stringify(result).includes('private'))
 })
+
+test('waiting counts survive history caps, deduplicate one issue across ready and journal, and keep clone coverage independent',async()=>{
+  const tracked:DashboardTask={id:'1',issue:'#1',title:'Waiting',stage:'queue',state:'Queued',dependencies:[],validation:'',activity:[],actions:[],retries:0}
+  const tasks=Array.from({length:120},(_,i)=>({...tracked,id:String(i+1),issue:'#'+(i+1)}))
+  const profiles=['one','clone'].map(project=>({project,consent:'team/repo',mode:'observe' as const}))
+  const directory={truncated:false,projects:profiles.map(p=>({id:p.project,kind:'git',hostId:'local',path:p.project}))}
+  let reads=0
+  const result=await readOverview(profiles,directory,{
+    origin:async()=>'team/repo',ready:async()=>({tasks,base:'main',branchProtection:'disabled'}),
+    tracked:async project=>project==='one' ? [tracked] : [],installation:async()=>undefined,
+    claims:async()=>({claims:[],partial:false}),progress:async()=>({tasks:[],partial:false}),stations:async()=>[],
+    activity:async()=>{reads++;return {repository:'team/repo',base:'main',observedAt:1,partial:true,mergeQueueDepth:3,issues:[],pulls:[]}}
+  })
+  assert.deepEqual(result.projects.map(row=>row.waitingIssues),[120,120])
+  assert.ok(result.projects.every(row=>row.tasks.length<120 && row.sources.tasks==='partial'))
+  assert.equal(result.projects[0].repositoryActivity?.mergeQueueDepth,3)
+  assert.equal(result.projects[1].repositoryActivity,undefined)
+  assert.equal(reads,1)
+})

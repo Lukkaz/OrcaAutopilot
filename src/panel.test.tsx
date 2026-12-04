@@ -46,7 +46,7 @@ function ordinary(repository='studio/tools'):RepositoryActivity {
   const pull={number:144,title:'Restore Windows cache',url:'https://github.com/'+repository+'/pull/144',author:'mira',
     head:'a'.repeat(40),base:'main',draft:false,merged:false,review:'APPROVED',reviewers:['dan'],checks:'SOME_SKIPPED',
     checkNote:'1 skipped',issues:[12],overlaps:[145],pathsPartial:true}
-  return {repository,base:'main',observedAt:Date.now(),partial:false,
+  return {repository,base:'main',observedAt:Date.now(),partial:false,mergeQueueDepth:0,
     pulls:[pull,{...pull,number:100,url:'https://github.com/'+repository+'/pull/100',title:'Merged build fix',merged:true}],
     issues:[{number:12,title:'Fix Windows cache',url:'',assignees:['mira'],labels:['working']},
       {number:23,title:'Inspect runner image',url:'',assignees:['jules'],labels:['taken']},
@@ -507,7 +507,7 @@ test('All exposes the unified pipeline directly and project selection opens item
     'dashboard.action':()=>fresh,'dashboard.repositoryActivity':({projectId})=>{assert.equal(projectId,local.id);return activity}
   }})})
   const verify=async()=>{
-    assert.ok(view.find({type:'Grid',text:/Queued\s*0\s*Active\s*1\s*Review\s*1\s*Merged\s*1/}))
+    assert.ok(view.find({type:'Grid',text:/Queued\s*0\s*0 waiting \u00b7 0 in merge queue\s*Active\s*1\s*Review\s*1\s*Merged\s*1/}))
     const row={type:'ListItem',text:/^#144 Restore Windows cache.*Merge conflict.*@mira/}
     await view.toggle({type:'Collapsible',label:'GitHub contributors'})
     assert.ok(view.find({type:'Row',text:/@mira\s*1 open PR/}))
@@ -552,7 +552,7 @@ test('a tracked issue owns its linked pull and partial metrics stay lower bounds
   assert.equal(view.find({type:'Row',text:'Live task pipeline GitHub'})?.props.justify,'between')
   assert.equal(view.find({type:'Link',text:'GitHub'})?.props.href,'https://github.com/studio/tools')
   assert.equal(view.find({type:'Link',text:'PR #144'}),null)
-  assert.ok(view.find({type:'Grid',text:/Queued\s*—\s*Active\s*2\+\s*Review\s*—/}))
+  assert.ok(view.find({type:'Grid',text:/Queued\s*—\s*— waiting \u00b7 0 in merge queue\s*Active\s*2\+\s*Review\s*—/}))
   assert.deepEqual(view.findAll({type:'Tab'}).map(option=>option.label),['Open PRs 1','Issues 3','Merged 0'])
   assert.ok(view.find({type:'ListItem',text:/^#144 Restore Windows cache/}))
   assert.equal(view.find({text:'Partial repository activity'}),null)
@@ -1595,4 +1595,40 @@ test('All and selected views show active native work once with no completed sess
   assert.ok(view.find({label:'Inspect #1'}))
   verifyActiveWork()
   await view.unmount()
+})
+
+test('capped Atlas history and ordinary open PRs cannot hide an observed empty project queue',async()=>{
+  const activity={...ordinary(),partial:true,mergeQueueDepth:0}
+  const report:OverviewProject={projectId:local.id,repository:activity.repository,tasks:[],claims:[],stations:[],
+    observationOnly:true,sources:{tasks:'unavailable',claims:'unavailable',stations:'current'}}
+  for (const selectedSnapshot of [true,false]) {
+    const view=await mount(panel,{host:mockHost({requests:{
+      'dashboard.inventory':()=>inventory,'dashboard.get':()=>({...fresh,repositoryId:selectedSnapshot ? local.id : null}),
+      'dashboard.overview':()=>({observedAt:1,partial:true,projects:[report]}),
+      'dashboard.repositoryActivity':()=>activity,'dashboard.action':()=>({...fresh,repositoryId:selectedSnapshot ? local.id : null})
+    }})})
+    try {
+      await chooseProject(view,'Example')
+      assert.ok(view.find({type:'Grid',text:/Queued\s*0\b/}))
+    } finally {await view.unmount()}
+  }
+})
+
+test('project queue sums exact pre-cap waiting and merge counts, with separate lower bounds on unavailable sources',async()=>{
+  const task:DashboardTask={id:'1',issue:'#1',title:'Waiting work',stage:'queue',state:'Ready',dependencies:[],validation:'',activity:[],actions:[],retries:0}
+  for (const [waiting,merging,expected] of [[3,2,'5'],[3,undefined,'3+'],[undefined,2,'3+'],[undefined,undefined,'1+']] as const) {
+    const activity={...ordinary(),partial:true}
+    if (merging===undefined) delete activity.mergeQueueDepth
+    else activity.mergeQueueDepth=merging
+    const view=await mount(panel,{host:mockHost({requests:{
+      'dashboard.inventory':()=>inventory,'dashboard.get':()=>({...fresh,onboarded:true,observedRepository:activity.repository,
+        tasks:[task,{...task,id:'duplicate'}],...(waiting!==undefined && {waitingIssues:waiting}),omittedTasks:8}),
+      'dashboard.overview':()=>({observedAt:1,partial:true,projects:[]}),
+      'dashboard.repositoryActivity':()=>activity
+    }})})
+    try {
+      await chooseProject(view,'Example')
+      assert.ok(view.find({type:'Box',text:'Queued '+expected+' '+(waiting ?? '1+')+' waiting \u00b7 '+(merging ?? '\u2014')+' in merge queue'}))
+    } finally {await view.unmount()}
+  }
 })

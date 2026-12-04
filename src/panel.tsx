@@ -330,7 +330,7 @@ function workflowContent(data:DashboardSnapshot|null,report:Overview|null) {
   if (!shared) return data.repositoryId && rosterProject(data,report)
   const at=report.observedAt
   const {ledger,stations}=observedTeam(data,shared,at)
-  return {tasks:projectTasks(data,shared,at),complete:completeRows(data,shared,at),stations,
+  return {tasks:projectTasks(data,shared,at),waitingIssues:exactWaitingIssues(data,shared,at),complete:completeRows(data,shared,at),stations,
     ledger:ledger && {...ledger,observedAt:!!ledger.observedAt}}
 }
 const error = atom('')
@@ -825,11 +825,23 @@ function glyph(src: string, size: number) {
   return <Box width={size} height={size} shrink={false}><Image src={src} size="full" fit="contain" alt=""/></Box>
 }
 
-function metricStrip(tasks:DashboardTask[], work:RepositoryWork, complete:boolean, visible:boolean) {
+function metricStrip(tasks:DashboardTask[], work:RepositoryWork, complete:boolean, visible:boolean, exactWaiting:number|undefined) {
   const totals=taskTotals(tasks)
   const partial=!complete || work.partial || !!work.unavailable || work.loading
   return <Grid columns={4} gap="sm">{(Object.keys(totals) as (keyof typeof totals)[]).map(name=>{
     const count=totals[name]+work.totals[name]
+    if (name==='Queued') {
+      const waiting=exactWaiting ?? totals.Queued
+      const merging=work.sources[0]?.activity.mergeQueueDepth
+      const lowerBound=waiting+(merging ?? 0)
+      const value=!visible ? '\u2014' : exactWaiting!==undefined && merging!==undefined ? String(lowerBound) :
+        lowerBound ? lowerBound+'+' : '\u2014'
+      const pending=exactWaiting!==undefined ? String(waiting) : waiting ? waiting+'+' : '\u2014'
+      return <Box key={name} gap="xs" minWidth={0}>
+        <Text size="xs" muted>{name}</Text><Heading>{value}</Heading>
+        <Text size="xs" muted>{pending+' waiting \u00b7 '+(merging ?? '\u2014')+' in merge queue'}</Text>
+      </Box>
+    }
     const value=!visible ? '—' : partial ? count ? count+'+' : '—' : String(count)
     return <Box key={name} gap="xs" minWidth={0}>
       <Text size="xs" muted>{name}</Text><Heading>{value}</Heading>
@@ -1035,6 +1047,15 @@ function completeRows(data:DashboardSnapshot,shared:OverviewProject|undefined,at
     return shared.sources.tasks==='current' && !read(overviewError)
   return !!data.totals && !data.omittedTasks
 }
+function exactWaitingIssues(data:DashboardSnapshot,shared:OverviewProject|undefined,at:number) {
+  if (shared && newerOverview(data,at)) {
+    if (shared.waitingIssues!==undefined) return shared.waitingIssues
+    if (shared.observationOnly && !data.onboarded) return 0
+    if (shared.sources.tasks==='current') return shared.tasks.filter(task=>task.stage==='queue').length
+    if (!shared.observationOnly) return undefined
+  }
+  return data.waitingIssues ?? data.totals?.queued ?? (data.onboarded ? undefined : 0)
+}
 function observedTeam(data:DashboardSnapshot,shared:OverviewProject|undefined,at:number,localRows=data.presence?.rows ?? []) {
   const ledger=shared && shared.sources.claims!=='unavailable' && at>(data.ledger?.observedAt ?? 0)
     ? {claims:shared.claims,status:shared.sources.claims,observedAt:at} : data.ledger
@@ -1238,12 +1259,14 @@ function isMerged(task:DashboardTask) {
 }
 function taskTotals(tasks:DashboardTask[]) {
   const totals={Queued:0,Active:0,Review:0,Merged:0}
+  const waiting=new Set<string>()
   for (const task of tasks) {
     if (isMerged(task)) totals.Merged++
     else if (task.stage==='active') totals.Active++
     else if (task.stage==='review') totals.Review++
-    else if (task.stage==='queue') totals.Queued++
+    else if (task.stage==='queue') waiting.add(task.issue)
   }
+  totals.Queued=waiting.size
   return totals
 }
 function policySummary(values:(string|undefined)[],partial:boolean) {
@@ -1287,7 +1310,7 @@ function aggregateDashboard(all:ProjectInventory|null,coordinator:DashboardSnaps
     const {ledger,stations}=observedTeam(coordinator,shared,at)
     const current:OverviewProject={projectId:coordinator.repositoryId,repository:repo,localInstallation:coordinator.localInstallation,policy:shared?.policy,
       repositoryActivity:shared?.repositoryActivity,repositoryActivityStatus:shared?.repositoryActivityStatus,
-      tasks:projectTasks(coordinator,shared,at),
+      waitingIssues:exactWaitingIssues(coordinator,shared,at),tasks:projectTasks(coordinator,shared,at),
       claims:ledger?.claims ?? [],stations,
       sources:{tasks:completeRows(coordinator,shared,at)?'current':'partial',
         claims:ledger?.status==='current'?'current':ledger?.observedAt?'partial':'unavailable',
@@ -1380,11 +1403,14 @@ function aggregateDashboard(all:ProjectInventory|null,coordinator:DashboardSnaps
       tasks:observedByRepository.get(key) ?? []})
   }
   const selection=selected && project && eligibleRepository(project)
+  const waitingProject=projects.find(p=>p.projectId===selected)
+  const waiting=waitingProject?.waitingIssues ?? (waitingProject?.observationOnly ? 0 :
+    waitingProject?.sources.tasks==='current' ? waitingProject.tasks.filter(t=>t.stage==='queue').length : undefined)
   const unavailable=projects.filter(p=>p.repositoryActivityStatus==='unavailable' || !p.repositoryActivity && p.repositoryActivityStatus==='partial')
   const work=selection ? selectedWork(project,projects.map(p=>({repository:p.repository,tasks:observedByRepository.get(p.repository.toLowerCase()) ?? []}))) : collectRepositoryWork([...sources.values()],
     unavailable.length?'Activity unavailable for '+unavailable.map(p=>p.repository).join(', '):undefined)
   return <Stack key={selected ?? 'all'} gap="md">
-    {metricStrip(reportedTasks,work,!partial || !!selection && !projects.length,projects.length>0 || !!work.sources.length)}
+    {metricStrip(reportedTasks,work,!partial || !!selection && !projects.length,projects.length>0 || !!work.sources.length,waiting)}
     <Separator/>{teamSection(teamProjects,work,all,selected,coordinator?.status==='Paused' ? coordinator.repositoryId ?? undefined : undefined)}
     <Separator/><Stack key="project-pipeline" gap="sm">{projectPipelineHeading(work)}
     {read(overviewLoading) && !rows.length && !work.sources.length && <Spinner label="Loading task activity"/>}
@@ -1534,7 +1560,7 @@ export default function Panel() {
     {selected && !project && all && <Text muted>The current inventory does not include this project.</Text>}
     {!data && (!tab || !project) && aggregateDashboard(all,current,selected,project)}
     {data && !tab && <Stack key={project!.id} gap="md">
-      {metricStrip(tasks,work,measured || !data.onboarded,true)}
+      {metricStrip(tasks,work,measured || !data.onboarded,true,exactWaitingIssues(data,shared,at))}
       <Separator/>
       {teamSection([rosterProject(data,read(overviewError) ? null : report)],work,all,project!.id,data.status==='Paused'?project!.id:undefined)}
       <Separator/>

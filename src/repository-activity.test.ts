@@ -377,3 +377,31 @@ test('issue cursors resume after the last projected row and never cross an unver
     await assert.rejects(readRepositoryIssuePage({...request,...amend},source(connection)))
   await assert.rejects(readRepositoryIssuePage({...request,after:first.issuePage!.after!},source(connection)),/verify the next issue page/)
 })
+
+test('default-branch merge queue depth is independent of capped history and optional queue permissions',async()=>{
+  const history=page([],true)
+  const readQueue=(fields:Record<string,unknown>,errors?:{path?:string[]}[])=>{
+    let called=false
+    return readRepositoryActivity('team/repo',async args=>{
+      assert.equal(called,false)
+      called=true
+      assert.ok(args[5].includes('mergeQueue { entries(first:1) { totalCount } }'))
+      return JSON.stringify({data:{repository:{...repo,closedIssues:history,...fields}},errors})
+    })
+  }
+  for (const [queue,expected] of [[null,0],[{entries:{totalCount:4}},4],[{entries:{totalCount:-1}},undefined]] as const) {
+    const result=await readQueue({mergeQueue:queue})
+    assert.equal(result.mergeQueueDepth,expected)
+    assert.equal(result.partial,true)
+    assert.equal(result.pulls.length,1)
+  }
+  assert.equal((await readQueue({})).mergeQueueDepth,undefined)
+  assert.equal((await readQueue({mergeQueue:null},[{path:['repository','issues']}])).mergeQueueDepth,0)
+  for (const error of [{path:['repository','mergeQueue','entries']},{}]) {
+    const result=await readQueue({mergeQueue:null},[error])
+    assert.equal(result.mergeQueueDepth,undefined)
+    assert.equal(result.pulls.length,1)
+  }
+  const denied=await readQueue({mergeQueue:null,closedIssues:page([])},[{path:['repository','mergeQueue']}])
+  assert.equal(denied.partial,false)
+})

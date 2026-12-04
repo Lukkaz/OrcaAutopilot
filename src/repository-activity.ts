@@ -15,6 +15,7 @@ export type RepositoryActivity = {
   observedAt: number
   partial: boolean
   issuePage?: IssuePageInfo
+  mergeQueueDepth?: number
   openIssueTotal?: number
   issuePageUnavailable?: true
   unavailableGroups?: ('issues'|'open'|'merged')[]
@@ -58,6 +59,7 @@ const issueQuery = `query ProjectIssuePage($owner:String!, $name:String!, $after
 const query = `query RepositoryActivity($owner:String!, $name:String!) {
   viewer { id } repository(owner:$owner, name:$name) {
     id nameWithOwner defaultBranchRef { name }
+    mergeQueue { entries(first:1) { totalCount } }
     issues(first:${issueLimit}, states:[OPEN], orderBy:{field:UPDATED_AT,direction:DESC}) { ${issueFields} }
     closedIssues:issues(first:${closedLimit}, states:[CLOSED], orderBy:{field:UPDATED_AT,direction:DESC}) {
       nodes { number title updatedAt closedAt stateReason subIssuesSummary { completed total }
@@ -233,10 +235,18 @@ export async function readRepositoryIssuePage(input:IssuePageRequest, gh:GhRunne
 
 function projectActivity(repository:string, reply:Awaited<ReturnType<typeof queryRepository>>, onlyIssues=false):RepositoryActivity {
   const repo=reply.data.repository
-  const responsePartial = Boolean(reply.errors?.length)
+  const errors:{path?:unknown}[]=Array.isArray(reply.errors) ? reply.errors : []
+  const queueError=(error:{path?:unknown})=>Array.isArray(error?.path) &&
+    error.path[0]==='repository' && error.path[1]==='mergeQueue'
+  // A denied optional queue field does not degrade the ordinary issue and PR feeds.
+  const responsePartial = errors.some(error=>!queueError(error))
   const base = repo.defaultBranchRef?.name
   const result: RepositoryActivity = {repository, base: branch(base) ? base : '', observedAt: Date.now(),
     partial: responsePartial || !branch(base), issues: [], pulls: []}
+  if (!onlyIssues && branch(base) && !errors.some(error=>queueError(error) || !Array.isArray(error?.path) || error.path.length<2)) {
+    const count=repo.mergeQueue===null ? 0 : repo.mergeQueue?.entries?.totalCount
+    if (Number.isSafeInteger(count) && count>=0) result.mergeQueueDepth=count
+  }
   for (const group of ['issues','open','merged'] as const) {
     if (!Array.isArray(record(repo[group]).nodes)) (result.unavailableGroups ??= []).push(group)
   }
