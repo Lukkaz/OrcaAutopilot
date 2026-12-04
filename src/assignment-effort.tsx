@@ -1,18 +1,15 @@
 import { Box, Progress, Row, Stack, Text } from 'orca'
 import { relativeEta } from './forecast-display'
+import type {GoalForecastRange} from './pull-goal'
 
 export const assignmentRoles = new Map([['IMPLEMENTING','Implementation'],['REMEDIATING','Remediation'],['REVIEWING','Review']])
 
-export type CompletionWindow = {
-  issueStartedAt:number
-  etaLow:number
-  etaHigh:number
-  samples:number
-  cohort:'green-head'|'similar-intake'
-}
+type MergeWindow = {prOpenedAt:number; etaLow:number; etaHigh:number; samples:number}
 
 export type BranchGoal = {
-  window?:CompletionWindow
+  window?:GoalForecastRange
+  mergeWindow?:MergeWindow
+  pull?:number
   timingHint?:string
   issue?:number
   completedGoal?:true
@@ -30,25 +27,26 @@ export type BranchEvidence = {
   state?:'waiting'|'blocked'|'last-known'|'paused'
 }
 
-function displayWindow(window:CompletionWindow,now:number) {
-  const {issueStartedAt,etaLow,etaHigh,samples,cohort}=window
-  if (![issueStartedAt,etaLow,etaHigh,samples].every(Number.isSafeInteger) || samples<3 ||
-      (cohort!=='green-head' && cohort!=='similar-intake') || issueStartedAt<=0 || issueStartedAt>=now ||
-      etaLow<=issueStartedAt || etaHigh<etaLow || etaHigh<=now || etaHigh-now>7*86400_000) return
+function displayWindow(window:{etaLow:number;etaHigh:number;samples:number},start:number,now:number) {
+  const {etaLow,etaHigh,samples}=window
+  if (![start,etaLow,etaHigh,samples].every(Number.isSafeInteger) || samples<3 || start<=0 || start>=now ||
+      etaLow<=start || etaHigh<etaLow || etaHigh<=now || etaHigh-now>7*86400_000) return
   const minutes=(at:number)=>Math.max(0,Math.ceil((at-now)/60_000))
   const low=minutes(etaLow), high=minutes(etaHigh)
-  const percent=(at:number)=>Math.max(1,Math.min(99,Math.round(100*(at-now)/(at-issueStartedAt))))
+  const percent=(at:number)=>Math.max(1,Math.min(99,Math.round(100*(at-now)/(at-start))))
   const first=percent(etaLow), last=percent(etaHigh)
   const duration=(n:number)=>n<120 ? n+' min' : n<2880 ? Math.round(n/60)+' hr' : Math.round(n/1440)+' days'
   const time=low===0 ? 'up to '+duration(high) : low===high || duration(low)===duration(high) ? duration(high) :
     high<120 ? low+'–'+high+' min' : duration(low)+'–'+duration(high)
-  return {percentage:first===last ? last+'%' : first+'–'+last+'%',upper:last,timing:'ETA '+time+' left',
-    basis:cohort==='green-head' ? 'if this checked commit merges' : 'based on similar issue histories'}
+  return {percentage:first===last ? last+'%' : first+'–'+last+'%',upper:last,time:time+' left'}
 }
 
 export function compactEffort(detail:string, wrapDetail=false, {goal,state}:BranchEvidence={}) {
   const now=Date.now()
-  const window=goal?.window && !state && !goal.closed ? displayWindow(goal.window,now) : undefined
+  const issueWindow=goal?.issue && !state && !goal.closed ? goal.window : undefined
+  const prWindow=goal?.pull && !goal.issue && !state ? goal.mergeWindow : undefined
+  const window=issueWindow ? displayWindow(issueWindow,issueWindow.issueStartedAt,now) :
+    prWindow ? displayWindow(prWindow,prWindow.prOpenedAt,now) : undefined
   const counts=goal?.checklist
   // Closing every child leaves parent acceptance outstanding until GitHub confirms completion.
   let remaining=state ? undefined : goal?.forecastRemaining
@@ -59,7 +57,8 @@ export function compactEffort(detail:string, wrapDetail=false, {goal,state}:Bran
   }
   const paused={blocked:'Blocked',waiting:'Waiting',paused:'Paused','last-known':'Last reported'}
   const timing=goal?.completedGoal ? 'Complete' : goal?.closed ? 'Closed' :
-    state ? paused[state]+' · ETA paused' : goal?.eta ? relativeEta(goal.eta,now) : window?.timing ?? goal?.timingHint ?? 'ETA unavailable'
+    state ? paused[state]+' · ETA paused' : goal?.eta ? relativeEta(goal.eta,now) :
+    window ? (prWindow ? 'PR merge ETA ' : 'ETA ')+window.time : goal?.timingHint ?? 'ETA unavailable'
   const useRange=window && remaining===undefined
   const percentage=remaining!==undefined ? remaining+'%' : useRange ? window.percentage : undefined
   const label=goal?.issue && ('#'+goal.issue+' whole issue, '+remaining+'% remaining'+
@@ -72,9 +71,10 @@ export function compactEffort(detail:string, wrapDetail=false, {goal,state}:Bran
       {percentage && <Box shrink={false}><Text size="xs" muted>{percentage}</Text></Box>}
     </Row>
     {remaining!==undefined && label && <Progress label={label} labelHidden value={remaining}/>}
-    {useRange && <Progress label={'Issue #'+goal?.issue+', estimated '+window.percentage+' of total time remaining, '+window.basis+
-      '. Bar shows the upper end of the observed range from '+goal?.window?.samples+' completed issues.'} labelHidden value={window.upper}/>}
-    {useRange && goal?.window?.cohort==='green-head' && <Text size="xs" muted>Assumes this commit merges</Text>}
+    {useRange && <Progress label={(prWindow ? 'PR #'+goal?.pull+' time to merge' : 'Issue #'+goal?.issue+' time to closure')+
+      ', estimated '+window.percentage+' remaining. Bar shows the upper end of the observed range from '+
+      (prWindow ? prWindow.samples+' merged PRs.' : issueWindow?.samples+' completed issues.')} labelHidden value={window.upper}/>}
     <Text size="xs" muted>{timing}</Text>
+    {useRange && issueWindow?.cohort==='green-head' && <Text size="xs" muted>If this commit merges</Text>}
   </Stack>
 }

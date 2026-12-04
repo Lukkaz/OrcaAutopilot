@@ -52,7 +52,8 @@ function samePayload(previous:unknown, next:unknown):boolean {
 function eligibleRepository(p:Project | undefined) { return !!p && p.local && !p.hidden && p.kind==='git' }
 function hasGoalEvidence(activity:RepositoryActivity) {
   return !!activity.closedIssues?.length || activity.issues.some(issue=>issue.subIssues || issue.goalEta) ||
-    !!activity.branchEvidence?.issues.length || !!activity.branchEvidence?.pulls.some(p=>p.branchIssue) || activity.pulls.some(p=>p.branchIssue)
+    !!activity.branchEvidence?.issues.length || !!activity.branchEvidence?.pulls.length ||
+    activity.pulls.some(p=>!p.merged && (p.branchIssue || p.headRefName))
 }
 function goalEvidenceFresh(activity:RepositoryActivity,now:number) {
   return activity.observedAt<=now && now-activity.observedAt<branchFreshFor
@@ -227,14 +228,15 @@ function freshnessChanged(from:number, now:number) {
           minuteChanged(issue.goalEta)) changed.add(issue.number)
     }
     for (const pr of [...activity.pulls,...(activity.branchEvidence?.pulls ?? [])]) {
-      if (pr.merged || !pr.branchIssue || !pr.headRefName || pr.headRepository!==repository) continue
-      if (expiry || minuteChanged(pr.goalForecast?.eta) || minuteChanged(pr.goalForecastRange?.etaLow) ||
-          minuteChanged(pr.goalForecastRange?.etaHigh) || changed.has(pr.branchIssue)) changedHeads.set(pr.headRefName,pr.branchIssue)
+      if (pr.merged || !pr.headRefName || pr.headRepository!==repository) continue
+      const window=pr.goalForecastRange ?? pr.prMergeForecast
+      if (expiry || minuteChanged(pr.goalForecast?.eta) || minuteChanged(window?.etaLow) ||
+          minuteChanged(window?.etaHigh) || pr.branchIssue && changed.has(pr.branchIssue)) changedHeads.set(pr.headRefName,pr.branchIssue ?? 0)
     }
     if (!changed.size && !changedHeads.size) return false
     function headChanged(branch:string,issue?:number) {
       const goal=changedHeads.get(branch)
-      return goal!==undefined && (!issue || issue===goal)
+      return goal!==undefined && (!issue || issue===goal || expiry && goal===0)
     }
     for (const session of read(inventory)?.nativeSessions ?? []) {
       if (!session.local || !session.branch || session.state==='done' || selected && selected!==session.projectId) continue

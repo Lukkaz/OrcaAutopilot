@@ -73,8 +73,15 @@ function issueProgress(project:Project|undefined, issue:number|undefined, now:nu
     matches.length ? 'Open PRs '+matches.map(p=>'#'+p.number).join(', ') : undefined
   issue ??= pr?.branchIssue
   if (!issue) {
-    if (matches.length===1 && matches[0].goalLinkMissing) return {stage,timingHint:'Link the PR to its closing issue for an ETA.'}
-    return stage ? {stage} : undefined
+    if (matches.length===1 && matches[0].goalLinkMissing) {
+      const observed=matches[0]
+      return {stage,pull:observed.number,mergeWindow:observed.prMergeForecast,timingHint:observed.base!==activity.base ?
+        'PR merge timing depends on the base branch.' : 'PR merge ETA needs more comparable history.'}
+    }
+    if (stage) return {stage}
+    if (branch && activity.openPullTotal!==undefined && pulls.filter(p=>!p.merged).length===activity.openPullTotal)
+      return {timingHint:'Link this worktree to an issue for a completion ETA.'}
+    return
   }
   const row=activity.issues.find(item=>item.number===issue) ?? activity.branchEvidence?.issues.find(item=>item.number===issue)
   const closed=activity.closedIssues?.find(item=>item.number===issue)
@@ -82,7 +89,7 @@ function issueProgress(project:Project|undefined, issue:number|undefined, now:nu
   const counts=row?.subIssues ?? pr?.goalChecklist
   const checklist=counts && Number.isSafeInteger(counts.total) && Number.isSafeInteger(counts.completed) &&
     counts.total>0 && counts.completed>=0 && counts.completed<=counts.total ? counts : undefined
-  if (!stage && !checklist) return
+  if (!stage && !checklist) return row ? {issue,timingHint:'Issue #'+issue+' has no measured completion estimate.'} : undefined
   const task=project.tasks.find(t=>t.issue==='#'+issue)
   const gated=(checklist && checklist.completed===checklist.total) || task && (project.policy?.mode!=='automatic' ||
     !assignmentRoles.has(task.state) || task.effortState || task.dependencies.length>0)
@@ -195,7 +202,7 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
     const issue=session.linkedIssue
     const goal=!issue || issue.repository.toLowerCase()===project?.repository.toLowerCase() ?
       issueProgress(project,issue?.number,now,session.branch) : undefined
-    if (session.state!=='working' && !(projectId && goal)) continue
+    if (session.state!=='working' && !(projectId && (goal?.issue || goal?.stage))) continue
     if (session.terminalId && linked.has(sessionKey(session.projectId,session.workspaceId,session.terminalId))) continue
     rows.push({station:'local',branch:session.branch,projectId:session.projectId,project:projectNames.get(session.projectId) ||
       project?.repository || 'Unknown project',provider:session.provider,claimed:false,sessionKey:JSON.stringify([session.workspaceId,session.terminalId]),
@@ -213,7 +220,7 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
       const at=report.at ?? station.observedAt
       if (at===undefined || at>now || now-at>=branchFreshFor) continue
       const goal=issueProgress(project,report.issue,now,report.branch)
-      if (report.state && !(projectId && goal)) continue
+      if (report.state && !(projectId && (goal?.issue || goal?.stage))) continue
       const key=reportKey(station.key,project.repository,report.branch,report.provider)
       if (reported.has(key)) continue
       reported.add(key)
@@ -247,7 +254,7 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
     {pagedSection(page,pages,changePage,branches.slice(start,start+branchesPerPage).map((members,i)=>{
       const row=members[0]
       const unmanaged=new Map<string,Map<string,number>>()
-      const individual=(m:BranchRow)=>!!(m.task || m.evidence?.goal || m.evidence?.state)
+      const individual=(m:BranchRow)=>!!(m.task || m.evidence?.goal?.issue || m.evidence?.goal?.stage || m.evidence?.state)
       for (const member of members) if (!individual(member)) {
         const providers=unmanaged.get(member.station) ?? new Map<string,number>()
         const name=providerName(member.provider) || 'Unknown agent'
@@ -271,7 +278,8 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
       })}
       {[...unmanaged].map(([station,providers])=><Box key={station}>{compactEffort([projectId===undefined && row.project,
         [...providers].map(([name,count])=>count===1?name:name+' ×'+count).join(', '),
-        projectId!==undefined && stationByKey.get(station)?.title].filter(Boolean).join(' · '),projectId!==undefined)}</Box>)}
+        projectId!==undefined && stationByKey.get(station)?.title].filter(Boolean).join(' · '),projectId!==undefined,
+        members.find(member=>member.station===station && !individual(member))?.evidence)}</Box>)}
     </Box>}),{height:212,gap:'xs'})}
     {branches.length===0 && <Text muted size="sm">{projectId===undefined ? 'No active branches reported.' : locallyIdle ?
       'No local agents are working on a branch in '+selectedName+'.' : 'No active branches reported for '+selectedName+'.'}</Text>}

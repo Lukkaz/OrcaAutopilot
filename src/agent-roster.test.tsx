@@ -416,6 +416,53 @@ test('All uses the canonical origin activity window for a session on a second ch
   try { assert.equal(v.find({type:'Progress'})?.props.value,25) } finally { await v.unmount() }
 })
 
+test('both rosters retain compact branch goals and show the observed whole-issue interval only while it is current',async()=>{
+  const now=Date.now(), minute=60_000
+  const pr={number:50,head:'a'.repeat(40),headRefName:'delivery',headRepository:'studio/atlas',branchIssue:9,base:'main',
+    draft:false,merged:false,review:'APPROVED',checks:'SUCCESS',issues:[9],goalEligible:true as const,
+    goalForecastRange:{issueStartedAt:now-60*minute,etaLow:now+15*minute,etaHigh:now+60*minute,samples:6,censored:0,cohort:'green-head' as const}}
+  const p=project('atlas',[],[],{repositoryActivity:{...activity([]),partial:true,branchEvidence:{issues:[],pulls:[pr]}}})
+  const run=session('atlas','w',{branch:'delivery'})
+  for (const v of [await compact([p],[run]),await selectedBranches([p],[run])]) {
+    try {
+      assert.ok(v.find({text:'20–50%'}))
+      assert.equal(v.find({type:'Progress',label:/6 completed issues/})?.props.value,50)
+      assert.ok(v.find({text:'ETA 15–60 min left'}))
+    } finally {await v.unmount()}
+  }
+  const stale=await selectedBranches([{...p,repositoryActivity:{...p.repositoryActivity!,observedAt:now-13*minute}}],[run])
+  try {assert.equal(stale.find({type:'Progress'}),null)} finally {await stale.unmount()}
+  const waiting=await selectedBranches([p],[{...run,state:'waiting'}])
+  try {
+    assert.equal(waiting.find({type:'Progress'}),null)
+    assert.ok(waiting.find({text:'Waiting · ETA paused'}))
+  } finally {await waiting.unmount()}
+  const checklist={...pr,goalForecastRange:undefined,goalChecklist:{completed:1,total:4}}
+  const counted=await compact([{...p,repositoryActivity:{...activity([]),branchEvidence:{pulls:[checklist],issues:[]}}}],[run])
+  try {assert.equal(counted.find({type:'Progress'})?.props.value,75)} finally {await counted.unmount()}
+})
+
+test('an exact PR without a closing issue has its own merge clock and never supplies the ETA for a linked issue',async()=>{
+  const now=Date.now(), minute=60_000
+  const pr={number:51,head:'b'.repeat(40),headRefName:'release/fix',headRepository:'studio/atlas',base:'main',
+    title:'Fix',url:'',author:'pat',draft:false,merged:false,review:'NONE',checks:'PENDING',issues:[] as number[],
+    goalLinkMissing:true as const,prMergeForecast:{prOpenedAt:now-60*minute,etaLow:now+15*minute,etaHigh:now+60*minute,samples:5}}
+  const p=project('atlas',[],[],{repositoryActivity:{...activity([9],1,4),pulls:[pr]}})
+  const run=session('atlas','w',{branch:'release/fix'})
+  for (const v of [await compact([p],[run]),await selectedBranches([p],[run])]) {
+    try {
+      assert.ok(v.find({text:'PR merge ETA 15–60 min left'}))
+      assert.ok(v.find({text:'20–50%'}))
+      assert.equal(v.find({type:'Progress',label:/PR #51 time to merge/})?.props.value,50)
+    } finally {await v.unmount()}
+  }
+  const linked=await selectedBranches([p],[{...run,linkedIssue:{repository:p.repository,number:9}}])
+  try {
+    assert.ok(linked.find({text:'75%'}))
+    assert.equal(linked.find({text:/PR merge ETA/}),null)
+  } finally {await linked.unmount()}
+})
+
 test('both views identify exact draft PR stages for unlinked native and shared branches',async()=>{
   const now=Date.now()
   const prs=[212,206,205].map((number,i)=>({

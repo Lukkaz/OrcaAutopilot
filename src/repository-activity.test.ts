@@ -141,6 +141,23 @@ test('only an unambiguous same-repository open head can identify a branch issue'
   }
 })
 
+test('the repository scan projects a pending unlinked PR merge estimate and drops it when a closing issue appears',async()=>{
+  const now=Date.now(), minute=60_000, at=(minutesAgo:number)=>new Date(now-minutesAgo*minute).toISOString()
+  const ref={nameWithOwner:'team/repo'}, noIssue={nodes:[],totalCount:0}
+  const current={...pull,repository:ref,baseRefName:'main',headRefName:'topic',headRepository:ref,state:'OPEN',
+    isCrossRepository:false,goalIssue:noIssue,closingIssuesReferences:page([]),createdAt:at(10),updatedAt:at(0),
+    isDraft:false,mergeable:'MERGEABLE',mergeStateStatus:'UNSTABLE',reviewDecision:null,
+    commits:commit(head,[{__typename:'CheckRun',status:'IN_PROGRESS',conclusion:null}],false,'PENDING')}
+  const history=[30,60,90,120].map((duration,index)=>({number:100+index,repository:ref,baseRefName:'main',state:'MERGED',
+    isCrossRepository:false,goalIssue:noIssue,createdAt:at(1440),mergedAt:at(1440-duration)}))
+  const observed=await read({goalHistory:{nodes:history},open:page([current])})
+  assert.equal(observed.pulls[0].goalLinkMissing,true)
+  assert.equal(observed.pulls[0].prMergeForecast?.samples,4)
+  assert.equal(observed.pulls[0].goalForecast,undefined)
+  const linked=await read({goalHistory:{nodes:history},open:page([{...current,closingIssuesReferences:page([{number:7,repository:ref}])}])})
+  assert.equal(linked.pulls[0].prMergeForecast,undefined)
+})
+
 test('a sole closing parent outside the issue page supplies its verified checklist',async()=>{
   const source={nameWithOwner:'team/repo'}
   const parent={state:'OPEN',number:83,repository:source,subIssuesSummary:{completed:3,total:5}}

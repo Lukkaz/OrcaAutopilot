@@ -1,5 +1,6 @@
 import { goalHistoryLimit, pullGoalFields, pullGoalModel, type GoalForecastRange, type GoalHistoryEvidence } from './pull-goal.ts'
 import { sourceTime } from './activity-time.ts'
+import { estimatePullMerge } from './pr-merge-forecast.ts'
 import { Buffer } from 'node:buffer'
 import type { GhRunner } from './github'
 import { activityQuery } from './policy.ts'
@@ -12,7 +13,7 @@ export type MergedPageResult = {repository:string; pulls:RepositoryActivity['pul
 
 export type BranchPull = Pick<RepositoryActivity['pulls'][number],
   'number'|'head'|'base'|'draft'|'merged'|'review'|'checks'|'issues'|'headRefName'|'headRepository'|
-  'branchIssue'|'goalEligible'|'goalForecast'|'goalForecastRange'|'goalChecklist'|'goalLinkMissing'|'baseStatus'>
+  'branchIssue'|'goalEligible'|'goalForecast'|'goalForecastRange'|'goalChecklist'|'goalLinkMissing'|'prMergeForecast'|'baseStatus'>
 export type BranchIssue = Pick<RepositoryActivity['issues'][number], 'number'|'subIssues'|'goalEta'>
 export type RepositoryActivity = {
   /** Roster evidence for rows outside the overview's recent activity window. */
@@ -49,6 +50,7 @@ export type RepositoryActivity = {
     branchIssue?:number
     goalChecklist?:{completed:number; total:number}
     goalLinkMissing?:true
+    prMergeForecast?:{prOpenedAt:number;etaLow:number;etaHigh:number;samples:number}
     goalEligible?:true
     goalForecast?:{percentComplete:number;eta:number;samples:number;etaLow?:number;etaHigh?:number}
     goalForecastRange?:GoalForecastRange
@@ -590,8 +592,13 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
       pr.headRepository=repository
       pr.headRefName=name
       const references=record(raw.closingIssuesReferences)
-      if (completeHeads && matches.length===1 && completePage(references,detailLimit) && (references.nodes as Node[]).length===0)
+      if (completeHeads && matches.length===1 && completePage(references,detailLimit) && (references.nodes as Node[]).length===0) {
         pr.goalLinkMissing=true
+        if (!pr.baseStatus && pr.review!=='CHANGES_REQUESTED' && verifiedGoalChecks.has(raw) && Array.isArray(mergedHistory)) {
+          const estimate=estimatePullMerge(raw,mergedHistory,rawOpen,repository,result.observedAt)
+          if (estimate) pr.prMergeForecast=estimate
+        }
+      }
       if (!completeHeads || matches.length!==1 || !completePage(references,detailLimit) ||
           (references.nodes as Node[]).length!==1 || pr.issues.length!==1) continue
       pr.branchIssue=pr.issues[0]
