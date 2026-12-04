@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.12
+
+- **All** shows workstations with agents active on a branch. Each branch shows its project, agent and remaining-work estimate. Until a fresh estimate arrives, the row reads **Estimating…**.
+- The live pipeline combines issues and PRs across visible local GitHub projects, ordered by the latest change to each item. Select a row for the full title and links.
+- Removed the automatic readiness and permission checklist from the project sidebar. **Inspect studio readiness** remains available on demand.
+
 ## 0.1.11
 
 - The team dashboard puts each workstation’s current agent, issue and remaining-effort estimate above the live task pipeline. Missing, stale and paused estimates have distinct states.

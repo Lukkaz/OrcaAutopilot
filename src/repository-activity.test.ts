@@ -4,19 +4,20 @@ import { readRepositoryActivity } from './repository-activity'
 
 const head = 'a'.repeat(40)
 const page = (nodes: unknown[], hasNextPage = false) => ({nodes, pageInfo: {hasNextPage}})
-const issue = {number: 7, title: '<b>[run](bad)</b>', assignees: page([{login: 'alice'}]), labels: page([{name: 'ai:ready'}])}
+const updatedAt = "2025-10-01T10:11:12Z"
+const issue = {updatedAt, number: 7, title: '<b>[run](bad)</b>', assignees: page([{login: 'alice'}]), labels: page([{name: 'ai:ready'}])}
 const successful = {__typename: 'CheckRun', status: 'COMPLETED', conclusion: 'SUCCESS'}
 const commit = (oid = head, contexts: unknown[] = [successful], more = false, state = 'SUCCESS') =>
   ({nodes: [{commit: {oid, statusCheckRollup: {state, contexts: {...page(contexts, more), totalCount: contexts.length}}}}]})
 const pull = {
-  number: 12, title: 'Manual contribution', author: {login: 'bob'}, headRefOid: head,
+  updatedAt, number: 12, title: 'Manual contribution', author: {login: 'bob'}, headRefOid: head,
   baseRefName: 'release', isDraft: true, mergedAt: null, reviewDecision: 'REVIEW_REQUIRED',
   commits: commit(), latestReviews: page([]), latestOpinionatedReviews: page([]), files: page([]), closingIssuesReferences: page([
     {number: 7, repository: {nameWithOwner: 'Team/Repo'}},
     {number: 8, repository: {nameWithOwner: 'Else/Repo'}}
   ])
 }
-const repo = {nameWithOwner: 'Team/Repo', defaultBranchRef: {name: 'main'}, issues: page([issue]), open: page([pull]), merged: page([])}
+const repo = {nameWithOwner: 'Team/Repo', defaultBranchRef: {name: 'main'}, issues: page([issue]), closedIssues: page([]), closedPulls: page([]), open: page([pull]), merged: page([])}
 const read = (fields: Record<string, unknown>) => readRepositoryActivity('team/repo', async () =>
   JSON.stringify({data: {repository: {...repo, ...fields}}}))
 
@@ -36,9 +37,9 @@ test('uses one host-pinned read with independent PR feeds and literal observatio
   assert.equal(activity.repository, 'team/repo')
   assert.equal(activity.partial, false)
   assert.equal(activity.base, 'main')
-  assert.deepEqual(activity.issues, [{number: 7, title: issue.title, assignees: ['alice'], labels: ['ai:ready'], url: 'https://github.com/team/repo/issues/7'}])
+  assert.deepEqual(activity.issues, [{updatedAt:Date.parse(updatedAt), number: 7, title: issue.title, assignees: ['alice'], labels: ['ai:ready'], url: 'https://github.com/team/repo/issues/7'}])
   assert.equal(activity.pulls.length, 2)
-  assert.deepEqual(activity.pulls[0], {number: 12, title: pull.title, author: 'bob', head, base: 'release', draft: true, merged: false,
+  assert.deepEqual(activity.pulls[0], {updatedAt:Date.parse(updatedAt), number: 12, title: pull.title, author: 'bob', head, base: 'release', draft: true, merged: false,
     review: 'REVIEW_REQUIRED', checks: 'SUCCESS', issues: [7], url: 'https://github.com/team/repo/pull/12', overlaps: [], pathsPartial: false})
   assert.equal(activity.pulls[1].merged, true)
   assert.equal(activity.pulls[1].base, 'release')
@@ -163,4 +164,16 @@ test('UTF-8 projection budget leaves room for open and merged PRs when issue dat
   assert.ok(activity.partial && activity.issues.length > 0 && activity.issues.length < 40)
   assert.ok(Buffer.byteLength(JSON.stringify(activity)) < 96 * 1024)
   assert.equal(activity.pulls.length, 2)
+})
+
+test('recent closed activity keeps source timestamps and is separate from open work',async()=>{
+  const recent=new Date(Date.now()-10000).toISOString()
+  const activity=await read({closedIssues:page([{...issue,number:15,updatedAt:recent},{...issue,number:16,updatedAt:'2002-01-01T00:00:00Z'}]),
+    closedPulls:page([{...pull,number:21,updatedAt:recent}]),issues:page([{...issue,updatedAt:'not an instant'}])})
+  assert.deepEqual(activity.closedIssues?.map(i=>[i.number,i.updatedAt]),[[15,Date.parse(recent)]])
+  assert.deepEqual(activity.closedPulls?.map(p=>[p.number,p.updatedAt,p.merged]),[[21,Date.parse(recent),false]])
+  assert.equal(activity.issues.length,1)
+  assert.equal(activity.issues[0].updatedAt,undefined)
+  assert.equal(Object.hasOwn(activity.issues[0],'updatedAt'),false)
+  assert.deepEqual(activity.pulls.map(p=>p.number),[12])
 })

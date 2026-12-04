@@ -125,3 +125,15 @@ test('peer role and progress require the same live generation, heartbeat and PR 
     assert.equal(row.effort,undefined)
   }
 })
+
+test('managed activity uses verified issue, claim and pull evidence across lease renewals',()=>{
+  const updatedIssue={...issue,updatedAt:'2025-01-01T00:00:00Z'}
+  const updatedPull={...pull,updatedAt:'2025-01-02T00:00:00Z'}
+  const owner={...claim,claimedAt:8000}
+  assert.equal(projectIssue('team/repo',claim,issue).activityAt,undefined)
+  assert.equal(projectIssue('team/repo',owner,issue).activityAt,8000)
+  for (const heartbeatAt of [9000,12000]) {
+    assert.equal(projectIssue('team/repo',{...owner,heartbeatAt},updatedIssue,updatedPull).activityAt,Date.parse(updatedPull.updatedAt))
+    assert.equal(projectIssue('team/repo',owner,updatedIssue,{...updatedPull,isCrossRepository:true}).activityAt,Date.parse(updatedIssue.updatedAt))
+  }
+})

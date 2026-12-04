@@ -1,11 +1,12 @@
+import { latestTime, sourceTime } from './activity-time'
 import type { GhRunner } from './github'
 import type { DashboardTask, TaskStage } from './protocol'
 import { display, readLedger, type ProgressClaim } from './worker-observability'
 import { parseSharedStage, type SharedStage } from './shared-stage'
 
-type Issue = { number:number; title:string }
+type Issue = { updatedAt?:string; number:number; title:string }
 type Pull = {
-  number:number; headRefName:string; headRefOid:string; isCrossRepository:boolean
+  updatedAt?:string; number:number; headRefName:string; headRefOid:string; isCrossRepository:boolean
   state:string; reviewDecision:string|null; mergeable:string
   commits:{nodes:{commit:{oid:string; statusCheckRollup:{state:string}|null}}[]}
 }
@@ -44,6 +45,7 @@ export function projectIssue(repository:string, claim:ProgressClaim, issue:Issue
   const task:DashboardTask = {
     id:String(issue.number), issue:'#'+issue.number, title:display(issue.title,140), stage:expired?'blocked':'active',
     ...(claim.execution ? {execution:claim.execution} : {}),
+    activityAt:latestTime(sourceTime(issue.updatedAt),claim.claimedAt),
     state:expired?'Lease expired':'Claimed', dependencies:[], retries:0, actions:[],
     validation:'Execution claimed by '+claim.developer,
     activity:['Last claim heartbeat '+new Date(claim.heartbeatAt).toISOString()]
@@ -54,6 +56,7 @@ export function projectIssue(repository:string, claim:ProgressClaim, issue:Issue
     task.validation = 'GitHub could not confirm the pull request recorded for this issue.'
     return observed(task,'PR unverified','blocked')
   }
+  task.activityAt=latestTime(task.activityAt,sourceTime(pr.updatedAt))
   task.pr = 'https://github.com/'+repository+'/pull/'+pr.number
   task.head = pr.headRefOid
   const head = pr.commits?.nodes?.find(node=>node?.commit?.oid===pr.headRefOid)
@@ -85,10 +88,10 @@ export async function readTeamProgress(repository:string, gh:GhRunner) {
   for (let i=0;i<records.length;i+=20) {
     const batch = records.slice(i,i+20)
     // Only validated positive ledger issue/PR numbers are interpolated into the static field selection.
-    const fields = batch.map((c,n)=>'i'+n+':issue(number:'+c.issue+'){number title}'+
+    const fields = batch.map((c,n)=>'i'+n+':issue(number:'+c.issue+'){number title updatedAt}'+
       (c.state==='active' ? ' s'+n+':object(expression:"'+ledger.snapshotHead+':progress/'+c.issue+'.json"){... on Blob{oid byteSize isTruncated text}}'+
         ' e'+n+':object(expression:"'+ledger.snapshotHead+':progress/'+c.issue+'.effort.json"){... on Blob{byteSize isTruncated text}}' : '')+
-      (c.pr ? ' p'+n+':pullRequest(number:'+c.pr+'){number state isCrossRepository headRefName headRefOid reviewDecision mergeable commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}}' : '')).join(' ')
+      (c.pr ? ' p'+n+':pullRequest(number:'+c.pr+'){number updatedAt state isCrossRepository headRefName headRefOid reviewDecision mergeable commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}}' : '')).join(' ')
     const query = 'query($owner:String!,$name:String!){repository(owner:$owner,name:$name){nameWithOwner '+fields+'}}'
     let response
     try {

@@ -1,3 +1,4 @@
+import { sourceTime } from './activity-time.ts'
 import { parseSharedStage, type StageSample } from './shared-stage.ts'
 import { createHash } from 'node:crypto'
 import { Buffer } from 'node:buffer'
@@ -34,6 +35,7 @@ export interface Claim extends ClaimOwner {
   pr?: number
 }
 export interface ReadyIssue {
+  updatedAt?: number
   number: number
   title: string
   url: string
@@ -143,10 +145,10 @@ export class GitHub {
   }
   async readyIssues(label = 'ai:ready'): Promise<ReadyIssue[]> {
     if (!label.trim()) throw new Error('Expected a ready label')
-    const pages = await this.json<(ReadyIssue & {pull_request?: unknown; html_url:string})[][]>(this.api(
+    const pages = await this.json<(ReadyIssue & {pull_request?: unknown; html_url:string; updated_at?:string})[][]>(this.api(
       `repos/${this.repository}/issues?state=open&per_page=100&labels=${encodeURIComponent(label)}`, '--paginate','--slurp'))
     return pages.flat().filter(i => !i.pull_request && i.labels.some(l => l.name === label))
-      .map(i => ({number:i.number, title:i.title, body:i.body ?? '', url:i.html_url, labels:i.labels})).sort((a,b) => a.number-b.number)
+      .map(i => ({number:i.number, title:i.title, body:i.body ?? '', updatedAt:sourceTime(i.updated_at), url:i.html_url, labels:i.labels})).sort((a,b) => a.number-b.number)
   }
   async syncWorkflowLabel(issue: number, repositoryId: string, ready: string, labels: WorkflowLabels,
     stage: keyof WorkflowLabels, authorize: ()=>Promise<void>) {

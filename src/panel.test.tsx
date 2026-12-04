@@ -33,9 +33,10 @@ function ordinary(repository='studio/tools'):RepositoryActivity {
       {number:24,title:'Backlog',url:'',assignees:[],labels:['ready']}]}
 }
 
-test('All and an unonboarded selection show reviewed PRs and deduplicated studio counts without granting task controls',async()=>{
+test('All exposes the unified pipeline directly and project selection opens detailed reviews and counts',async()=>{
   const activity=ordinary()
   activity.pulls[0].baseStatus='conflict'
+  activity.pulls[0].updatedAt=10
   const project:OverviewProject={projectId:local.id,repository:activity.repository,tasks:[],claims:[],stations:[],
     sources:{tasks:'current',claims:'current',stations:'current'},repositoryActivity:activity,repositoryActivityStatus:'current'}
   const view=await mount(panel,{host:mockHost({requests:{
@@ -59,7 +60,10 @@ test('All and an unonboarded selection show reviewed PRs and deduplicated studio
     assert.equal(view.find({text:'No issue activity reported.'}),null)
     assert.equal(view.find({text:'Approve'}),null)
   }
-  await verify()
+  assert.equal(view.find({type:'Grid'}),null)
+  assert.equal(view.find({label:'Other GitHub activity'}),null)
+  assert.equal(view.find({type:'Tabs',label:'Repository work'}),null)
+  assert.ok(view.find({type:'ListItem',text:/Fix Windows cache.*Merge conflict/}))
   await chooseProject(view,'Example')
   await verify()
   await view.select({type:'Tabs',label:'Repository work'},'issues')
@@ -249,7 +253,7 @@ test('remaining effort follows the current assignment across aggregate and selec
   task.agent='codex'
   let dashboard:DashboardSnapshot={...fresh,revision:now,onboarded:true,observedRepository:'team/repo',tasks:[task],
     totals:{queued:0,active:1,review:0,merged:0},
-    ledger:{status:'current',observedAt:now,claims:[{issue:8,developer:'Mira',installation:'peer',execution:'test',
+    ledger:{status:'current',observedAt:now,claims:[{issue:8,developer:'Mira',installation:'peer',execution:'test',branch:'story/search-index',
       heartbeatAt:now,expiresAt:now+60_000}]}}
   const view=await mount(panel,{host:mockHost({requests:{
     'dashboard.get':()=>dashboard,'dashboard.inventory':()=>inventory,
@@ -516,9 +520,11 @@ test('shows reported task actions and worker failures', async () => {
   await view.unmount()
 })
 
-test('sends a supported mode change for the selected project', async () => {
+test('project policies retain supported controls and omit the automatic readiness and permission report', async () => {
   const actions: DashboardAction[] = []
   const data: DashboardSnapshot = { ...fresh, mode: 'assisted', modes: ['observe','assisted','automatic'],
+    readiness:[{label:'Automation',ready:true,detail:'Verbose automation report'},{label:'Issue label',ready:false,detail:'Missing task label'}],
+    permissions:[{label:'terminal:send',granted:false,detail:'Missing terminal grant'}],
     status: 'Idle', onboarded: true, settingsEditable: true }
   const host = mockHost({ requests: {
     'dashboard.inventory':()=>inventory, 'dashboard.overview':()=>({observedAt:1,partial:false,projects:[]}), 'dashboard.get': () => data,
@@ -527,6 +533,12 @@ test('sends a supported mode change for the selected project', async () => {
   const view = await mount(panel, { host })
   await chooseProject(view,'Example')
   await view.toggle({type:'Collapsible',label:'Workflow policies'})
+  assert.equal(view.findAll({type:'Card'}).some(card=>card.props.title==='Readiness and permissions'),false)
+  assert.equal(view.find({text:/Verbose automation report|Missing task label|Missing terminal grant/}),null)
+  assert.equal(view.find({type:'Button',text:'Start'}),null)
+  await view.post('dashboard.changed',{...data,revision:data.revision+1,controls:['start']})
+  assert.ok(view.find({type:'Button',text:'Start'}))
+  assert.equal(view.find({text:/Verbose automation report/}),null)
   await view.select({ label: 'Automation mode' }, 'automatic')
   assert.deepEqual(actions, [{ type: 'setMode', mode: 'automatic' }])
   await view.unmount()
@@ -734,10 +746,10 @@ test('All remains selectable during a project switch and hides late coordinator 
 test('All and selected views show active native work once with no completed sessions or duplicate navigation',async()=>{
   const dashboardTask={id:'1',issue:'#1',title:'Review update',state:'REVIEWING',stage:'review' as const,
     workspace:'linked',validation:'Checks complete',pr:'https://github.com/team/repo/pull/3',activity:[],retries:0,actions:[],dependencies:[]}
-  const session={projectId:'one',workspaceId:'other',workspaceName:'feature',provider:'codex',state:'working' as const,
+  const session={projectId:'one',workspaceId:'other',workspaceName:'feature',branch:'feat/docs',provider:'codex',state:'working' as const,
     local:true,terminalId:'terminal',title:'Edit documentation'}
   const view=await mount(panel,{host:mockHost({requests:{
-    'dashboard.inventory':()=>({...inventory,nativeSessions:[session,{...session,workspaceId:'linked',terminalId:'independent',title:'Separate local session'},
+    'dashboard.inventory':()=>({...inventory,nativeSessions:[session,{...session,workspaceId:'linked',branch:'feat/guide',terminalId:'independent',title:'Separate local session'},
       {...session,workspaceId:'finished',terminalId:'closed',state:'done',title:'Completed local session'}]}),
     'dashboard.get':()=>({...fresh,repositoryId:null}),
     'dashboard.overview':()=>({observedAt:1,partial:false,projects:[{projectId:'one',repository:'team/repo',
@@ -754,14 +766,12 @@ test('All and selected views show active native work once with no completed sess
     assert.equal(view.find({text:'Project directory'}),null)
   }
   assert.ok(view.find({text:'Review update'}))
-  verifyActiveWork()
-  assert.ok(view.find({text:'Protected default branch'}))
-  assert.ok(view.find({text:'Enabled'}))
-  assert.ok(view.find({text:'Supervised'}))
-  assert.ok(view.find({text:'Pat'}))
-  await view.press({label:'Inspect Autopilot \u00b7 team/repo #1 \u00b7 Pat'})
-  assert.ok(view.find({text:'Checks complete'}))
-  assert.ok(view.find({text:'Open pull request'}))
+  assert.ok(view.find({text:/feat\/docs/}))
+  assert.ok(view.find({text:/feat\/guide/}))
+  assert.equal(view.find({text:'Protected default branch'}),null)
+  assert.equal(view.find({text:'Pat'}),null)
+  await view.press({type:'ListItem',text:/Review update/})
+  assert.ok(view.find({text:'Open issue'}))
   assert.ok(view.find({text:'Open project'}))
   const live:DashboardSnapshot={...fresh,onboarded:true,revision:3,issueRepository:{projectId:'one',fullName:'team/repo',nodeId:'node'},
     tasks:[{...dashboardTask,title:'Live reviewer handoff',state:'AWAITING_APPROVAL'}]}

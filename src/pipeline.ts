@@ -43,6 +43,7 @@ export interface ReviewFinding {severity: 'blocker' | 'major' | 'minor' | 'info'
 export type Phase = 'queued' | 'implement' | 'working' | 'pull' | 'review' | 'reviewing' |
   'checks' | 'approval' | 'merge' | 'remediate' | 'cleanup' | 'complete' | 'blocked' | 'cancelled'
 export interface PipelineTask extends PipelineIssue {
+  activityAt?: number
   effort?: EffortEstimate
   phase: Phase
   failure?: boolean
@@ -154,6 +155,7 @@ function validate(config: PipelineConfig, issues: PipelineIssue[]) {
 
 function transition(t: PipelineTask, phase: Phase, reason?: string) {
   if (t.phase !== phase || !['working','reviewing'].includes(phase)) delete t.effort
+  t.activityAt=Date.now()
   t.phase = phase
   t.reason = reason
   observe(t,workflowState(t))
@@ -217,7 +219,7 @@ export class PipelineController {
       const previous = await this.store.load()
       if (previous && previous.status !== 'complete') throw new Error('An unfinished run already exists')
       const tasks: PipelineTask[] = issues.map(issue => ({...issue,...metadata(issue.body ?? '')})).sort(taskOrder)
-        .map(issue => ({...issue, branch: issueBranch(config,issue), phase: 'queued', attempts: 0, activity: ['queued'], terminals: []}))
+        .map(issue => ({...issue, branch: issueBranch(config,issue), phase: 'queued', activityAt:this.clock.now(), attempts: 0, activity: ['queued'], terminals: []}))
       const run: PipelineRun = {config, status: 'running', tasks}
       await this.store.save(run)
       return run
@@ -239,9 +241,13 @@ export class PipelineController {
       const t = run.tasks.find(t => t.number === number)
       if (!t || t.pending) throw new Error('Task needs reconciliation')
       if (action === 'approve' && t.phase === 'approval' && !t.submittedHead && t.head === t.approvedHead) transition(t, 'merge')
-      else if (action === 'pause' && !settled(t.phase)) t.paused = true
-      else if (action === 'resume' && t.paused) t.paused = false
-      else if (action === 'cancel' && t.phase === 'queued' && !t.workspace) transition(t, 'cancelled')
+      else if (action === 'pause' && !settled(t.phase)) {
+        if (!t.paused) t.activityAt=this.clock.now()
+        t.paused=true
+      } else if (action === 'resume' && t.paused) {
+        t.activityAt=this.clock.now()
+        t.paused=false
+      } else if (action === 'cancel' && t.phase === 'queued' && !t.workspace) transition(t, 'cancelled')
       else if (action === 'retry' && t.phase === 'blocked' && t.retryPhase) {
         transition(t, t.retryPhase)
         delete t.retryPhase

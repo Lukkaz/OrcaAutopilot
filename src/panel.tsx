@@ -6,7 +6,8 @@ import type { Overview, OverviewProject, ProjectInventory, IssuePreview, TaskRep
 
 import type { RepositoryActivity } from './repository-activity'
 import { assignmentRoles } from './assignment-effort'
-import { agentRoster, type RosterStation } from './agent-roster'
+import { agentRoster, compactTeamRoster, type RosterStation } from './agent-roster'
+import { timelineList, timelineRows } from './all-timeline'
 import { contributors } from './contributors'
 import { collectRepositoryWork, linkedPulls, repositoryWork, resetRepositoryView, type RepositorySource, type RepositoryWork } from './repository-work'
 
@@ -378,7 +379,8 @@ function matchesProject(data:DashboardSnapshot,project:OverviewProject) {
 }
 function newerRepository(data:DashboardSnapshot|null,report:Overview|null) {
   return data && report && report.projects.some(p=>p.projectId===data.repositoryId && (p.repository
-    ? report.observedAt>data.revision && !matchesProject(data,p) && Object.values(p.sources).some(status=>status!=='unavailable')
+    ? report.observedAt>data.revision && !matchesProject(data,p) &&
+      (p.observationOnly ? data.onboarded : Object.values(p.sources).some(status=>status!=='unavailable'))
     : report.observedAt>(data.discoveryAt ?? data.revision)))
 }
 function newerOverview(data:DashboardSnapshot,at:number) {
@@ -579,7 +581,7 @@ function aggregateDashboard(all:ProjectInventory|null,coordinator:DashboardSnaps
   const report=read(overview)
   const projects=(read(overviewError)?[]:report?.projects ?? []).filter(p=>(!selected || p.projectId===selected) &&
     (!all || eligibleRepository(all.projects.find(local=>local.id===p.projectId))) &&
-    (p.projectId!==coordinator?.repositoryId || matchesProject(coordinator,p)))
+    (p.projectId!==coordinator?.repositoryId || matchesProject(coordinator,p) || (p.observationOnly && !coordinator.onboarded)))
   const repo=coordinator && repositoryOf(coordinator)
   if (coordinator?.repositoryId && repo && (!selected || coordinator.repositoryId===selected) &&
       (!all || eligibleRepository(all.projects.find(p=>p.id===coordinator.repositoryId)))) {
@@ -661,6 +663,32 @@ function aggregateDashboard(all:ProjectInventory|null,coordinator:DashboardSnaps
       observedAt:station.at || undefined,detail:station.claims ? station.claims+(station.claims===1?' active claim':' active claims') : '',
       state:fresh ? station.assigned ? 'Active' : 'Idle' : station.claims ? 'Lease active' : 'Last observed',tone:fresh?'success':'neutral'})
   }
+  if (!selected) {
+    const feed=timelineRows(projects)
+    const names=new Map(all?.projects.map(p=>[p.id,p.name]))
+    const pageSize=8
+    const pages=Math.max(1,Math.ceil(feed.length/pageSize))
+    const page=Math.min(read(taskPage),pages-1)
+    const failed=!!read(overviewError)
+    const partial=report?.partial || all?.directoryPartial || projects.some(p=>p.repositoryActivity?.partial ||
+      p.repositoryActivityStatus==='partial' || p.repositoryActivityStatus==='unavailable')
+    return <Stack gap="md">
+      <Stack gap="sm"><Heading level={2}>Connected development team</Heading>
+        {!all && read(inventoryLoading) && !projects.length ? <Spinner label="Reading active branches"/> :
+          compactTeamRoster(team,projects,all,coordinator?.status==='Paused'?coordinator.repositoryId ?? undefined:undefined)}
+      </Stack>
+      <Separator/>
+      <Stack gap="sm"><Heading level={2}>Live task pipeline</Heading>
+        {feed.length>0 && timelineList(feed.slice(page*pageSize,(page+1)*pageSize),names,read(expandedTask),
+          key=>set(expandedTask,key),selectProject)}
+        {pageControls(page,pages,next=>{set(expandedTask,null);set(taskPage,next)},'updates')}
+        {failed ? <Text muted size="xs">Project activity unavailable. Refresh to retry.</Text> :
+          read(overviewLoading) && !feed.length ? <Spinner label="Loading latest work"/> :
+          report && partial ? <Text muted size="xs">Showing available activity. Some project history is incomplete.</Text> :
+          report && !feed.length ? <Text muted>No recent task updates.</Text> : null}
+      </Stack>
+    </Stack>
+  }
   const partial=report?.partial || projects.some(p=>p.sources.tasks!=='current') || !!read(overviewError)
   const rows=pipelineRows.sort((a,b)=>(a.priority ?? 2)-(b.priority ?? 2))
   const sources=new Map<string,RepositorySource>()
@@ -686,8 +714,6 @@ function aggregateDashboard(all:ProjectInventory|null,coordinator:DashboardSnaps
     {!rows.length && !work.sources.length && !work.unavailable && !work.loading && !read(overviewLoading) && <Text muted>No issue activity reported.</Text>}
     {rows.length>0 && issueRows(rows,work)}
     {otherRepositoryWork(work,!!rows.length)}
-    {!selected && coordinator?.repositoryId && ['Paused','Blocked'].includes(coordinator.status) && all?.projects.some(p=>p.id===coordinator.repositoryId) &&
-      <Button size="sm" onPress={()=>selectProject(coordinator.repositoryId)}>Open coordinator project</Button>}
     </Stack>
     {aggregatePolicies(projects,!report || report.partial || !!read(overviewError))}
   </Stack>
@@ -815,7 +841,7 @@ export default function Panel() {
     {all && !all.directoryPartial && !all.projects.length && <Text muted>No Orca projects found.</Text>}
     </Stack>
     {read(inventoryError) && <Card title="Inventory unavailable"><Text>{read(inventoryError)}</Text></Card>}
-    {!all && read(inventoryLoading) && <Spinner label="Loading project inventory"/>}
+    {selected && !all && read(inventoryLoading) && <Spinner label="Loading project inventory"/>}
     {!data && aggregateDashboard(all,current,selected,project)}
     {project && !data && <Collapsible key={project.id} title="Project details">{projectDetails(project)}</Collapsible>}
     {selected && !project && all && <Text muted>The current inventory does not include this project.</Text>}
@@ -837,18 +863,10 @@ export default function Panel() {
         {policyRow('assets/merge.png','Quality-gated merging',queue && !stale ? 'Automatic' : data.mode === 'automatic' ? 'Unavailable' : modeLabels[data.mode],queue && !stale ? 'success' : 'neutral')}
       {presenceSettings(data)}
       {data.issueRepository && studioReadiness(data.issueRepository,pending)}
-      <Card title="Readiness and permissions"><Stack gap="xs">
-        {!data.readiness.length && <Text>Readiness has not been reported.</Text>}
-        {data.readiness.map((item, i) => <Text key={i}>{item.label} · {item.ready ? 'Ready' : 'Blocked'} · {item.detail}</Text>)}
-        {!data.permissions.length && <Text>Permissions have not been reported.</Text>}
-        {data.permissions.map((item, i) => <Text key={i}>{item.label} · {item.granted ? 'Granted' : 'Unavailable'} · {item.detail}</Text>)}
-      </Stack></Card>
       <Select label="Automation mode" value={data.mode} disabled={pending || !data.modes.length}
         options={(Object.keys(modeLabels) as AutomationMode[]).map(mode => ({ value: mode, label: modeLabels[mode], disabled: !data.modes.includes(mode) }))}
         onChange={value => { const mode = data.modes.find(item => item === value); if (mode) return request({ type: 'setMode', mode },data.repositoryId) }} />
       </Stack></Collapsible>
-      {(data.controls.includes('finishOnboarding') || data.controls.includes('start')) &&
-        <Text size="xs" muted>{data.readiness.find(item => item.label === (data.onboarded ? 'Automation' : 'Read-only onboarding'))?.detail}</Text>}
       {!!data.controls.length && <Row wrap>{data.controls.map(type => {
         if (type === 'emergencyStop') {
           const projectId = data.repositoryId

@@ -190,7 +190,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     const tasks: DashboardTask[] = []
     for (const issue of await gh.readyIssues(policy.readyLabel)) {
       const task: DashboardTask = { id: String(issue.number), issue: '#' + issue.number, title: issue.title,
-        stage: 'queue', state: 'Ready', validation: 'Maintainer designation verified', retries: 0,
+        activityAt:issue.updatedAt, stage: 'queue', state: 'Ready', validation: 'Maintainer designation verified', retries: 0,
         dependencies: [], activity: [], actions: [] }
       try {
         await adapters.verify(repo, issue.number, { title: issue.title, body: issue.body ?? '' }, {policy,viewer})

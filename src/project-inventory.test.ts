@@ -118,7 +118,7 @@ test('standalone folder workspaces do not make an otherwise complete inventory p
 
 
 test('native session rows expose only display metadata and deduplicate workspace listings and terminal IDs', async () => {
-  const workspace = {...workspaces[0], name:'Feature'}
+  const workspace = {...workspaces[0], name:'Feature', kind:'worktree', branch:'refs/heads/team/issue-16',hostId:'local'}
   const agent = {terminalId:'t', agent:'codex', state:'working', sessionId:'private', title:'private', task:{title:'Build\u0001v2 token=private'}}
   const inventory = await readProjectInventory(mock(async method => {
     if (method === 'project.list') return {projects, truncated:false}
@@ -126,7 +126,7 @@ test('native session rows expose only display metadata and deduplicate workspace
     return {agents:[agent, agent]}
   }))
   assert.deepEqual(inventory.nativeSessions, [{workspaceId:'w0', workspaceName:'Feature', projectId:'p0',
-    title:'Build v2 [redacted]', local:null, provider:'codex', state:'working', terminalId:'t'}])
+    branch:'team/issue-16', title:'Build v2 [redacted]', local:true, provider:'codex', state:'working', terminalId:'t'}])
   assert.equal(inventory.nativeSessionsPartial,false)
   assert.equal(inventory.projects[0].working,1)
   assert.equal(inventory.projects[0].workspaces,1)

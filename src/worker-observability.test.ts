@@ -1,7 +1,7 @@
 import { Buffer } from 'node:buffer'
 import { assert, test } from 'orca/testing'
 import type { DashboardSnapshot } from './protocol'
-import { boundDashboard, readLedger } from './worker-observability'
+import { boundDashboard, displayBranch, readLedger } from './worker-observability'
 
 test('ownership observations reject a repository mismatch even on an empty ledger',async()=>{
   await assert.rejects(readLedger('team/repo',async()=>JSON.stringify({data:{repository:{
@@ -19,14 +19,21 @@ test('reads 30 remote ownership records at immutable blob IDs in three requests'
     for (const match of args.find(a=>a.startsWith('query='))!.matchAll(/(c\d+):object\(oid:"([a-f0-9]+)"\)/g)) {
       const issue = parseInt(match[2],16)
       const text = JSON.stringify({repository:'team/repo',issue,developer:'dev',installation:'host-'+issue,
-        execution:'run-'+issue,heartbeatAt:1000,expiresAt:3000,state:'active',branch:'unused'})
+        execution:'run-'+issue,heartbeatAt:1000,expiresAt:3000,state:'active',branch:'story/'+issue})
       fields[match[1]] = {oid:match[2],byteSize:text.length,isTruncated:false,text}
     }
     return JSON.stringify({data:{repository:{nameWithOwner:'Team/Repo',...fields}}})
   })
   assert.equal(result.claims.length,30)
+  assert.equal(result.claims[0].branch,'story/30')
   assert.equal(result.partial,false)
   assert.equal(calls,3)
+})
+
+test('branch projection preserves exact short names while dropping sensitive, oversized or path-bearing labels',()=>{
+  assert.deepEqual(displayBranch('refs/heads/author/story'),{branch:'author/story'})
+  for (const value of [null,42,'/private/work','C:/private/work','ghp_supersecret','x'.repeat(181)])
+    assert.deepEqual(displayBranch(value),{})
 })
 
 test('30 busy agents fit in the panel event budget with redacted, bounded histories', () => {
@@ -39,11 +46,12 @@ test('30 busy agents fit in the panel event budget with redacted, bounded histor
       state:'working',agent:'codex', workspace:'workspace-'+i,validation:long,activity:Array(100).fill(long),
       retries:2,actions:['pause'],dependencies:Array(9).fill('#123')})),
     ledger:{status:'current',claims:Array.from({length:30},(_,i)=>({issue:i+1,developer:'dev'+i,
-      installation:'installation-'+i,execution:'execution-'+i,heartbeatAt:1000,expiresAt:2000}))}}
+      installation:'installation-'+i,execution:'execution-'+i,heartbeatAt:1000,expiresAt:2000,branch:'story/'+i}))}}
   const json = JSON.stringify(boundDashboard(view))
   const size = Buffer.byteLength(json)
   assert.equal(view.tasks.length,30)
   assert.equal(view.ledger?.claims.length,30)
+  assert.equal(view.ledger?.claims[0].branch,'story/0')
   assert.equal(json.includes(secret),false)
   assert.ok(size < 128*1024)
   console.log('30-agent dashboard simulation: ' + size + ' UTF-8 bytes')

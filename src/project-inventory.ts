@@ -1,11 +1,12 @@
 import { Buffer } from 'node:buffer'
-import { display } from './worker-observability'
+import { display, displayBranch } from './worker-observability'
 import type { OrcaWorkerApi } from 'orca/worker'
 
 export type NativeSession = {
   projectId: string
   workspaceId: string
   workspaceName: string
+  branch?: string
   title: string | null
   local: boolean | null
   provider: string
@@ -14,7 +15,7 @@ export type NativeSession = {
 }
 
 const sessionLimit = 160
-const priority = {blocked: 0, waiting: 1, working: 2, done: 3}
+const priority = {working: 0, blocked: 1, waiting: 2, done: 3}
 
 function label(value: string | null | undefined, width: number) {
   // Drop path-bearing labels in full: native paths may contain spaces.
@@ -61,7 +62,7 @@ export async function readProjectInventory(orca: OrcaWorkerApi): Promise<Project
   if (!listing) return {projects, partial: true, directoryPartial, nativeSessions, nativeSessionsPartial: true}
 
   let partial = directory.truncated || incomplete
-  const jobs: {project: ProjectInventory['projects'][number]; workspaceId: string; workspaceName: string; local: boolean | null}[] = []
+  const jobs: {project: ProjectInventory['projects'][number]; workspaceId: string; workspaceName: string; branch?: string; local: boolean | null}[] = []
   const workspaceIds = new Set<string>()
   let nativeSessionsPartial = false
   for (const workspace of listing.workspaces) {
@@ -78,6 +79,7 @@ export async function readProjectInventory(orca: OrcaWorkerApi): Promise<Project
     workspaceIds.add(workspace.id)
     if (project.workspaces !== null) project.workspaces++
     jobs.push({project, workspaceId: workspace.id, workspaceName: label(workspace.name, 120) || 'Workspace',
+      ...(workspace.kind==='worktree' ? displayBranch(workspace.branch) : {}),
       local: workspace.hostId ? workspace.hostId === 'local' : null})
   }
 
@@ -85,7 +87,7 @@ export async function readProjectInventory(orca: OrcaWorkerApi): Promise<Project
   let next = 0
   async function countAgents() {
     while (next < jobs.length) {
-      const {project, workspaceId, workspaceName, local} = jobs[next++]
+      const {project, workspaceId, workspaceName, branch, local} = jobs[next++]
       try {
         const result = await orca.host.call('agents.list', {workspaceId})
         const truncated = 'truncated' in result && result.truncated === true
@@ -101,7 +103,7 @@ export async function readProjectInventory(orca: OrcaWorkerApi): Promise<Project
           else if (agent.state === 'waiting' || agent.state === 'blocked') waiting++
           else if (agent.state !== 'done') throw new Error('Unknown agent state')
           nativeSessions.push({
-            projectId: project.id, workspaceId, workspaceName, local,
+            projectId: project.id, workspaceId, workspaceName, local, ...(branch ? {branch} : {}),
             title: label(agent.task?.title, 120) || label(agent.title, 120) || null,
             provider: label(agent.agent, 80) || 'Unknown', state: agent.state, terminalId: agent.terminalId || null
           })

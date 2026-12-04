@@ -1,3 +1,4 @@
+import { latestTime, sourceTime } from './activity-time'
 import { stageDue, stageSample, taskEffort, type StageAttempt, type StageSample } from './shared-stage'
 import { checkPublication, readPublishedHead } from './publication'
 import { readAuthority, validateAuthority, type AuthorityPin } from './authority'
@@ -417,6 +418,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
         delete task.pending
         delete task.reason
         task.phase = 'review'
+        task.activityAt=Date.now()
         task.activity.unshift('Verified the unlaunched review worktree at the assigned commit')
         run.status = 'running'
         await set('run',run)
@@ -434,6 +436,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
         delete task.pending
         delete task.reason
         task.phase = 'complete'
+        task.activityAt=Date.now()
         task.activity.unshift('Verified all owned worktrees removed and the claim released')
         run.status = run.tasks.every(t => ['complete','cancelled'].includes(t.phase)) ? 'complete' : 'running'
         await set('run',run)
@@ -535,6 +538,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
             delete t.pending
             delete t.reason
             delete t.approvedHead
+            t.activityAt=Date.now()
             t.activity.unshift('Recovered existing pull request at the committed implementation revision')
             run.status = 'running'
             await set('run',run)
@@ -546,6 +550,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
           t.phase = 'pull'
           delete t.pending
           delete t.reason
+          t.activityAt=Date.now()
           t.activity.unshift('Reconciled remote branch and pull request before resuming publication')
           run.status = 'running'
           await set('run',run)
@@ -570,6 +575,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
           Object.assign(t,{workspace:ws.id,localBranch,baseSha:ctx.sha,phase:'implement'})
           delete t.pending
           delete t.reason
+          t.activityAt=Date.now()
           t.activity.unshift('Recovered verified clean worktree before agent launch')
           run.status = 'running'
           await set('run',run)
@@ -608,7 +614,8 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
         const launches=assignment && t.nativeLaunches?.filter(l=>!l.closed && l.assignment===assignment.id &&
           l.workspace===assignment.workspace && t.terminals.includes(l.terminal))
         const native=launches?.length===1 ? launches[0] : undefined
-        return {id:String(t.number),issue:'#' + t.number,title:t.title,stage:stages[t.phase],execution:run!.config.id+'-'+t.number,
+        const activityAt = latestTime(t.activityAt,sourceTime(t.history?.at(-1)?.at))
+        return {activityAt,id:String(t.number),issue:'#' + t.number,title:t.title,stage:stages[t.phase],execution:run!.config.id+'-'+t.number,
         ...(native ? {nativeSession:{workspace:native.workspace,terminal:native.terminal}} : {}),
         ...(effort ? {effort} : {}),
         ...(assignment ? {role:assignment.role} : {}),

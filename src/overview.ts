@@ -1,3 +1,4 @@
+import { latestTime } from './activity-time'
 import { Buffer } from 'node:buffer'
 import { parseReportedEffort } from './effort'
 import type { AutomationMode, DashboardTask, Overview, OverviewProject, Ownership, Station } from './protocol'
@@ -33,7 +34,8 @@ async function sharedSources(repo:string, read:Readers) {
 function summary(task:DashboardTask,repository:string): DashboardTask {
   const pr = projectPull(task.pr,repository)
   const effort = parseReportedEffort(task.effort)
-  return { ...taskIdentity(task), id:display(task.id,128), issue:display(task.issue,28), title:display(task.title,140),
+  const activityAt=latestTime(task.activityAt)
+  return { ...taskIdentity(task), ...(activityAt===undefined ? {} : {activityAt}), id:display(task.id,128), issue:display(task.issue,28), title:display(task.title,140),
     state:display(task.state,72), stage:task.stage, retries:task.retries, validation:display(task.validation,180),
     ...(pr ? {pr} : {}),
     ...(task.agent ? {agent:display(task.agent,48)} : {}),
@@ -74,103 +76,189 @@ export function observedTasks(tracked:DashboardTask[], ready:DashboardTask[], pr
     if (existing && !superseded) continue
     tasks.set(issue,{...task,id:'shared-'+issue.slice(1),actions:[]})
   }
-  return [...tasks.values()]
+  const issueTimes=new Map(ready.map(task=>[task.issue,task.activityAt]))
+  return [...tasks.values()].map(task=>{
+    const report=shared.get(task.issue)
+    const peerAt=task.execution && task.execution===report?.execution ? report.activityAt : undefined
+    return {...task,activityAt:latestTime(task.activityAt,issueTimes.get(task.issue),peerAt)}
+  })
 }
 
-export async function readOverview(profiles:{project:string;consent:string;mode:AutomationMode}[], directory:Directory, read:Readers):Promise<Overview> {
-  const overview:Overview = {observedAt:Date.now(),partial:directory.truncated,projects:[]}
-  const shared = new Map<string,ReturnType<typeof sharedSources>>()
-  const activities = new Map<string,Promise<RepositoryActivity | undefined>>()
-  const activityRows: OverviewProject[] = []
-  let bytes = 256
-  for (const {project,consent,mode} of profiles) {
-    if (!project || !consent) continue
-    if (project !== display(project,512) || consent !== display(consent,160)) { overview.partial = true; continue }
-    const row:OverviewProject = {projectId:project, repository:consent, tasks:[], claims:[], stations:[],
-      sources:{tasks:'unavailable',claims:'unavailable',stations:'unavailable'}}
-    bytes += Buffer.byteLength(JSON.stringify(row)) + 32
-    if (bytes > 160 * 1024) { overview.partial = true; break }
+type Profile = {project:string;consent:string;mode:AutomationMode}
+type Project = Directory['projects'][number]
+function visible(project:Project) { return project.kind==='git' && project.hostId==='local' && !project.hidden }
+function unavailable(projectId:string):OverviewProject {
+  return {projectId,repository:'',tasks:[],claims:[],stations:[],repositoryActivityStatus:'unavailable',
+    sources:{tasks:'unavailable',claims:'unavailable',stations:'unavailable'}}
+}
+function size(value:unknown) { return Buffer.byteLength(JSON.stringify(value))+1 }
+
+// Bound concurrent git processes and GitHub repository scans even when hundreds of projects are visible.
+async function each<T>(items:T[],read:(item:T)=>Promise<void>) {
+  let next=0
+  async function work() {
+    while (next<items.length) await read(items[next++])
+  }
+  await Promise.all(Array.from({length:Math.min(3,items.length)},work))
+}
+
+type Binding = {local:Project; row:OverviewProject; profile?:Profile}
+type Shared = Awaited<ReturnType<typeof sharedSources>>
+
+async function managed(binding:Binding,shared:Shared,read:Readers,metadataBudget:number) {
+  const {row,profile}=binding
+  const repo=row.repository
+  const [tracked,installation]=await Promise.all([
+    read.tracked(row.projectId,repo).catch(()=>undefined),read.installation(row.projectId,repo).catch(()=>undefined)
+  ])
+  const [[ready,stations],[claims,progress]]=shared
+  if (installation && display(installation,96)===installation) row.localInstallation=installation
+  if (ready.status==='fulfilled') row.policy={base:display(ready.value.base,120),branchProtection:ready.value.branchProtection,mode:profile!.mode}
+  const report=progress.status==='fulfilled' ? progress.value : undefined
+  if (tracked && ready.status==='fulfilled' && report && !report.partial && claims.status==='fulfilled' && !claims.value.partial)
+    row.sources.tasks='current'
+  else if (tracked || ready.status==='fulfilled' || report || claims.status==='fulfilled') row.sources.tasks='partial'
+  const owners=claims.status==='fulfilled' ? claims.value.claims : []
+  function append<T>(key:'claims'|'stations',target:T[],records:T[],budget:number) {
+    for (const record of records) {
+      budget-=size(record)
+      if (budget<0 || target.length>=100) { row.sources[key]='partial'; break }
+      target.push(record)
+    }
+  }
+  if (claims.status==='fulfilled') {
+    row.sources.claims=claims.value.partial ? 'partial' : 'current'
+    append('claims',row.claims,owners.filter(c=>c.expiresAt>Date.now()),metadataBudget/2)
+  }
+  if (stations.status==='fulfilled') {
+    row.sources.stations='current'
+    append('stations',row.stations,stations.value,metadataBudget/2)
+  }
+  return observedTasks((tracked ?? []).map(t=>({...t,journal:true})),ready.status==='fulfilled' ? ready.value.tasks : [],
+    report?.tasks ?? [],owners,installation).map(task=>summary(task,repo))
+}
+
+function fillTimeline(row:OverviewProject, tasks:DashboardTask[], activity:RepositoryActivity|undefined, budget:number) {
+  const entries:{at:number; bytes:number; kind:'task'|'github'; add:()=>void; omit:()=>void}[]=[]
+  function offer<T>(at:number|undefined,item:T,target:T[],kind:'task'|'github',omit:()=>void) {
+    entries.push({at:at ?? -Infinity,bytes:size(item),kind,add:()=>{target.push(item)},omit})
+  }
+  for (const task of tasks) offer(task.activityAt,task,row.tasks,'task',()=>{row.sources.tasks='partial'})
+  if (activity && activity.repository.toLowerCase()===row.repository) {
+    const result:RepositoryActivity={repository:row.repository,observedAt:activity.observedAt,base:activity.base,
+      partial:activity.partial,issues:[],pulls:[],closedIssues:[],closedPulls:[]}
+    if (size(result)+32<=budget) {
+      row.repositoryActivity=result
+      budget-=size(result)+32
+      const omit=()=>{result.partial=true}
+      for (const key of ['issues','closedIssues'] as const)
+        for (const item of activity[key] ?? []) offer(item.updatedAt,item,result[key]!,'github',omit)
+      for (const key of ['pulls','closedPulls'] as const)
+        for (const item of activity[key] ?? []) offer(item.updatedAt,item,result[key]!,'github',omit)
+    } else row.repositoryActivityStatus='partial'
+  }
+  entries.sort((a,b)=>b.at-a.at)
+  const slots={task:100,github:24}
+  for (const entry of entries) {
+    if (budget<entry.bytes || !slots[entry.kind]) { entry.omit(); continue }
+    entry.add()
+    budget-=entry.bytes
+    slots[entry.kind]--
+  }
+  if (row.repositoryActivity) row.repositoryActivityStatus=row.repositoryActivity.partial ? 'partial' : 'current'
+}
+
+export async function readOverview(profiles:Profile[],directory:Directory,read:Readers):Promise<Overview> {
+  const overview:Overview={observedAt:Date.now(),partial:directory.truncated,projects:[]}
+  const locals=new Map(directory.projects.filter(visible).map(p=>[p.id,p]))
+  const consented=new Map(profiles.filter(p=>p.project && p.consent).map(p=>[p.project,p]))
+  const bindings:Binding[]=[]
+  const ceiling=175*1024
+  for (const id of new Set([...consented.keys(),...locals.keys()])) {
+    if (!id || display(id,512)!==id) { overview.partial=true; continue }
+    const row=unavailable(id)
+    const profile=consented.get(id)
+    if (!profile) row.observationOnly=true
     overview.projects.push(row)
-    const local = directory.projects.find(p => p.id===project && p.kind==='git' && p.hostId==='local' && !p.hidden)
-    if (!local || await read.origin(local.path).catch(()=>undefined) !== consent) {
-      row.repository = ''
-      overview.partial = true
-      continue
+    const local=locals.get(id)
+    if (local) bindings.push({local,row,profile})
+    else overview.partial=true
+  }
+  await each(bindings,async binding=>{
+    const {local,row,profile}=binding
+    const repo=await read.origin(local.path).catch(()=>undefined)
+    if (!repo || repo!==display(repo,160)) { overview.partial=true; return }
+    row.repository=repo
+    if (profile && profile.consent!==repo) {
+      delete binding.profile
+      row.observationOnly=true
     }
-    if (read.activity) {
-      activityRows.push(row)
-      if (!activities.has(consent)) activities.set(consent, read.activity(consent).catch(()=>undefined))
-    }
-    let remote = shared.get(consent)
-    if (!remote) { remote = sharedSources(consent,read); shared.set(consent,remote) }
-    const [tracked,installation,[[ready,stations],[claims,progress]]] = await Promise.all([
-      read.tracked(project,consent).catch(()=>undefined),read.installation(project,consent).catch(()=>undefined),remote
+  })
+  // Use actual UTF-8 header sizes so short names do not crowd later projects out of the reply.
+  let headers=128
+  overview.projects=overview.projects.filter(row=>{
+    const bytes=size(row)
+    if (headers+bytes>ceiling) { overview.partial=true; return false }
+    headers+=bytes
+    return true
+  })
+  const retained=new Set(overview.projects)
+  const groups=new Map<string,Binding[]>()
+  for (const binding of bindings) {
+    const repo=binding.row.repository
+    if (!repo || !retained.has(binding.row)) continue
+    if (!groups.has(repo)) groups.set(repo,[])
+    groups.get(repo)!.push(binding)
+  }
+  // Each repository gets its own share. Multiple local journals for one origin split that share.
+  const share=Math.floor((ceiling-size(overview)-128)/Math.max(1,groups.size))
+  const activityByRepo=new Map<string,Pick<OverviewProject,'repositoryActivity'|'repositoryActivityStatus'>>()
+  await each([...groups],async ([repo,group])=>{
+    const [activity,shared]=await Promise.all([
+      read.activity?.(repo).catch(()=>undefined),
+      group.some(binding=>binding.profile) ? sharedSources(repo,read) : undefined
     ])
-    if (installation) { row.localInstallation = installation; bytes += 64 }
-    const sharedProgress = progress.status==='fulfilled' ? progress.value : undefined
-    if (tracked && ready.status==='fulfilled' && sharedProgress && !sharedProgress.partial &&
-        claims.status==='fulfilled' && !claims.value.partial) row.sources.tasks = 'current'
-    else if (tracked || ready.status==='fulfilled' || sharedProgress || claims.status==='fulfilled') row.sources.tasks = 'partial'
-    if (ready.status==='fulfilled') {
-      row.policy = {base:display(ready.value.base,120),branchProtection:ready.value.branchProtection,mode}
-      bytes += Buffer.byteLength(JSON.stringify(row.policy)) + 16
-    }
-    const readyIssues = ready.status === 'fulfilled' ? ready.value.tasks : []
-    const activeClaims = claims.status==='fulfilled' ? claims.value.claims.filter(c=>c.expiresAt>Date.now()) : []
-    const tasks = observedTasks((tracked ?? []).map(task=>({...task,journal:true})),readyIssues,sharedProgress?.tasks ?? [],claims.status==='fulfilled' ? claims.value.claims : [],installation)
-    function append<T>(source:keyof OverviewProject['sources'], rows:T[], items:Iterable<T>) {
-      for (const item of items) {
-        const size = Buffer.byteLength(JSON.stringify(item)) + 2
-        if (bytes + size > 152 * 1024 || rows.length >= 100) { row.sources[source] = 'partial'; break }
-        rows.push(item)
-        bytes += size
+    // Passive aliases need only a status. Keep the GitHub payload once alongside the first journal.
+    const managedCount=group.filter(binding=>binding.profile).length
+    const primary=group.find(binding=>binding.profile) ?? group[0]
+    const quota=Math.floor(share/Math.max(1,managedCount))
+    for (const binding of group) {
+      const {row}=binding
+      if (!binding.profile && binding!==primary) continue
+      const initial=size(row)
+      const tasks=binding.profile && shared ? await managed(binding,shared,read,quota/4) : []
+      // Policy and installation metadata are optional and must also fit tiny shares.
+      if (size(row)-initial>quota) { delete row.policy; delete row.localInstallation; overview.partial=true }
+      fillTimeline(row,tasks,binding===primary ? activity : undefined,quota-(size(row)-initial)-12)
+      if (binding===primary) {
+        activityByRepo.set(repo,{repositoryActivity:row.repositoryActivity,repositoryActivityStatus:row.repositoryActivityStatus})
+        if (row.repositoryActivityStatus!=='current') overview.partial=true
+        delete row.repositoryActivity
       }
+      if (binding.profile && Object.values(row.sources).some(s=>s!=='current')) overview.partial=true
     }
-    append('tasks',row.tasks,tasks.map(task=>summary(task,consent)))
-    if (claims.status==='fulfilled') {
-      row.sources.claims = claims.value.partial ? 'partial' : 'current'
-      append('claims',row.claims,activeClaims)
-    }
-    if (stations.status==='fulfilled') {
-      row.sources.stations = 'current'
-      append('stations',row.stations,stations.value)
-    }
-    if (Object.values(row.sources).some(source=>source!=='current')) overview.partial = true
-  }
-  // Allocate the remaining transport budget after every team's claims and tasks.
-  bytes = Buffer.byteLength(JSON.stringify(overview))
-  for (const row of activityRows) {
-    row.repositoryActivityStatus = 'unavailable'
-    const activity = await activities.get(row.repository)
-    if (!activity || activity.repository.toLowerCase() !== row.repository.toLowerCase()) continue
-    const summary:RepositoryActivity = {...activity,issues:[],pulls:[]}
-    const header = Buffer.byteLength(JSON.stringify(summary)) + 100
-    if (bytes + header > 175 * 1024) { row.repositoryActivityStatus='partial'; continue }
-    bytes += header
-    for (const key of ['pulls','issues'] as const) {
-      for (const item of activity[key].slice(0,12)) {
-        const size = Buffer.byteLength(JSON.stringify(item)) + 1
-        if (bytes + size > 175 * 1024) break
-        if ('assignees' in item) summary.issues.push(item)
-        else summary.pulls.push(item)
-        bytes += size
-      }
-      if (summary[key].length < activity[key].length) summary.partial = true
-    }
-    row.repositoryActivity = summary
-    row.repositoryActivityStatus = summary.partial ? 'partial' : 'current'
-  }
-  // Directory and remote reads can span seconds. Rebind all data, including claims and
-  // workstation identities, to the current visible checkout before releasing the snapshot.
-  const current = read.currentDirectory ? await read.currentDirectory().catch(()=>undefined) : directory
-  for (const [index,row] of overview.projects.entries()) {
-    if (!row.repository) continue
-    const original = directory.projects.find(p=>p.id===row.projectId)
-    const local = current?.projects.find(p=>p.id===row.projectId && !p.hidden && p.hostId==='local' && p.kind==='git')
-    if (local && local.path===original?.path && await read.origin(local.path).catch(()=>undefined) === row.repository) continue
-    overview.projects[index] = {projectId:row.projectId,repository:'',tasks:[],claims:[],stations:[],
-      sources:{tasks:'unavailable',claims:'unavailable',stations:'unavailable'}}
-    overview.partial = true
+  })
+  // Rebind every projection after remote work, including the local path when an ID is reused.
+  const current=read.currentDirectory ? await read.currentDirectory().catch(()=>undefined) : directory
+  if (current?.truncated) overview.partial=true
+  const visibleNow=new Map(current?.projects.filter(visible).map(p=>[p.id,p]))
+  await each(bindings,async ({local,row})=>{
+    if (!row.repository || !retained.has(row)) return
+    const project=visibleNow.get(local.id)
+    if (project?.path===local.path && await read.origin(project.path).catch(()=>undefined)===row.repository) return
+    delete row.localInstallation
+    delete row.policy
+    delete row.repositoryActivity
+    Object.assign(row,unavailable(local.id))
+    overview.partial=true
+  })
+  // A surviving clone can still expose GitHub data even if the original checkout disappeared.
+  for (const [repo,group] of groups) {
+    const github=activityByRepo.get(repo)
+    if (!github) continue
+    const valid=group.filter(binding=>binding.row.repository===repo)
+    for (const {row} of valid) row.repositoryActivityStatus=github.repositoryActivityStatus
+    if (valid.length && github.repositoryActivity) valid[0].row.repositoryActivity=github.repositoryActivity
   }
   return overview
 }

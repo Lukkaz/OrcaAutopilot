@@ -16,7 +16,9 @@ To update an existing installation, run `orca plugin update lukkaz.autopilot`. O
 
 ## What the team sees
 
-Choose **All** to follow your connected projects together, or select one project to inspect its issues and PRs. Each developer sees shared GitHub activity from their own machine. Native sessions outside shared tasks appear on the Orca host running them.
+Choose **All** to see which branches your team is working on. A workstation appears when its agent is active on a known branch. A fresh agent report supplies the remaining-work bar. Until then, the branch shows **Estimating…**.
+
+The pipeline below combines issues and PRs from visible local GitHub projects, newest update first. Each row identifies its project. Select a project for contributors, checks, reviews and workflow controls. Native sessions outside shared tasks appear on the Orca host running them.
 
 | In the sidebar | What it tells you |
 | --- | --- |
@@ -25,9 +27,9 @@ Choose **All** to follow your connected projects together, or select one project
 | **Shared files** | Follow links between open PRs touching the same files on the same base branch. This includes PRs created outside Orca. |
 | **Agent progress** | An assigned agent can report the share of its planned effort remaining. The estimate shows its age and can change when the agent discovers more work. |
 
-<img src="docs/images/studio-sidebar.png" alt="Codex is implementing an issue with 38% estimated effort remaining. A teammate is reviewing another issue and has yet to report an estimate." width="360">
+<img src="docs/images/studio-sidebar.png" alt="Two active development branches. One shows 38% remaining and one shows Estimating…. A single task timeline combines the Build tools and Studio web projects." width="360">
 
-*The native sidebar showing a sample two-developer project.*
+*The native All view with two fictional projects.*
 
 ## Run an issue together
 
