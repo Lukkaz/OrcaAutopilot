@@ -20,12 +20,12 @@ Choose **All** to follow your connected projects together, or select one project
 
 | In the sidebar | What it tells you |
 | --- | --- |
-| **Connected development team** | See each contributor’s open PRs and assigned work. Teammates can opt in to share workstation activity from their own installations. |
+| **Connected development team** | See which workstation is implementing or reviewing each issue, the agent doing the work, and its latest estimate. Teammates can opt in to share workstation activity. |
 | **Live task pipeline** | See the current head’s checks and human reviews, including skipped jobs. A PR can pass its checks and still conflict with the target branch. |
 | **Shared files** | Follow links between open PRs touching the same files on the same base branch. This includes PRs created outside Orca. |
 | **Agent progress** | An assigned agent can report the share of its planned effort remaining. The estimate shows its age and can change when the agent discovers more work. |
 
-<img src="docs/images/studio-sidebar.png" alt="Two contributors each have an open PR. Both PRs are awaiting review and touch the same files." width="320">
+<img src="docs/images/studio-sidebar.png" alt="Codex is implementing an issue with 38% estimated effort remaining. A teammate is reviewing another issue and has yet to report an estimate." width="360">
 
 *The native sidebar showing a sample two-developer project.*
 

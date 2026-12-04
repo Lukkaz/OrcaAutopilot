@@ -1,5 +1,11 @@
 # Implementation status
 
+## Workstation dashboard in 0.1.11
+
+The production panel reads the Orca workspace inventory, local assignment journal, shared ownership records and GitHub activity. Each workstation row shows its current assignments. A remaining-effort bar requires a recent estimate for the current agent assignment. Project workflow controls are available under **Workflow policies**.
+
+On Windows with Orca Desktop 1.4.287, the approved layout was inspected in the native renderer at 360 and 740 pixels. The public screenshot uses a fictional two-developer project. Release checks and installation evidence are tracked in [issue 12](https://github.com/Lukkaz/OrcaAutopilot/issues/12).
+
 ## Studio workflow in 0.1.9
 
 On Windows with Orca Desktop 1.4.287, the repository activity reader was exercised against an existing two-developer repository. It returned PRs by both developers from GitHub, including same-base file overlaps. The view can read a repository before enabling its scheduler. Issue assignments, workstation presence, Autopilot claims and submitted GitHub reviews have distinct meanings.
