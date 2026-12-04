@@ -9,7 +9,7 @@ export type DashboardAction =
   | { type: 'selectRepository'; repositoryId: string }
   | { type: 'finishOnboarding' | 'start' | 'pause' }
   | { type:'emergencyStop'; projectId?:string }
-  | { type: 'setPresence'; enabled: boolean; shareName?: string; repository: TaskRepository }
+  | { type: 'setPresence'; enabled: boolean; shareName?: string; shareBranches?: boolean; repository: TaskRepository }
   | { type: 'setMode'; mode: AutomationMode }
   | { type: 'task'; taskId: string; action: Exclude<TaskAction, 'approve'> }
   | { type: 'task'; taskId: string; action: 'approve'; expectedHead: string; repository: TaskRepository }
@@ -17,7 +17,7 @@ export type DashboardAction =
 export type TaskRepository = { projectId: string; fullName: string; nodeId: string }
 export type OperatorKind = 'createIssue' | 'designate' | 'readiness' | 'mode' | 'start' | 'pause' | 'sync' | 'finishOnboarding' | 'presence'
 export type OperatorIntent = { kind: OperatorKind; repository: TaskRepository; binding: string; token: string; expiresAt: number }
-export type OperatorConfirmation = { intent: OperatorIntent; mode?: AutomationMode; enabled?: boolean; shareName?: string }
+export type OperatorConfirmation = { intent: OperatorIntent; mode?: AutomationMode; enabled?: boolean; shareName?: string; shareBranches?: boolean }
 export type IssueSelection = { repository: TaskRepository; issueNumber: number }
 export type IssuePreview = { issueNumber: number; title: string; body: string; digest: string; readyLabel: string; maintainer: string; alreadyDesignated: boolean }
 export type NewIssue = { repository: TaskRepository; title: string; body: string }
@@ -49,7 +49,7 @@ export interface DashboardTask {
   actions: TaskAction[]
 }
 
-export type Station = { id: string; at: number; assigned: number; name?: string }
+export type Station = { id: string; at: number; assigned: number; name?: string; branches?: {branch:string; provider:string}[] }
 export type SourceStatus = 'current' | 'partial' | 'unavailable'
 export interface OverviewProject {
   registeredOrigin?: true
@@ -101,7 +101,7 @@ export type ProjectInventory = {
 export interface DashboardSnapshot {
   observedRepository?: string
   discoveryAt?: number
-  presence?: { target: TaskRepository; enabled: boolean; shareName?: boolean; status: 'waiting' | 'reported' | 'unavailable'; rows: Station[] }
+  presence?: { target: TaskRepository; enabled: boolean; shareName?: boolean; shareBranches?: boolean; status: 'waiting' | 'reported' | 'unavailable'; rows: Station[] }
   ledger?: { status: 'current' | 'stale' | 'unknown' | 'partial'; observedAt?: number; claims: Ownership[] }
   resources?: { memoryPercent?: number; cliAgents?: string[]; assigned: number; preferredAgent?: string; roleAgents?: Partial<Record<'implementation' | 'review' | 'remediation', 'codex' | 'claude'>> }
   localInstallation?: string

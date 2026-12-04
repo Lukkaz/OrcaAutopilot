@@ -48,6 +48,7 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
         if (redirectDuringRead) origin='wrong/checkout'
         return {repository:repo,base:'main',observedAt:Date.now(),partial:false,issues:[],pulls:[]}
       },
+      presenceIdentity:async repo=>({account:'viewer-node',nodeId:'node-'+repo}),
       presence: async (_node,own) => { samples.push(own); return own ? [own] : [] },
       ledger: async () => ({ claims: [], partial: false }), cliAgents: async () => installed,
       sharedProgress: async () => ({partial:false,tasks:unavailable ? [{id:'3',issue:'#3',title:'Peer task',stage:'review',
@@ -180,7 +181,7 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
       await worker.request('dashboard.action',{type:'setPresence',repository,enabled:true,shareName:localName})
       localName='Changed'
       await runtime.poll()
-      assert.equal(samples[5]?.name,undefined)
+      assert.equal(samples.length,5) // Repeating the same consent respects the heartbeat interval.
     }
     if (mode === 'observe') assert.deepEqual(onboarded.tasks, [])
     else assert.equal(onboarded.tasks[0].stage, 'queue')
