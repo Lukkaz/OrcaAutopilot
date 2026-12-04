@@ -1,5 +1,9 @@
 # Implementation status
 
+## Project pipeline tabs
+
+Revision `a3db415` passed `npm run verify` on Windows with Orca Desktop 1.4.287 (326 plugin tests, 18 script tests, five render scenarios and TypeScript). On a project with zero open PRs, zero open issues and 12 recent merges, selecting each native tab showed its matching empty state or merge list. All three tabs remained visible in each 360-pixel `orca plugin shot` capture.
+
 ## Follow the active workspace
 
 On Windows with Orca Desktop 1.4.287, revision `8fc3561` passed `npm run verify` with 324 plugin tests, 18 script tests, five panel renders and TypeScript. In a local read-only preview, `orca worktree activate` switched between two registered projects. Native 360-pixel `orca plugin shot` captures showed the corresponding picker label and repository pipeline in both directions.
