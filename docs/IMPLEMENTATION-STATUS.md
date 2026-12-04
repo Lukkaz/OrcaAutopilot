@@ -17,6 +17,8 @@ Engine adapter calls at 0, 30 and 60 seconds fell from 24 to 15 for pending CI a
 
 The two-developer fixture at `27224a8` observed eight projects. Per installation, mock GitHub requests went from 135 to 119 at cold start, 120 to 19 at 30 seconds, and 122 to 19 at one minute. At integration commit `9c19739` on Windows, a read-only invocation of `readObservationIdentity` against the affected studio repository resolved the viewer, repository, default branch and coordination and presence revisions in one authenticated GraphQL request.
 
+On Orca 1.4.287 for Windows, a private disposable repository received a workstation heartbeat on the first worker poll with fresh storage at `27c47ab`. Two isolated native plugins used one Windows host and one GitHub login. An independent read-only plugin saw the named workstation with zero assignments. The operator had not started the scheduler or selected Share. After Stop sharing and unloading both fixtures, the presence branch remained at `514c2ed`.
+
 ## 0.1.18 project activity and issue browsing
 
 On December 4, 2026, an authenticated read of the affected repository returned 94 open issues. The 0.1.17 project tab displayed the size of its first 40-item response. On Windows with Orca 1.4.287, an SDK-mounted project tab used live GitHub responses and traversed all 19 pages. Its 94 distinct issue numbers matched an independent `gh issue list --state open --limit 500 --json number` read. The three responses held 40, 40 and 14 issues, and the last page disabled **Next items**.
