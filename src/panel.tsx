@@ -6,6 +6,8 @@ import type { Overview, OverviewProject, ProjectInventory, IssuePreview, TaskRep
 
 import type { Station } from './protocol'
 import type { RepositoryActivity } from './repository-activity'
+import { projectQueue } from './project-queue'
+import { projectWorkEvidence } from './project-work-evidence'
 import { projectActivity } from './project-activity'
 import { assignmentRoles } from './assignment-effort'
 import {branchFreshFor} from './forecast-display'
@@ -331,7 +333,7 @@ function workflowContent(data:DashboardSnapshot|null,report:Overview|null) {
   if (!shared) return data.repositoryId && rosterProject(data,report)
   const at=report.observedAt
   const {ledger,stations}=observedTeam(data,shared,at)
-  return {tasks:projectTasks(data,shared,at),waitingIssues:exactWaitingIssues(data,shared,at),complete:completeRows(data,shared,at),stations,
+  return {tasks:projectTasks(data,shared,at),workTasksComplete:queueTasksComplete(data,shared,at),complete:completeRows(data,shared,at),stations,
     ledger:ledger && {...ledger,observedAt:!!ledger.observedAt}}
 }
 const error = atom('')
@@ -694,6 +696,7 @@ export function setup(ctx: PanelContext) {
     }))
   resetOperatorSelection()
   set(taskPage,0)
+  set(openQueue,null)
   const version=++returnVersion
   let focus:Promise<void>|undefined
   let returning:Promise<TasksReturnResult|null>|undefined
@@ -791,6 +794,7 @@ const expandedTask = atom<string | null>(null)
 type ProjectScreen = 'activity'|OperatorIntent['kind']
 const drawer = atom<ProjectScreen|null>(null)
 const taskPage = atom(0)
+const openQueue = atom<{scope:string;page:number}|null>(null)
 const studioReport = atom<{key:string; report:import('./studio').StudioReport} | null>(null)
 
 function studioReadiness(intent:OperatorIntent, pending: boolean) {
@@ -826,35 +830,55 @@ function glyph(src: string, size: number) {
   return <Box width={size} height={size} shrink={false}><Image src={src} size="full" fit="contain" alt=""/></Box>
 }
 
-function metricStrip(tasks:DashboardTask[], work:RepositoryWork, complete:boolean, visible:boolean, exactWaiting:number|undefined) {
+function metricStrip(tasks:DashboardTask[],work:RepositoryWork,complete:boolean,visible:boolean,projectId:string,
+    inventory:ProjectInventory|null,project:TeamProject|undefined,tasksComplete:boolean) {
+  const activity=work.sources[0]?.activity
+  const repository=activity?.repository ?? project?.repository
+  const evidence=projectWorkEvidence(projectId,repository,activity?.base ?? project?.policy?.base,inventory,project)
+  // Candidate intake failures have no managed run. A branch, claim or PR still provides independent work evidence.
+  const managed=(project?.tasks ?? tasks).filter(t=>t.journal || t.state!=='Designation or dependencies require review')
+  const rows=projectQueue({activity,tasks:managed,branchIssues:evidence.branchIssues,branches:evidence.branches})
+  const depth=activity?.mergeQueueDepth
+  const completeQueue=!!activity && (activity.queueCoverage ? activity.queueCoverage==='current' : !activity.partial) &&
+    tasksComplete && evidence.branchesComplete && (depth===undefined || depth<=(activity.mergeQueueEntries?.length ?? 0) || activity.queueCoverage==='current')
+  const observed=!!activity || rows.length>0 || tasksComplete || evidence.branchesComplete
+  function number(count:number,exact:boolean,known:boolean) {
+    return exact ? String(count) : known ? count+'+' : '\u2014'
+  }
+  const queued=number(rows.length,completeQueue,observed)
+  const active=number(evidence.active,evidence.activeComplete,evidence.activeObserved)
+  const scope=JSON.stringify([projectId,repository?.toLowerCase()])
+  const selection=read(openQueue)
+  const opened=selection?.scope===scope
+  const pages=Math.max(1,Math.ceil(rows.length/5))
+  const page=Math.min(opened ? selection.page : 0,pages-1)
+  const safe=repository && /^[\w.-]+\/[\w.-]+$/.test(repository)
   const totals=taskTotals(tasks)
   const partial=!complete || work.partial || !!work.unavailable || work.loading
-  return <Grid columns={4} gap="sm">{(Object.keys(totals) as (keyof typeof totals)[]).map(name=>{
-    const count=totals[name]+work.totals[name]
-    if (name==='Queued') {
-      const waiting=exactWaiting ?? totals.Queued
-      const merging=work.sources[0]?.activity.mergeQueueDepth
-      const lowerBound=waiting+(merging ?? 0)
-      const value=!visible ? '\u2014' : exactWaiting!==undefined && merging!==undefined ? String(lowerBound) :
-        lowerBound ? lowerBound+'+' : '\u2014'
-      const pending=exactWaiting!==undefined ? String(waiting) : waiting ? waiting+'+' : '\u2014'
-      return <Box key={name} gap="xs" minWidth={0}>
-        <Text size="xs" muted>{name}</Text><Heading>{value}</Heading>
-        <Text size="xs" muted>{pending+' waiting \u00b7 '+(merging ?? '\u2014')+' in merge queue'}</Text>
-      </Box>
-    }
-    if (name==='Merged') {
-      const activity=work.sources[0]?.activity
-      const observed=new Set(work.merged.map(row=>row.pr.number)).size
-      const exact=activity && mergedTotal(activity,observed)
-      return <Box key={name} gap="xs" minWidth={0}><Text size="xs" muted>{name}</Text>
-        <Heading>{visible && exact!==undefined ? String(exact) : visible && observed ? observed+'+' : '\u2014'}</Heading></Box>
-    }
-    const value=!visible ? '—' : partial ? count ? count+'+' : '—' : String(count)
-    return <Box key={name} gap="xs" minWidth={0}>
-      <Text size="xs" muted>{name}</Text><Heading>{value}</Heading>
-    </Box>
-  })}</Grid>
+  const reviewCount=totals.Review+work.totals.Review
+  const reviewDisplay=!visible ? '\u2014' : partial ? reviewCount ? reviewCount+'+' : '\u2014' : String(reviewCount)
+  const observedMerges=new Set(work.merged.map(row=>row.pr.number)).size
+  const exactMerges=activity && mergedTotal(activity,observedMerges)
+  const mergedDisplay=!visible ? '\u2014' : exactMerges!==undefined ? String(exactMerges) : observedMerges ? observedMerges+'+' : '\u2014'
+  return <Stack gap="sm"><Grid columns={4} gap="sm">
+    <Box gap="xs" minWidth={0}><Button size="sm" variant="ghost" onPress={()=>set(openQueue,opened ? null : {scope,page:0})}>{'Queued '+queued}</Button></Box>
+    <Box gap="xs" minWidth={0}><Text size="xs" muted>Active</Text><Heading>{active}</Heading>
+      <Text size="xs" muted>{evidence.activeComplete ? 'Working agents' : evidence.activeObserved ? 'Working agents observed' : 'Agent count unavailable'}</Text></Box>
+    <Box gap="xs" minWidth={0}><Text size="xs" muted>Review</Text><Heading>{reviewDisplay}</Heading></Box>
+    <Box gap="xs" minWidth={0}><Text size="xs" muted>Merged</Text><Heading>{mergedDisplay}</Heading></Box>
+  </Grid>{opened && <Card title="Project work queue"><Stack gap="sm">
+    <Text>{(completeQueue ? rows.length+' distinct work items' : observed ? 'At least '+rows.length+' distinct work items' : 'Work count unavailable')+
+      ' \u00b7 GitHub merge queue: '+(depth===undefined ? 'unavailable' : depth+' admitted')}</Text>
+    {!completeQueue && <Text size="xs" muted>Some project work sources are incomplete.</Text>}
+    {completeQueue && !rows.length && <Text muted>No work is queued.</Text>}
+    {rows.slice(page*5,(page+1)*5).map(row=><Stack key={row.key} gap="xs">
+      <Row gap="xs" wrap><Text weight="semibold">{row.title}</Text><Badge>{row.state}</Badge></Row>
+      {row.detail && <Text size="xs" muted>{row.detail}</Text>}
+      {safe && <Row gap="sm" wrap>{row.pr && <Link href={'https://github.com/'+repository+'/pull/'+row.pr}>{'PR #'+row.pr}</Link>}
+        {row.issue && <Link href={'https://github.com/'+repository+'/issues/'+row.issue}>{'Issue #'+row.issue}</Link>}</Row>}
+    </Stack>)}
+    {pageControls(page,pages,n=>set(openQueue,{scope,page:n}),'queue items')}
+  </Stack></Card>}</Stack>
 }
 
 const stageTones:Record<DashboardTask['stage'],Tone> = {
@@ -1055,14 +1079,10 @@ function completeRows(data:DashboardSnapshot,shared:OverviewProject|undefined,at
     return shared.sources.tasks==='current' && !read(overviewError)
   return !!data.totals && !data.omittedTasks
 }
-function exactWaitingIssues(data:DashboardSnapshot,shared:OverviewProject|undefined,at:number) {
-  if (shared && newerOverview(data,at)) {
-    if (shared.waitingIssues!==undefined) return shared.waitingIssues
-    if (shared.observationOnly && !data.onboarded) return 0
-    if (shared.sources.tasks==='current') return shared.tasks.filter(task=>task.stage==='queue').length
-    if (!shared.observationOnly) return undefined
-  }
-  return data.waitingIssues ?? data.totals?.queued ?? (data.onboarded ? undefined : 0)
+function queueTasksComplete(data:DashboardSnapshot,shared:OverviewProject|undefined,at:number) {
+  if (shared && newerOverview(data,at))
+    return !!shared.observationOnly && !data.onboarded || (shared.workTasksComplete ?? shared.sources.tasks==='current')
+  return !data.onboarded || (data.workTasksComplete ?? (!!data.totals && !data.omittedTasks))
 }
 function observedTeam(data:DashboardSnapshot,shared:OverviewProject|undefined,at:number,localRows=data.presence?.rows ?? []) {
   const ledger=shared && shared.sources.claims!=='unavailable' && at>(data.ledger?.observedAt ?? 0)
@@ -1204,6 +1224,7 @@ function displayProject(id:string|null,refresh=true) {
   set(expandedTask,null)
   set(drawer,null)
   set(taskPage,0)
+  set(openQueue,null)
   set(error,'')
   resetRepositoryView()
   resetBranchPage()
@@ -1266,15 +1287,11 @@ function isMerged(task:DashboardTask) {
   return task.stage==='complete' || ['CLEANUP_PENDING','MERGED'].includes(task.state)
 }
 function taskTotals(tasks:DashboardTask[]) {
-  const totals={Queued:0,Active:0,Review:0,Merged:0}
-  const waiting=new Set<string>()
+  const totals={Review:0,Merged:0}
   for (const task of tasks) {
     if (isMerged(task)) totals.Merged++
-    else if (task.stage==='active') totals.Active++
     else if (task.stage==='review') totals.Review++
-    else if (task.stage==='queue') waiting.add(task.issue)
   }
-  totals.Queued=waiting.size
   return totals
 }
 function policySummary(values:(string|undefined)[],partial:boolean) {
@@ -1318,7 +1335,7 @@ function aggregateDashboard(all:ProjectInventory|null,coordinator:DashboardSnaps
     const {ledger,stations}=observedTeam(coordinator,shared,at)
     const current:OverviewProject={projectId:coordinator.repositoryId,repository:repo,localInstallation:coordinator.localInstallation,policy:shared?.policy,
       repositoryActivity:shared?.repositoryActivity,repositoryActivityStatus:shared?.repositoryActivityStatus,
-      waitingIssues:exactWaitingIssues(coordinator,shared,at),tasks:projectTasks(coordinator,shared,at),
+      workTasksComplete:queueTasksComplete(coordinator,shared,at),tasks:projectTasks(coordinator,shared,at),
       claims:ledger?.claims ?? [],stations,
       sources:{tasks:completeRows(coordinator,shared,at)?'current':'partial',
         claims:ledger?.status==='current'?'current':ledger?.observedAt?'partial':'unavailable',
@@ -1411,14 +1428,13 @@ function aggregateDashboard(all:ProjectInventory|null,coordinator:DashboardSnaps
       tasks:observedByRepository.get(key) ?? []})
   }
   const selection=selected && project && eligibleRepository(project)
-  const waitingProject=projects.find(p=>p.projectId===selected)
-  const waiting=waitingProject?.waitingIssues ?? (waitingProject?.observationOnly ? 0 :
-    waitingProject?.sources.tasks==='current' ? waitingProject.tasks.filter(t=>t.stage==='queue').length : undefined)
+  const selectedRow=projects.find(p=>p.projectId===selected)
+  const tasksComplete=!!selectedRow && (selectedRow.workTasksComplete ?? (!!selectedRow.observationOnly || selectedRow.sources.tasks==='current'))
   const unavailable=projects.filter(p=>p.repositoryActivityStatus==='unavailable' || !p.repositoryActivity && p.repositoryActivityStatus==='partial')
   const work=selection ? selectedWork(project,projects.map(p=>({repository:p.repository,tasks:observedByRepository.get(p.repository.toLowerCase()) ?? []}))) : collectRepositoryWork([...sources.values()],
     unavailable.length?'Activity unavailable for '+unavailable.map(p=>p.repository).join(', '):undefined)
   return <Stack key={selected ?? 'all'} gap="md">
-    {metricStrip(reportedTasks,work,!partial || !!selection && !projects.length,projects.length>0 || !!work.sources.length,waiting)}
+    {metricStrip(reportedTasks,work,!partial || !!selection && !projects.length,projects.length>0 || !!work.sources.length,selected,all,selectedRow,tasksComplete)}
     <Separator/>{teamSection(teamProjects,work,all,selected,coordinator?.status==='Paused' ? coordinator.repositoryId ?? undefined : undefined)}
     <Separator/><Stack key="project-pipeline" gap="sm">{projectPipelineHeading(work)}
     {read(overviewLoading) && !rows.length && !work.sources.length && <Spinner label="Loading task activity"/>}
@@ -1539,6 +1555,7 @@ export default function Panel() {
   const tasks=data?projectTasks(data,shared ?? undefined,at):[]
   const work=selectedWork(project,[{repository:data ? repositoryOrigin(data):undefined,tasks}])
   const measured=!!data && completeRows(data,shared ?? undefined,at)
+  const roster=data && rosterProject(data,read(overviewError) ? null : report)
   const team=data && observedTeam(data,shared ?? undefined,at)
   const stopProject=coordinator?.controls.includes('emergencyStop') && coordinator.repositoryId
   const stopLabel=stopProject && stopProject!==selected
@@ -1568,9 +1585,9 @@ export default function Panel() {
     {selected && !project && all && <Text muted>The current inventory does not include this project.</Text>}
     {!data && (!tab || !project) && aggregateDashboard(all,current,selected,project)}
     {data && !tab && <Stack key={project!.id} gap="md">
-      {metricStrip(tasks,work,measured || !data.onboarded,true,exactWaitingIssues(data,shared,at))}
+      {metricStrip(tasks,work,measured || !data.onboarded,true,project!.id,all,roster ?? undefined,queueTasksComplete(data,shared,at))}
       <Separator/>
-      {teamSection([rosterProject(data,read(overviewError) ? null : report)],work,all,project!.id,data.status==='Paused'?project!.id:undefined)}
+      {teamSection([roster!],work,all,project!.id,data.status==='Paused'?project!.id:undefined)}
       <Separator/>
       {pipeline(data,pending,tasks,team?.ledger?.status==='current'?team.ledger.claims:[],work)}
       <Separator/>

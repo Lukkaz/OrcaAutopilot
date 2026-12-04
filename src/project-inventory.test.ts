@@ -14,6 +14,19 @@ const workspaces = Array.from({length: 76}, (_, i) => ({
   id: 'w' + i, projectId: 'p' + Math.min(i,74), project: 'Studio', path: '/private/worktree'
 }))
 
+test('local working agents are counted before the session cap and exclude a paired workspace and duplicate terminal',async()=>{
+  const inventory=await readProjectInventory(mock(async(method,input)=>{
+    if (method==='project.list') return {projects:[projects[0]],truncated:false}
+    if (method==='workspace.list') return {truncated:false,workspaces:['a','b','paired'].map(id=>({
+      id,projectId:'p0',kind:'worktree',branch:'feature',hostId:id==='paired'?'ssh:remote':'local'}))}
+    const sessions=input?.workspaceId==='a' ? Array.from({length:170},(_,i)=>'terminal-'+i) : ['terminal-10','additional']
+    return {agents:[...sessions.map(terminalId=>({terminalId,state:'working',agent:'codex'})),{state:'waiting'}]}
+  }))
+  assert.equal(inventory.projects[0].localWorking,171)
+  assert.equal(inventory.nativeSessions?.length,160)
+  assert.equal(inventory.nativeSessionsPartial,true)
+})
+
 test('focused workspace resolves its native project ID independently of labels and host',async()=>{
   let focus:string|null='legacy focused id'
   const calls:string[]=[]

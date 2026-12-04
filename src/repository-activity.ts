@@ -21,6 +21,8 @@ export type RepositoryActivity = {
   mergedPageUnavailable?: true
   mergedPullTotal?: number
   openPullTotal?: number
+  queueCoverage?:'current'|'partial'
+  mergeQueueEntries?: {number:number;position?:number;title?:string}[]
   mergeQueueDepth?: number
   openIssueTotal?: number
   issuePageUnavailable?: true
@@ -30,12 +32,13 @@ export type RepositoryActivity = {
   issues: {updatedAt?: number; number: number; title: string; url: string; assignees: string[]; labels: string[];
     completedGoal?: true; goalEta?: number;
     /** Older snapshots may carry a child-only extrapolation in subIssues.eta. */
+    blockedBy?:number[]; blockersPartial?:true
     subIssues?: {completed: number; total: number; eta?: number}}[]
   pulls: {
     updatedAt?: number; number: number; title: string; url: string; author: string; head: string; base: string
     draft: boolean; merged: boolean; review: string; checks: string; issues: number[]
     overlaps?: number[]; pathsPartial?: boolean; reviewers?: string[]; checkNote?: string
-    headRefName?:string; headRepository?:string
+    createdAt?:number; mergeStateStatus?:string; headRefName?:string; headRepository?:string
     /** Exact same-repository branch with one closing issue in a complete open PR scan. */
     branchIssue?:number
     goalEligible?:true
@@ -52,7 +55,7 @@ const dayMs = 24 * 60 * 60_000
 const recentActivityMs = 30 * 24 * 60 * 60 * 1000
 const issueFields = `totalCount edges { cursor } pageInfo { hasNextPage }
       nodes {
-        number title updatedAt stateReason issueDependenciesSummary { blockedBy } closedByPullRequestsReferences(first:1) { totalCount } subIssuesSummary { completed total }
+        number title updatedAt blockedBy(first:5) { nodes { number state repository { nameWithOwner } } pageInfo { hasNextPage } } stateReason issueDependenciesSummary { blockedBy } closedByPullRequestsReferences(first:1) { totalCount } subIssuesSummary { completed total }
         subIssues(first:${childLimit}) { nodes { id state stateReason closedAt issueDependenciesSummary { blockedBy } } pageInfo { hasNextPage } }
         labels(first:${detailLimit}) { nodes { name } pageInfo { hasNextPage } }
         assignees(first:${detailLimit}) { nodes { login } pageInfo { hasNextPage } }
@@ -83,7 +86,7 @@ ${pullFragment}`
 const query = `query RepositoryActivity($owner:String!, $name:String!) {
   viewer { id } repository(owner:$owner, name:$name) {
     id nameWithOwner defaultBranchRef { name }
-    mergeQueue { entries(first:1) { totalCount } }
+    mergeQueue { entries(first:30) { totalCount nodes { position pullRequest { number title } } } }
     issues(first:${issueLimit}, states:[OPEN], orderBy:{field:UPDATED_AT,direction:DESC}) { ${issueFields} }
     closedIssues:issues(first:${closedLimit}, states:[CLOSED], orderBy:{field:UPDATED_AT,direction:DESC}) {
       nodes { number title updatedAt closedAt stateReason subIssuesSummary { completed total }
@@ -99,7 +102,7 @@ const query = `query RepositoryActivity($owner:String!, $name:String!) {
       totalCount nodes {
         ...activityPull
         ${pullGoalFields}
-        headRefName headRepository { nameWithOwner }
+        createdAt headRefName headRepository { nameWithOwner }
         mergeable mergeStateStatus
         latestReviews(first:${reviewLimit}) { nodes { ...submittedReview } pageInfo { hasNextPage } }
         latestOpinionatedReviews(first:${reviewLimit}) { nodes { ...submittedReview } pageInfo { hasNextPage } }
@@ -275,7 +278,16 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
     partial: responsePartial || !branch(base), issues: [], pulls: []}
   if (!window && branch(base) && !errors.some(error=>queueError(error) || !Array.isArray(error?.path) || error.path.length<2)) {
     const count=repo.mergeQueue===null ? 0 : repo.mergeQueue?.entries?.totalCount
-    if (Number.isSafeInteger(count) && count>=0) result.mergeQueueDepth=count
+    if (Number.isSafeInteger(count) && count>=0) {
+      result.mergeQueueDepth=count
+      const entries=repo.mergeQueue?.entries?.nodes
+      if (Array.isArray(entries)) result.mergeQueueEntries=entries.slice(0,openLimit).flatMap(item=>{
+        const {pullRequest,position}=record(item)
+        const {number,title}=record(pullRequest)
+        return positive(number) ? [{number,...(typeof title==='string' && {title:title.slice(0,256)}),
+          ...(typeof position==='number' && Number.isSafeInteger(position) && position>=0 && {position})}] : []
+      })
+    }
   }
   for (const group of ['issues','open','merged'] as const) {
     if (!Array.isArray(record(repo[group]).nodes)) (result.unavailableGroups ??= []).push(group)
@@ -398,7 +410,21 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
     if (!valid) result.partial = true
     const finish = sourceTime(node.closedAt)
     const completedGoal = !open && node.stateReason === 'COMPLETED' && finish !== undefined && finish <= result.observedAt
-    return {number: node.number, ...updated(node), title: literal(node.title, 256), url: prefix + '/issues/' + node.number,
+    const blockers=record(node.blockedBy)
+    const summary=record(node.issueDependenciesSummary).blockedBy
+    const blockedBy:number[]=[]
+    let blockersPartial=false
+    if (open && Array.isArray(blockers.nodes)) {
+      blockersPartial=!completePage(blockers,5)
+      for (const item of blockers.nodes.slice(0,5)) {
+        const {number,state,repository:source}=record(item)
+        if (state==='CLOSED') continue
+        if (positive(number) && state==='OPEN' && String(record(source).nameWithOwner).toLowerCase()===repository) blockedBy.push(number)
+        else blockersPartial=true
+      }
+    } else if (open && summary!==undefined && summary!==0) blockersPartial=true
+    return {number:node.number,...(open && (summary===0 || Array.isArray(blockers.nodes)) && {blockedBy}),
+      ...(blockersPartial && {blockersPartial:true as const}), ...updated(node), title: literal(node.title, 256), url: prefix + '/issues/' + node.number,
       ...(completedGoal && {completedGoal:true as const}), ...(valid && total > 0 ? {subIssues: {completed, total}} : {}),
       assignees: labels(node.assignees, 'login'), labels: labels(node.labels, 'name')}
   }
@@ -484,9 +510,12 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
       if (typeof target !== 'string' || !positive(issue.number)) { result.partial = true; continue }
       if (target.toLowerCase() === repository && !closing.includes(issue.number)) closing.push(issue.number)
     }
+    const createdAt=sourceTime(node.createdAt)
     const baseStatus = node.mergeable === 'CONFLICTING' || node.mergeStateStatus === 'DIRTY' ? 'conflict' :
       node.mergeStateStatus === 'BEHIND' ? 'behind' : node.mergeStateStatus === 'BLOCKED' ? 'blocked' : undefined
     return {number: node.number, ...updated(node), title: literal(node.title, 256), url: prefix + '/pull/' + node.number,
+      ...(createdAt!==undefined && {createdAt}),
+      ...(typeof node.mergeStateStatus==='string' && {mergeStateStatus:node.mergeStateStatus.slice(0,32)}),
       ...(!merged && baseStatus ? {baseStatus} : {}),
       author: node.author === null ? '' : literal(record(node.author).login, 80),
       head: node.headRefOid, base: node.baseRefName, draft: node.isDraft, merged,
@@ -518,15 +547,27 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
   const open = record(repo.open)
   const openPartial = record(open.pageInfo).hasNextPage !== false || !Array.isArray(open.nodes) ||
     open.nodes.length !== result.pulls.length
+  const rawOpen = Array.isArray(open.nodes) ? open.nodes.slice(0,openLimit).map(record) : []
+  const completeLinks=rawOpen.every(row=>completePage(row.closingIssuesReferences,detailLimit) &&
+    (record(row.closingIssuesReferences).nodes as Node[]).every(link=>positive(record(link).number) && typeof record(record(link).repository).nameWithOwner==='string'))
+  const completeIssues=completePage(connection,issueLimit) && connection.totalCount===result.issues.length &&
+    result.issues.length===openIssues.length && openIssues.every(row=>completePage(row.labels,detailLimit) && completePage(row.assignees,detailLimit))
+  const queueReadError=errors.some(({path})=>!Array.isArray(path) || path.length<2 ||
+    (path[1]==='issues' || path[1]==='open') && (path.length<5 ||
+      ['number','baseRefName','headRefName','headRepository','assignees','labels','closingIssuesReferences'].includes(String(path[4]))))
+  result.queueCoverage=!queueReadError && !openPartial && completeLinks && completeIssues && branch(base) ? 'current' : 'partial'
   // Certify the branch binding here, before the overview truncates its PR window.
   // A fork may use the same branch name. Two PRs can also share one head across different bases.
-  const rawOpen = Array.isArray(open.nodes) ? open.nodes.slice(0,openLimit).map(record) : []
   const heads = new Map<string,Node[]>()
   let completeHeads = !responsePartial && !openPartial
   for (const pr of rawOpen) {
     const source = record(pr.headRepository).nameWithOwner
     if (typeof source !== 'string' || !branch(pr.headRefName)) { completeHeads=false; continue }
-    if (source.toLowerCase() !== repository) continue
+    if (source.toLowerCase() !== repository) {
+      const fork=result.pulls.find(row=>row.number===pr.number)
+      if (fork && /^[\w.-]+\/[\w.-]+$/.test(source)) {fork.headRepository=source.toLowerCase(); fork.headRefName=pr.headRefName}
+      continue
+    }
     const matches = heads.get(pr.headRefName) ?? []
     matches.push(pr)
     heads.set(pr.headRefName,matches)

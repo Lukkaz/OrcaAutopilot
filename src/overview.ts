@@ -202,7 +202,11 @@ function fillTimeline(row:OverviewProject, tasks:DashboardTask[], activity:Repos
   function offer<T>(at:number|undefined,item:T,target:T[],kind:'task'|'github',omit:()=>void) {
     entries.push({at:at ?? -Infinity,bytes:size(item),kind,add:()=>{target.push(item)},omit})
   }
-  for (const task of tasks) offer(task.activityAt,task,row.tasks,'task',()=>{row.sources.tasks='partial'})
+  row.workTasksComplete=row.observationOnly || row.sources.tasks==='current'
+  for (const task of tasks) offer(task.activityAt,task,row.tasks,'task',()=>{
+    row.sources.tasks='partial'
+    if (task.stage!=='complete') row.workTasksComplete=false
+  })
   if (activity && activity.repository.toLowerCase()===row.repository) {
     const result:RepositoryActivity={repository:row.repository,observedAt:activity.observedAt,base:activity.base,
       partial:activity.partial,issues:[],pulls:[],closedIssues:[],closedPulls:[],
@@ -324,6 +328,7 @@ export async function readOverview(profiles:Profile[],directory:Directory,read:R
     delete row.registeredOrigin
     delete row.localInstallation
     delete row.policy
+    delete row.workTasksComplete
     delete row.waitingIssues
     delete row.repositoryActivity
     Object.assign(row,unavailable(local.id))

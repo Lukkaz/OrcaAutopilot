@@ -22,6 +22,23 @@ const repo = {nameWithOwner: 'Team/Repo', defaultBranchRef: {name: 'main'}, issu
 const read = (fields: Record<string, unknown>) => readRepositoryActivity('team/repo', async () =>
   JSON.stringify({data: {repository: {...repo, ...fields}}}))
 
+test('closed history limits do not hide live PR coverage, admission identity, or verified open dependencies',async()=>{
+  const issues={...page([{...issue,issueDependenciesSummary:{blockedBy:0}}, {...issue,number:2,
+    blockedBy:page([{number:7,state:'OPEN',repository:{nameWithOwner:'TEAM/repo'}},
+      {number:4,state:'OPEN',repository:{nameWithOwner:'other/repo'}},{number:5,state:'CLOSED'}],true)}]),totalCount:2}
+  const active={...pull,createdAt:updatedAt,mergeStateStatus:'CLEAN',headRefName:'implement',headRepository:{nameWithOwner:'Team/Repo'}}
+  const result=await read({issues,open:page([active]),merged:page([],true),mergeQueue:{entries:{
+    totalCount:1,nodes:[{position:1,pullRequest:{number:12,title:'In queue'}}]}}})
+  assert.equal(result.partial,true)
+  assert.equal(result.queueCoverage,'current')
+  assert.deepEqual(result.mergeQueueEntries,[{number:12,position:1,title:'In queue'}])
+  assert.deepEqual(result.issues.map(i=>[i.blockedBy,i.blockersPartial]),[[[],undefined],[[7],true]])
+  assert.deepEqual([result.pulls[0].createdAt,result.pulls[0].mergeStateStatus,result.pulls[0].headRefName],
+    [Date.parse(updatedAt),'CLEAN','implement'])
+  const limited=await read({issues,open:page([active],true),mergeQueue:null})
+  assert.deepEqual([limited.queueCoverage,limited.mergeQueueDepth],['partial',0])
+})
+
 test('a null top-level feed marks only its category unavailable and preserves sibling observations', async () => {
   const activity = await readRepositoryActivity('team/repo', async () => JSON.stringify({
     data: {repository: {...repo, issues: null}},
@@ -421,7 +438,7 @@ test('default-branch merge queue depth is independent of capped history and opti
     return readRepositoryActivity('team/repo',async args=>{
       assert.equal(called,false)
       called=true
-      assert.ok(args[5].includes('mergeQueue { entries(first:1) { totalCount } }'))
+      assert.ok(args[5].includes('mergeQueue { entries(first:30) { totalCount nodes { position pullRequest { number title } } } }'))
       return JSON.stringify({data:{repository:{...repo,closedIssues:history,...fields}},errors})
     })
   }

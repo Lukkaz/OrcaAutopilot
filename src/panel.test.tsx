@@ -35,7 +35,7 @@ async function chooseProject(view:Awaited<ReturnType<typeof mount>>, name:string
 }
 
 const local = {id:'one', name:'Example', kind:'git' as const, local:true, hidden:false, workspaces:3, working:2, waiting:1, partial:false}
-const inventory: ProjectInventory = { projects:[local], partial:false }
+const inventory: ProjectInventory = { projects:[{...local,localWorking:2}], nativeSessions:[], partial:false }
 const fresh: DashboardSnapshot = {
   revision: 1, repositories: [{ id: 'one', name: 'Example' }], repositoryId: 'one',
   onboarded: false, mode: 'observe', settingsEditable: false, status: 'Idle', readiness: [], permissions: [],
@@ -507,7 +507,7 @@ test('All exposes the unified pipeline directly and project selection opens item
     'dashboard.action':()=>fresh,'dashboard.repositoryActivity':({projectId})=>{assert.equal(projectId,local.id);return activity}
   }})})
   const verify=async()=>{
-    assert.ok(view.find({type:'Grid',text:/Queued\s*0\s*0 waiting \u00b7 0 in merge queue\s*Active\s*1\s*Review\s*1\s*Merged\s*1/}))
+    assert.ok(view.find({type:'Grid',text:/Queued 2\s*Active\s*2\s*Working agents\s*Review\s*1\s*Merged\s*1/}))
     const row={type:'ListItem',text:/^#144 Restore Windows cache.*Merge conflict.*@mira/}
     await view.toggle({type:'Collapsible',label:'GitHub contributors'})
     assert.ok(view.find({type:'Row',text:/@mira\s*1 open PR/}))
@@ -553,7 +553,7 @@ test('a tracked issue owns its linked pull and partial metrics stay lower bounds
   assert.equal(view.find({type:'Row',text:'Live task pipeline GitHub'})?.props.justify,'between')
   assert.equal(view.find({type:'Link',text:'GitHub'})?.props.href,'https://github.com/studio/tools')
   assert.equal(view.find({type:'Link',text:'PR #144'}),null)
-  assert.ok(view.find({type:'Grid',text:/Queued\s*—\s*— waiting \u00b7 0 in merge queue\s*Active\s*2\+\s*Review\s*—/}))
+  assert.ok(view.find({type:'Grid',text:/Queued 2\+\s*Active\s*2\+\s*Working agents observed/}))
   assert.deepEqual(view.findAll({type:'Tab'}).map(option=>option.label),['Open PRs 1','Issues 3','Merged 0'])
   assert.ok(view.find({type:'ListItem',text:/^#144 Restore Windows cache/}))
   assert.equal(view.find({text:'Partial repository activity'}),null)
@@ -1617,38 +1617,59 @@ test('All and selected views show active native work once with no completed sess
   await view.unmount()
 })
 
-test('capped Atlas history and ordinary open PRs cannot hide an observed empty project queue',async()=>{
-  const activity={...ordinary(),partial:true,mergeQueueDepth:0}
-  const report:OverviewProject={projectId:local.id,repository:activity.repository,tasks:[],claims:[],stations:[],
+test('Atlas open PRs count as distinct work even with capped history and no native merge queue',async()=>{
+  const first=ordinary().pulls[0]
+  const activity:RepositoryActivity={...ordinary(),partial:true,queueCoverage:'current',mergeQueueDepth:0,
+    issues:[{number:90,title:'Unstarted backlog',assignees:['lee'],labels:['ready'],url:''}],
+    pulls:Array.from({length:9},(_,i)=>({...first,number:200+i,title:'Atlas change '+i,issues:[],
+      headRepository:'studio/tools',headRefName:'feature/'+i,draft:i===1,base:i===1?'feature/0':'main'}))}
+  const report:OverviewProject={projectId:local.id,repository:activity.repository,tasks:[],claims:[],stations:[],localInstallation:'here',
     observationOnly:true,sources:{tasks:'unavailable',claims:'unavailable',stations:'current'}}
+  const sessions:ProjectInventory['nativeSessions']=['a','b'].map(terminalId=>({projectId:local.id,workspaceId:'tree',
+    workspaceName:'Tree',branch:'feature/0',local:true,provider:'Codex',state:'working',terminalId,title:null}))
   for (const selectedSnapshot of [true,false]) {
+    let loads=0
     const view=await mount(panel,{host:mockHost({requests:{
-      'dashboard.inventory':()=>inventory,'dashboard.get':()=>({...fresh,repositoryId:selectedSnapshot ? local.id : null}),
+      'dashboard.inventory':()=>({...inventory,nativeSessions:sessions}),'dashboard.get':()=>({...fresh,repositoryId:selectedSnapshot ? local.id : null}),
       'dashboard.overview':()=>({observedAt:1,partial:true,projects:[report]}),
-      'dashboard.repositoryActivity':()=>activity,'dashboard.action':()=>({...fresh,repositoryId:selectedSnapshot ? local.id : null})
+      'dashboard.repositoryActivity':()=>{loads++;return activity},'dashboard.action':()=>({...fresh,repositoryId:selectedSnapshot ? local.id : null})
     }})})
     try {
       await chooseProject(view,'Example')
-      assert.ok(view.find({type:'Grid',text:/Queued\s*0\b/}))
+      const baseline=loads
+      assert.ok(view.find({type:'Grid',text:/Queued 9\s*Active\s*2\s*Working agents/}))
+      await view.press({type:'Button',text:'Queued 9'})
+      assert.ok(view.find({type:'Text',text:/distinct work items.*GitHub merge queue/}))
+      assert.ok(view.find({text:/9 distinct work items.*GitHub merge queue: 0 admitted/}))
+      assert.ok(view.find({type:'Link',text:/PR #20[0-8]/}))
+      await view.press({type:'Button',text:'Next queue items'})
+      assert.ok(view.find({text:'Waiting on base'}))
+      await view.press({type:'Button',text:'Queued 9'})
+      assert.equal(view.find({type:'Text',text:/distinct work items.*GitHub merge queue/}),null)
+      assert.equal(loads,baseline)
+      await chooseProject(view,'All')
+      assert.equal(view.find({type:'Grid'}),null)
     } finally {await view.unmount()}
   }
 })
 
-test('project queue sums exact pre-cap waiting and merge counts, with separate lower bounds on unavailable sources',async()=>{
-  const task:DashboardTask={id:'1',issue:'#1',title:'Waiting work',stage:'queue',state:'Ready',dependencies:[],validation:'',activity:[],actions:[],retries:0}
-  for (const [waiting,merging,expected] of [[3,2,'5'],[3,undefined,'3+'],[undefined,2,'3+'],[undefined,undefined,'1+']] as const) {
-    const activity={...ordinary(),partial:true}
-    if (merging===undefined) delete activity.mergeQueueDepth
-    else activity.mergeQueueDepth=merging
+test('project distinguishes an observed zero and a lower bound and never adds admission depth to the work list',async()=>{
+  for (const [coverage,withPull,depth,expected] of [['current',false,0,'0'],['partial',false,undefined,'0+'],
+    ['partial',true,4,'1+']] as const) {
+    const activity:RepositoryActivity={...ordinary(),issues:[],pulls:withPull?[ordinary().pulls[0]]:[],partial:true,
+      queueCoverage:coverage,mergeQueueDepth:depth,mergeQueueEntries:withPull?[{number:144,position:1}]:[]}
+    const report:OverviewProject={projectId:local.id,repository:activity.repository,observationOnly:true,localInstallation:'here',
+      sources:{tasks:'unavailable',stations:'current',claims:'unavailable'},stations:[],tasks:[],claims:[]}
     const view=await mount(panel,{host:mockHost({requests:{
-      'dashboard.inventory':()=>inventory,'dashboard.get':()=>({...fresh,onboarded:true,observedRepository:activity.repository,
-        tasks:[task,{...task,id:'duplicate'}],...(waiting!==undefined && {waitingIssues:waiting}),omittedTasks:8}),
-      'dashboard.overview':()=>({observedAt:1,partial:true,projects:[]}),
+      'dashboard.inventory':()=>({...inventory,projects:[{...local,working:0,localWorking:0}]}),
+      'dashboard.get':()=>fresh,'dashboard.overview':()=>({observedAt:1,partial:true,projects:[report]}),
       'dashboard.repositoryActivity':()=>activity
     }})})
     try {
       await chooseProject(view,'Example')
-      assert.ok(view.find({type:'Box',text:'Queued '+expected+' '+(waiting ?? '1+')+' waiting \u00b7 '+(merging ?? '\u2014')+' in merge queue'}))
+      await view.press({type:'Button',text:'Queued '+expected})
+      assert.ok(view.find({text:new RegExp('GitHub merge queue: '+(depth===undefined ? 'unavailable' : depth+' admitted'))}))
+      assert.ok(view.find({type:'Grid',text:/Active\s*0\s*Working agents/}))
     } finally {await view.unmount()}
   }
 })

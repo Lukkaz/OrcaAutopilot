@@ -69,6 +69,7 @@ export type StationBranch = {branch:string; provider:string; forecast?:TurnForec
 export type Station = { id: string; at: number; assigned: number; workingAgents?:number; name?: string; branches?: StationBranch[]; branchesPartial?: true }
 export type SourceStatus = 'current' | 'partial' | 'unavailable'
 export interface OverviewProject {
+  workTasksComplete?:boolean
   waitingIssues?:number
   registeredOrigin?: true
   observationOnly?: true
@@ -109,8 +110,8 @@ export type ProjectInventory = {
     local: boolean
     hidden: boolean
     workspaces: number | null
-    working: number | null
     localWorking?:number
+    working: number | null
     waiting: number | null
     partial: boolean
   }[]
@@ -121,6 +122,7 @@ export type ProjectInventory = {
 }
 
 export interface DashboardSnapshot {
+  workTasksComplete?:boolean
   waitingIssues?:number
   observedRepository?: string
   discoveryAt?: number
