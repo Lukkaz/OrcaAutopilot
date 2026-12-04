@@ -5,7 +5,7 @@ import { stopScope } from './interlock'
 import { command } from './policy'
 import { recentPresence, syncPresence } from './presence'
 import type { CollectionReceipt, CollectionStatus as Status, RepositoryCollectionResult, Station } from './protocol'
-import { collectMergedBranches, inspectCollectionCheckout } from './repository-collector'
+import { collectMergedBranches, collectionWorktreeMayUseBranch, inspectCollectionCheckout } from './repository-collector'
 
 const minute = 60_000
 const scanInterval = 5 * minute
@@ -141,11 +141,7 @@ export function createCollectionScheduler(orca:OrcaWorkerApi, overrides:Partial<
       for (const peer of visible.values()) {
         if (peer.id === project.id) continue
         if (!active()) return true
-        if (!busy.has(peer.id)) {
-          const records = await command('git',['-C',peer.path,'worktree','list','--porcelain','-z'])
-          if (!records.endsWith('\0\0')) return true
-          if (!records.split('\0').some(field=>field.toLowerCase()==='branch refs/heads/'+branch.toLowerCase())) continue
-        }
+        if (!busy.has(peer.id) && !await collectionWorktreeMayUseBranch(peer.path,branch,controller.signal)) continue
         if (!active() || (await inspectCollectionCheckout(peer.path,controller.signal)).repository === repository) return true
       }
       if (!active()) return true

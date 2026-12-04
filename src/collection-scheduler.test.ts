@@ -293,6 +293,44 @@ test('a second visible clone protects its checked-out branch even without an ope
   } finally { await f.clean() }
 })
 
+test('a detached bisect in a registered sibling clone protects the candidate until the operation ends',async()=>{
+  const f = await fixture()
+  try {
+    const peer = join(f.root,'sibling')
+    const linked = join(f.root,'linked')
+    const git = (path:string,...args:string[]) => command('git',['-C',path,'-c','core.hooksPath='+devNull,
+      '-c','commit.gpgSign=false','-c','user.name=Test','-c','user.email=test@example.test',...args])
+    await git(f.root,'init','--quiet','-b','main',peer)
+    await git(peer,'remote','add','origin','https://github.com/example/repo.git')
+    for (let i=0;i<3;i++) await git(peer,'commit','--quiet','--allow-empty','-m','fixture '+i)
+    await git(peer,'worktree','add','-q','-b','topic',linked)
+    await git(linked,'bisect','start','HEAD','HEAD~2')
+    assert.equal(await git(linked,'rev-parse','--abbrev-ref','HEAD'),'HEAD')
+    assert.ok(!(await git(peer,'worktree','list','--porcelain','-z')).includes('branch refs/heads/topic\0'))
+    f.state.projects.push({...f.row,id:'z',path:peer})
+    const answers:boolean[] = []
+    const scheduler = createCollectionScheduler(f.api,{...f.options, async collect(_input,controls) {
+      const busy = controls!.branchInUse!
+      answers.push(await busy('topic'))
+      await git(peer,'remote','set-url','origin','https://github.com/example/other.git')
+      answers.push(await busy('topic'))
+      await git(peer,'remote','set-url','origin','https://github.com/example/repo.git')
+      await git(linked,'bisect','reset')
+      answers.push(await busy('topic'),await busy('free'))
+      await git(linked,'switch','--detach')
+      answers.push(await busy('topic'))
+      return counts
+    }})
+    await scheduler.poll()
+    f.advance()
+    await scheduler.poll()
+    f.advance()
+    await scheduler.poll()
+    assert.deepEqual(answers,[true,false,true,false,false])
+    await scheduler.close()
+  } finally { await f.clean() }
+})
+
 test('remote deletion guard reads exact recent shared branches on demand and a missing presence ref stays absent',async()=>{
   const f = await fixture()
   try {
