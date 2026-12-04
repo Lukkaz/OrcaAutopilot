@@ -21,6 +21,12 @@ On Orca 1.4.287 for Windows, a private disposable repository received a workstat
 
 ## Whole-issue branch progress
 
+### Project pipeline totals
+
+On Windows with Orca 1.4.287, a mounted project dashboard at `7e18363` showed 47 merged PRs and nine open PRs. A separate read-only GitHub query returned the same totals. Paging in the mounted panel visited all 47 distinct merged PRs over ten pages and made two continuation requests beyond the first window. A mounted regression moved an open PR into Merged while the panel remained open and checked the new totals and existing row disclosure. At `639bc2c`, a timeline regression also confirmed that a newly merged PR at the exact journaled head updates its displayed stage. Recovery and cleanup retain their own status.
+
+### Forecast evidence
+
 For ordinary pull requests with one closing issue and no sub-issues, the calendar-time model uses recent PRs in the same repository that closed their linked issues. A read-only Windows and Node 26 retrospective at `a6b6d47` tested predictions 20 minutes after each PR opened, using earlier merges as the historical window. Expanding that window from 20 to 60 candidates produced forecasts for 12 of 18 held-out pairs, up from 11. Median absolute error among the available forecasts fell from 99 to 90 minutes. The largest error was nearly 29 hours. The percentage represents modeled remaining calendar time through issue closure. Review, CI and merge delays can move the estimate substantially.
 
 On Windows with Orca 1.4.287, the SDK-mounted compactTeam fixture based on `9abd918` showed a draft PR with a modeled 89% of its linked issue’s duration remaining and **ETA 18 min left**, a peer checklist with **ETA unavailable**, and the first of two branch pages. The 360-pixel README image uses the installed Orca renderer with fictional data. The repository activity tests use completed parent issues and include their final acceptance interval in the forecast. Production prediction error has not been measured.
