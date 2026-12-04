@@ -12,8 +12,8 @@ function pull(number:number, duration?:number, lead=90) {
   const issue={number:100+number,repository:ref,createdAt:iso(opened-lead*minute),closedAt:closed,
     state:closed ? 'CLOSED':'OPEN',stateReason:closed ? 'COMPLETED':null,
     subIssuesSummary:{total:0},issueDependenciesSummary:{blockedBy:0},
-    closing:one({number,repository:ref}),changes:closed ?
-      one({__typename:'ClosedEvent',closer:{__typename:'PullRequest',number,repository:ref}}):{totalCount:0,nodes:[]}}
+    closing:one({number,repository:ref}),changes:{pageInfo:{hasPreviousPage:false},
+      totalCount:47,nodes:closed ? [{__typename:'ClosedEvent',closer:{__typename:'PullRequest',number,repository:ref}}]:[]}}
   return {number,repository:ref,createdAt:iso(opened),state:closed ? 'MERGED':'OPEN',
     isCrossRepository:false,baseRefName:'main',updatedAt:iso(opened),mergedAt:closed,goalIssue:one(issue)}
 }
@@ -25,7 +25,7 @@ test('uses whole issue age and conditional times through actual parent closure',
   // The 8-minute PR had already finished by the current PR age of 10 minutes.
   // The remaining durations are 10, 20 and 30 minutes. The parent is 100 minutes old.
   const result=forecast()!
-  assert.deepEqual(result,{percentComplete:83,eta:now+20*minute,etaLow:now+15*minute,etaHigh:now+25*minute,samples:3})
+  assert.deepEqual(result,{percentComplete:83,eta:now+20*minute,etaLow:now+10*minute,etaHigh:now+30*minute,samples:3})
   assert.equal(forecast(pull(1,undefined,60))?.percentComplete,77)
   const delayed=history()
   for (const p of delayed) p.goalIssue.nodes[0].closedAt=iso(Date.parse(p.mergedAt!)+4*minute)
@@ -45,7 +45,7 @@ test('requires an unambiguous, open, same-repository issue and a usable unblocke
   change(p=>{p.goalIssue.nodes[0].repository={nameWithOwner:'another/repo'}})
   change(p=>{p.goalIssue.nodes[0].issueDependenciesSummary.blockedBy=1})
   change(p=>{p.goalIssue.nodes[0].subIssuesSummary.total=2})
-  change(p=>{p.goalIssue.nodes[0].changes.totalCount=2})
+  change(p=>{p.goalIssue.nodes[0].changes.pageInfo.hasPreviousPage=true})
   change(p=>{p.goalIssue.nodes[0].createdAt=iso(now)})
   change(p=>{p.baseRefName='stacked'})
   change(p=>{p.isCrossRepository=true})
@@ -59,7 +59,8 @@ test('requires independent, recent, comparable successful closures by their exac
     assert.equal(forecast(pull(1),rows),undefined)
   }
   rejected(p=>{p.goalIssue.nodes[0].stateReason='NOT_PLANNED'})
-  rejected(p=>{p.goalIssue.nodes[0].changes.totalCount=3})
+  rejected(p=>{p.goalIssue.nodes[0].changes.pageInfo.hasPreviousPage=true})
+  rejected(p=>{const nodes=p.goalIssue.nodes[0].changes.nodes;nodes.unshift({...nodes[0],__typename:'ReopenedEvent'})})
   rejected(p=>{p.goalIssue.nodes[0].changes.nodes[0].closer.__typename='Commit'})
   rejected(p=>{p.goalIssue.nodes[0].changes.nodes[0].closer.number++})
   rejected(p=>{p.goalIssue.nodes[0].changes.nodes[0].closer.repository={nameWithOwner:'team/other'}})

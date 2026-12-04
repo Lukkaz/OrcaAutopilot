@@ -9,8 +9,8 @@ export const pullGoalFields = `
     closing: closedByPullRequestsReferences(first:1,includeClosedPrs:true) {
       totalCount nodes { number repository { nameWithOwner } }
     }
-    changes: timelineItems(last:1,itemTypes:[CLOSED_EVENT,REOPENED_EVENT]) {
-      totalCount nodes { __typename ... on ClosedEvent {
+    changes: timelineItems(last:2,itemTypes:[CLOSED_EVENT,REOPENED_EVENT]) {
+      pageInfo { hasPreviousPage } nodes { __typename ... on ClosedEvent {
         closer { __typename ... on PullRequest { number repository { nameWithOwner } } }
       } }
     }
@@ -24,6 +24,10 @@ function row(value:unknown):Row {
 function onlyNode(value:unknown) {
   const {totalCount,nodes}=row(value)
   if (totalCount===1 && Array.isArray(nodes) && nodes.length===1) return row(nodes[0])
+}
+function issueChanges(issue:Row) {
+  const {nodes,pageInfo}=row(issue.changes)
+  if (row(pageInfo).hasPreviousPage===false && Array.isArray(nodes)) return nodes
 }
 function identity(value:Row, repository:string) {
   const name=row(value.repository).nameWithOwner, number=value.number
@@ -43,8 +47,8 @@ function linked(value:unknown, repository:string, base:string) {
 
 /** Calendar-time model of the whole issue from creation through completed closure.
  * eligible is the caller's positive verification of a usable response, PR checks, review and merge state.
- * The ETA interval is the empirical interquartile range among comparable successful outcomes
- * that were still outstanding at the candidate PR's age. It is not a calibrated prediction interval.
+ * The ETA bounds span all comparable successful outcomes still outstanding at the candidate
+ * PR's age. This small historical range is not a calibrated prediction interval.
  * Percentage measures modeled elapsed time; GitHub does not measure the fraction of coding steps done.
  */
 export function pullGoalForecast(repository:string, defaultBranch:string, rawOpenPr:unknown, rawMergedNodes:unknown,
@@ -55,9 +59,9 @@ export function pullGoalForecast(repository:string, defaultBranch:string, rawOpe
   const current=linked(rawOpenPr,repo,defaultBranch)
   if (!current) return
   const {pr,issue,started,opened}=current
-  const updated=sourceTime(pr.updatedAt), changes=row(issue.changes)
+  const updated=sourceTime(pr.updatedAt)
   if (pr.state!=='OPEN' || pr.mergedAt!==null || issue.state!=='OPEN' || issue.stateReason!==null ||
-      issue.closedAt!==null || changes.totalCount!==0 || !Array.isArray(changes.nodes) || changes.nodes.length!==0 ||
+      issue.closedAt!==null || issueChanges(issue)?.length!==0 ||
       updated===undefined || updated<opened || updated>observedAt || observedAt-updated>day ||
       observedAt-opened>7*day || observedAt-started>30*day) return
   const elapsed=observedAt-opened
@@ -70,8 +74,10 @@ export function pullGoalForecast(repository:string, defaultBranch:string, rawOpe
   for (const raw of rawMergedNodes) {
     const past=linked(raw,repo,defaultBranch)
     if (!past || past.pr.state!=='MERGED' || past.issue.state!=='CLOSED' || past.issue.stateReason!=='COMPLETED') continue
-    const event=onlyNode(past.issue.changes), closer=row(event?.closer)
-    if (event?.__typename!=='ClosedEvent' || closer.__typename!=='PullRequest' || identity(closer,repo)!==past.prNumber) continue
+    const changes=issueChanges(past.issue)
+    if (changes?.length!==1) continue
+    const event=row(changes[0]), closer=row(event.closer)
+    if (event.__typename!=='ClosedEvent' || closer.__typename!=='PullRequest' || identity(closer,repo)!==past.prNumber) continue
     if (pulls.has(past.prNumber) || issues.has(past.issueNumber)) return
     pulls.add(past.prNumber)
     issues.add(past.issueNumber)
@@ -87,12 +93,9 @@ export function pullGoalForecast(repository:string, defaultBranch:string, rawOpe
   // Avoid extrapolating a long-running PR from an isolated success in the extreme tail.
   if (durations.length<3 || durations.length<comparable/4) return
   durations.sort((a,b)=>a-b)
-  function etaAt(fraction:number) {
-    const index=(durations.length-1)*fraction
-    const lower=durations[Math.floor(index)], upper=durations[Math.ceil(index)]
-    return opened+Math.round(lower+(upper-lower)*(index-Math.floor(index)))
-  }
-  const eta=etaAt(0.5), etaLow=etaAt(0.25), etaHigh=etaAt(0.75)
+  const middle=(durations.length-1)/2
+  const eta=opened+Math.round((durations[Math.floor(middle)]+durations[Math.ceil(middle)])/2)
+  const etaLow=opened+durations[0], etaHigh=opened+durations[durations.length-1]
   if (etaHigh-observedAt>7*day) return
   return {percentComplete:Math.floor(100*(observedAt-started)/(eta-started)),eta,etaLow,etaHigh,samples:durations.length}
 }
