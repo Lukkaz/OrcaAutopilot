@@ -181,6 +181,44 @@ test('two readers see scoped estimates and a paused issue while old readers see 
   assert.deepEqual((await syncPresence(remote.gh,repo.id))[0].branches,[])
 })
 
+test('cleanup holds incomplete and legacy capped reports while the dashboard keeps the available rows',async()=>{
+  const remote=presenceRepo(),at=Date.now()-65_000
+  const strict=()=>syncPresence(remote.gh,repo.id,undefined,'account',{requireCompleteRead:true})
+  const own={id,at,assigned:0,name:'Studio',branches,branchesPartial:true as const}
+  await syncPresence(remote.gh,repo.id,own)
+  assert.deepEqual(await syncPresence(remote.gh,repo.id),[own])
+  await assert.rejects(strict(),/incomplete/)
+  const complete={id,at:Date.now(),assigned:0,name:'Studio',branches}
+  await syncPresence(remote.gh,repo.id,complete)
+  assert.deepEqual(await strict(),[complete])
+  const path='.orca-autopilot-branches-v1/'+id+'.json'
+  const bounded=Array.from({length:maxPresenceBranches},(_,i)=>({branch:'topic/'+i,provider:'codex'}))
+  const legacy={repositoryId:repo.id,id,at:complete.at,branches:bounded}
+  for (const rows of [branches,bounded]) {
+    remote.files.set(path,{...legacy,branches:rows})
+    await assert.rejects(strict(),/incomplete/)
+  }
+  remote.files.set(path,{...legacy,complete:true})
+  assert.equal((await strict())[0].branches?.length,maxPresenceBranches)
+  remote.files.set(path,{...legacy,complete:true,id:peerId})
+  await assert.rejects(strict(),/identity changed/)
+})
+
+test('a future peer heartbeat blocks cleanup and survives another workstation publishing',async()=>{
+  const clock=Date.now,now=clock(),remote=presenceRepo()
+  const peer={id:peerId,name:'Peer',at:now+20_000,assigned:1,branches}
+  const strict=()=>syncPresence(remote.gh,repo.id,undefined,'account',{requireCompleteRead:true})
+  try {
+    Date.now=()=>peer.at
+    await syncPresence(remote.gh,repo.id,peer)
+    Date.now=()=>now
+    await assert.rejects(strict(),/ahead/)
+    await syncPresence(remote.gh,repo.id,{id,name:'Studio',at:now,assigned:0,branches:[]})
+    Date.now=()=>peer.at
+    assert.deepEqual((await strict()).find(row=>row.id===peerId),peer)
+  } finally {Date.now=clock}
+})
+
 test('explicit consent enriches a name-only heartbeat immediately and at most once per interval, even for an empty observation',async()=>{
   const now=Date.now()
   const own={id,assigned:0,name:'Studio',at:now-2000}

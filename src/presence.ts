@@ -43,8 +43,8 @@ export function recentPresence(at:number, now=Date.now()) {
 }
 
 export function currentNames(rows:ReportedStation[], now=Date.now()):ReportedStation[] {
-  return rows.map(({name,branches,...row})=>workstationName(name) && recentPresence(row.at,now)
-    ? {...row,name,...(validBranches(branches) ? {branches} : {})} : row)
+  return rows.map(({name,branches,branchesPartial,...row})=>workstationName(name) && recentPresence(row.at,now)
+    ? {...row,name,...(validBranches(branches) ? {branches,...(branchesPartial ? {branchesPartial} : {})} : {})} : row)
 }
 function validStation(row: Station, now: number) {
   return row && typeof row.id === 'string' && uuid.test(row.id) && Number.isSafeInteger(row.assigned) && row.assigned >= 0 &&
@@ -54,12 +54,15 @@ function validStation(row: Station, now: number) {
 
 type PresenceBlob = { __typename:string; isTruncated:boolean; byteSize:number; text:string } | null
 type NamedReport = {id:string; at:number; name:string}
-function namedReports(blob:PresenceBlob, repositoryId:string): NamedReport[] {
+function namedReports(blob:PresenceBlob, repositoryId:string, strict:boolean): NamedReport[] {
   if (blob===null) return []
   if (blob?.__typename!=='Blob' || blob.isTruncated!==false || !Number.isSafeInteger(blob.byteSize) ||
       blob.byteSize>16384 || typeof blob.text!=='string' || Buffer.byteLength(blob.text)>16384) throw new Error('Unreadable workstation names')
   const data=JSON.parse(blob.text)
-  if (data?.repositoryId!==repositoryId) return []
+  if (data?.repositoryId!==repositoryId) {
+    if (strict) throw new Error('Workstation names belong to another repository')
+    return []
+  }
   if (!Array.isArray(data.reports) || data.reports.length>32) throw new Error('Invalid workstation names')
   const reports:NamedReport[]=data.reports
   if (reports.some(r=>!r || typeof r.id!=='string' || !uuid.test(r.id) || !Number.isSafeInteger(r.at) || r.at<=0 || !workstationName(r.name)) ||
@@ -88,8 +91,9 @@ export async function syncPresence(gh: GhRunner, repositoryId: string, own?: Rep
   {requireCompleteRead = false}: {requireCompleteRead?:boolean} = {}) {
   const name=own?.name
   if (own) {
-    const {name:reportedName,branches,...anonymous}=own
+    const {name:reportedName,branches,branchesPartial,...anonymous}=own
     if (!validStation(anonymous,Date.now()) || (reportedName!==undefined && !workstationName(reportedName)) ||
+        (branchesPartial!==undefined && (branchesPartial!==true || branches===undefined)) ||
         (branches!==undefined && (!reportedName || !recentPresence(own.at) || !validBranches(branches))))
       throw new Error('Invalid workstation sample')
   }
@@ -129,9 +133,11 @@ export async function syncPresence(gh: GhRunner, repositoryId: string, own?: Rep
     const older = samples(result.node.legacy,true)
     let rows = samples(result.node.object,false)
     let reports:NamedReport[]=[]
-    try { reports=namedReports(result.node.names,repositoryId) }
+    try { reports=namedReports(result.node.names,repositoryId,requireCompleteRead) }
     catch (error) { if (name || requireCompleteRead) throw error } // Anonymous coordination survives an unreadable optional name file.
+    if (requireCompleteRead && rows.some(row=>row.at>Date.now())) throw new Error('Peer heartbeat is ahead of the local clock')
     const details=new Map<string,Branch[]>()
+    const incomplete=new Set<string>()
     const named=rows.filter(row=>recentPresence(row.at) && reports.some(r=>r.id===row.id && r.at===row.at))
     let ownDetailsRead=!named.some(row=>row.id===own?.id)
     if (named.length) {
@@ -149,6 +155,8 @@ export async function syncPresence(gh: GhRunner, repositoryId: string, own?: Rep
         }
         try {
           const data=JSON.parse(blob.text)
+          if (requireCompleteRead && (data?.repositoryId!==repositoryId || data.id!==row.id ||
+              !Number.isSafeInteger(data.at) || data.at>row.at)) throw new Error('Peer branch report identity changed')
           if (data?.repositoryId===repositoryId && data.id===row.id && data.at===row.at) {
             if (!validBranches(data.branches)) {
               if (requireCompleteRead) throw new Error('Invalid presence branches')
@@ -158,7 +166,11 @@ export async function syncPresence(gh: GhRunner, repositoryId: string, own?: Rep
             const valid=validBranches(activity) && JSON.stringify(workingBranches(activity))===JSON.stringify(data.branches) &&
               activity.every(b=>!b.forecast || b.forecast.observedAt<=row.at)
             if (requireCompleteRead && activity!==undefined && !valid) throw new Error('Invalid presence activity')
-            details.set(row.id,valid ? activity : data.branches)
+            const observed:Branch[]=valid ? activity : data.branches
+            // Legacy reports can also omit active branches below the display limit.
+            if (requireCompleteRead && data.complete!==true) throw new Error('Peer branch inventory is incomplete')
+            if (data.complete!==true && (data.complete!==undefined || observed.length>=maxPresenceBranches)) incomplete.add(row.id)
+            details.set(row.id,observed)
           }
         } catch (error) { if (requireCompleteRead) throw error }
       })
@@ -171,7 +183,7 @@ export async function syncPresence(gh: GhRunner, repositoryId: string, own?: Rep
       return currentNames([...stations.values()].map(row=>{
         const report=reports.find(r=>r.id===row.id && r.at===row.at)
         const branches=rows.includes(row) && details.get(row.id)
-        return report ? {...row,name:report.name,...(branches ? {branches} : {})} : row
+        return report ? {...row,name:report.name,...(branches ? {branches,...(incomplete.has(row.id) ? {branchesPartial:true as const} : {})} : {})} : row
       }))
     }
     if (!own) return visible()
@@ -179,7 +191,8 @@ export async function syncPresence(gh: GhRunner, repositoryId: string, own?: Rep
     // A newly consented sample, including a confirmed empty list, spends one early write.
     const enrich=previous && own.at>=previous.at && own.branches!==undefined && ownDetailsRead && !details.has(own.id)
     const old=details.get(own.id)
-    const changed=previous && old && own.branches && JSON.stringify(old)!==JSON.stringify(own.branches)
+    const changed=previous && old && own.branches &&
+      (incomplete.has(own.id)!==!!own.branchesPartial || JSON.stringify(old)!==JSON.stringify(own.branches))
     const dueChange=changed && own.at-previous.at>=60_000
     if (previous && own.at - previous.at < presenceInterval && !enrich && !dueChange) return visible()
     rows = rows.filter(row => row.id !== own.id && own.at - row.at < 7 * 86400_000)
@@ -187,7 +200,9 @@ export async function syncPresence(gh: GhRunner, repositoryId: string, own?: Rep
     rows.push({id:own.id,assigned:own.assigned,at:own.at})
     const variables:Record<string,string>={ref:ref.id,oid:ref.target.oid,path,content:Buffer.from(JSON.stringify(rows)).toString('base64')}
     if (name) {
-      reports=reports.filter(r=>r.id!==own.id && recentPresence(r.at) && rows.some(row=>row.id===r.id && row.at===r.at))
+      // A peer's accepted heartbeat can be slightly ahead of this writer's clock.
+      // Keep its name binding until expiry so its branch report remains discoverable.
+      reports=reports.filter(r=>r.id!==own.id && Date.now()-r.at<3*presenceInterval && rows.some(row=>row.id===r.id && row.at===r.at))
       reports.push({id:own.id,at:own.at,name})
       variables.namesPath=namePath
       variables.names=Buffer.from(JSON.stringify({repositoryId,reports})).toString('base64')
@@ -195,12 +210,14 @@ export async function syncPresence(gh: GhRunner, repositoryId: string, own?: Rep
     let extraVariables=name ? ',$names:Base64String!,$namesPath:String!' : ''
     let extraFile=name ? ',{path:$namesPath,contents:$names}' : ''
     details.delete(own.id)
+    if (own.branchesPartial) incomplete.add(own.id)
+    else incomplete.delete(own.id)
     if (own.branches!==undefined) {
       details.set(own.id,own.branches)
       variables.branchesPath=branchesPath(own.id)
       const legacy=workingBranches(own.branches)
       const extended=own.branches.some(b=>b.forecast || b.state || b.issue || b.unavailable)
-      variables.branches=Buffer.from(JSON.stringify({repositoryId,id:own.id,at:own.at,branches:legacy,
+      variables.branches=Buffer.from(JSON.stringify({repositoryId,id:own.id,at:own.at,branches:legacy,complete:!own.branchesPartial,
         ...(extended ? {activity:own.branches} : {})})).toString('base64')
       extraVariables+=',$branches:Base64String!,$branchesPath:String!'
       extraFile+=',{path:$branchesPath,contents:$branches}'

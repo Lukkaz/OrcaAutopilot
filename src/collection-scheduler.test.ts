@@ -63,7 +63,7 @@ async function fixture() {
         names:blob({repositoryId:state.repoId,reports:[{id,at,name:'Studio Two'}]}),legacy:null}})
       assert.ok(query.includes('b0:object'))
       if (state.unreadablePresence) throw new Error('Private presence read failed')
-      return reply({node:{b0:blob({repositoryId:state.repoId,id,at,branches:[{branch:state.peerBranch,provider:'Codex'}]})}})
+      return reply({node:{b0:blob({repositoryId:state.repoId,id,at,complete:true,branches:[{branch:state.peerBranch,provider:'Codex'}]})}})
     }
     state.queries.push(identity ? 'authority' : 'collection')
     const repository = {id:state.repoId,nameWithOwner:state.repo,isFork:false,isArchived:false,

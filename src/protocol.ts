@@ -66,7 +66,7 @@ export interface DashboardTask {
 export type TurnForecast = {percentRemaining:number; finishAt:number; observedAt:number; samples:number}
 export type StationBranch = {branch:string; provider:string; forecast?:TurnForecast; issue?:number; state?:'waiting'|'blocked';
   unavailable?:'insufficient-history'|'insufficient-tail'}
-export type Station = { id: string; at: number; assigned: number; name?: string; branches?: StationBranch[] }
+export type Station = { id: string; at: number; assigned: number; name?: string; branches?: StationBranch[]; branchesPartial?: true }
 export type SourceStatus = 'current' | 'partial' | 'unavailable'
 export interface OverviewProject {
   registeredOrigin?: true

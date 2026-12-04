@@ -21,7 +21,9 @@ If the rules API is unavailable for a live branch, the collector requires GitHub
 
 GitHub PR state, protection, local workspace occupancy and the remote ref live in different systems. Each check observes current state, and the lease makes the tip comparison atomic on the Git server. A newly opened PR or a new checkout can still race the final observation. An offline or unregistered clone can have unpushed work that other machines cannot see.
 
-Before a remote deletion, Autopilot reads any branch activity that workstations have shared for that repository. A recent report naming the exact branch keeps the ref. A failed presence read also keeps the ref for that pass. When the presence branch is absent, the other checks proceed. This check can only observe activity that workstations have shared.
+Before a remote deletion, Autopilot reads the branch activity shared for that repository. A recent report naming the branch keeps the ref. An incomplete report, an unreadable response or a peer heartbeat ahead of the local clock also defers deletion for that pass. The dashboard can still display the rows a peer successfully observed. A detached Git operation in another registered checkout of the same repository also holds deletion. When the presence branch is absent, the local and GitHub checks still run. Offline and unshared workstation activity is outside this check.
+
+During a rolling upgrade, branch reports from older versions remain visible. A 0.1.17 collector defers remote deletion while a recent shared report has no completeness flag. Upgrade both workstations for the same protection in both directions.
 
 ## Scan limits and receipts
 

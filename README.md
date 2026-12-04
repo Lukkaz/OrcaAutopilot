@@ -7,12 +7,14 @@ Autopilot is an independent Orca Desktop plugin for developers who share a GitHu
 Run this on the computer running Orca Desktop **1.4.287 or later**. Review the access request and run the approval command Orca prints.
 
 ```sh
-orca plugin install Lukkaz/OrcaAutopilot
+orca plugin install lukkaz.autopilot --catalog community
 ```
 
 Open **Autopilot** in Orca’s right sidebar. Its project picker follows the active workspace in Orca’s left sidebar. You can still choose **All** or browse another project manually. That choice stays in place until you switch to a different project on the left. For GitHub activity, the project needs a GitHub.com `origin` and a GitHub CLI (`gh`) login with read access.
 
-To update an existing installation, run `orca plugin update lukkaz.autopilot`. On Linux outside an Orca terminal, use `orca-ide` for Orca commands. You can also install from the ZIP attached to each release. [Latest release](https://github.com/Lukkaz/OrcaAutopilot/releases/latest) · [Installation and team setup](docs/TEAM-SETUP.md)
+For automatic updates, leave **Settings → Plugins → Plugin settings → Update plugins automatically** on. Orca checks at startup and every six hours. A new community release becomes eligible after Orca’s 12-hour hold. Updates that need more access wait for review. [Orca’s update policy](https://github.com/stablyai/orca/blob/main/docs/reference/plugin-authoring.md)
+
+**Already installed with `Lukkaz/OrcaAutopilot`?** When the community listing shows your installed version or newer, run the install command above once to switch the same plugin to catalog updates. On Linux outside an Orca terminal, use `orca-ide` for Orca commands. [Team setup and migration](docs/TEAM-SETUP.md#install-on-each-machine) · [Latest release and ZIP](https://github.com/Lukkaz/OrcaAutopilot/releases/latest)
 
 Installing or updating also starts periodic cleanup for eligible merged branches in visible local GitHub projects. Each checkout starts with a prospective baseline. The collector verifies GitHub and local Git state before deleting a ref, and keeps checked-out or changed branches. [Branch cleanup and eligibility](docs/BRANCH-CLEANUP.md)
 

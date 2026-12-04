@@ -8,13 +8,14 @@ type Board=Map<string,Station[]>
 const stationName='Studio 2'
 const installation='aa967513-e2e5-4000-b106-b106a41c0bab'
 
-async function desktop(board:Board,storage:Record<string,JsonValue>={}) {
+async function desktop(board:Board,storage:Record<string,JsonValue>={},extraBranches:string[]=[]) {
   const host=mockHost({capabilities:['workspace:read','agent:read','storage:own'],storage,results:{
     'project.list':{projects:['a','b'].map(id=>({id,path:id,name:id,hostId:'local',kind:'git'})),truncated:false},
     'workspace.list':{workspaces:[
       {id:'a-local',projectId:'a',branch:'refs/heads/feature/a',hostId:'local'},
       {id:'a-remote',projectId:'a',branch:'feature/remote',hostId:'ssh:studio'},
-      {id:'b-local',projectId:'b',branch:'feature/b',hostId:'local'}
+      {id:'b-local',projectId:'b',branch:'feature/b',hostId:'local'},
+      ...extraBranches.map((branch,i)=>({id:'extra-'+i,projectId:'a',branch,hostId:'local'}))
     ].map(w=>({...w,kind:'worktree',path:'private',name:'worktree'})),truncated:false},
     'agents.list':{agents:[
       {terminalId:'one',state:'working',agent:'codex'},
@@ -97,6 +98,17 @@ test('fresh desktops exchange consented working branches while scheduler discove
     await producer.runtime.poll()
     assert.equal(producer.calls.filter(c=>c.own).length,2)
   } finally {Date.now=clock;await producer.worker.deactivate();await reader.worker.deactivate()}
+})
+
+test('a workstation reports incomplete coverage when the seventeenth active branch is omitted',async()=>{
+  const producer=await desktop(new Map(),{},Array.from({length:16},(_,i)=>'extra/'+i))
+  try {
+    const repository=(await producer.select('a')).presence!.target
+    await producer.worker.request('dashboard.action',{type:'setPresence',repository,enabled:true,shareName:stationName,shareBranches:true})
+    const sample=producer.calls.find(call=>call.own)?.own
+    assert.equal(sample?.branches?.length,16)
+    assert.equal(sample?.branchesPartial,true)
+  } finally {await producer.worker.deactivate()}
 })
 
 test('heartbeat verifies origin, repository node and account after switching and backs off failed writes',async()=>{

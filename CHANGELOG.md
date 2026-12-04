@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.17
+
+- Install Autopilot through Orca’s built-in community catalog for automatic updates. Existing Git installations can switch in place once the catalog offers their installed version or newer.
+- Peer cleanup checks defer deletion when a shared branch list is incomplete, ambiguously bound, or ahead of the local clock. A sibling checkout undergoing a Git operation is also protected.
+- Native turn estimates now record completions that arrive while Orca is reading agent state.
+
 ## 0.1.16
 
 - Assignment progress now includes a finish-time estimate based on measured work. Selected projects retain recent percentages when an agent waits or pauses. Directly launched agents can show linked GitHub sub-issue counts, an issue ETA when closures follow a steady pace, and a separately labeled forecast for the current agent turn.
