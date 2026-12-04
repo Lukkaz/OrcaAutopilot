@@ -9,7 +9,7 @@ import type { RepositoryActivity } from './repository-activity'
 import { projectActivity } from './project-activity'
 import { assignmentRoles } from './assignment-effort'
 import {branchFreshFor} from './forecast-display'
-import { projectActiveBranches, compactTeamRoster, type RosterStation } from './agent-roster'
+import { projectActiveBranches, compactTeamRoster, resetBranchPage, type RosterStation } from './agent-roster'
 import { inspectTimelineAgent, resetTimelineActions, timelineList, timelineRows } from './all-timeline'
 import { contributors } from './contributors'
 import { collectRepositoryWork, linkedPulls, repositoryWork, resetRepositoryView, restoreRepositoryView, syncIssueSource, type RepositorySource, type RepositoryWork } from './repository-work'
@@ -34,6 +34,7 @@ const repositoryRead=repositoryStore.value
 let repositoryVersion = 0
 let lastRepositoryRead = 0
 let readingRepository = false
+let manualRefresh: {projectId:string|null; done:Promise<void>}|undefined
 // Independent readers can build the same JSON record in a different field order.
 function samePayload(previous:unknown, next:unknown):boolean {
   if (previous===next) return true
@@ -46,29 +47,51 @@ function samePayload(previous:unknown, next:unknown):boolean {
   return keys.length===Object.keys(right).length && keys.every(key=>Object.hasOwn(right,key) && samePayload(left[key],right[key]))
 }
 function eligibleRepository(p:Project | undefined) { return !!p && p.local && !p.hidden && p.kind==='git' }
+function hasGoalEvidence(activity:RepositoryActivity) {
+  return !!activity.closedIssues?.length || activity.issues.some(issue=>issue.subIssues)
+}
+function goalEvidenceFresh(activity:RepositoryActivity,now:number) {
+  return activity.observedAt<=now && now-activity.observedAt<branchFreshFor
+}
 function activityContent(activity:RepositoryActivity|undefined) {
-  return activity && {...activity,observedAt:undefined}
+  return activity && {...activity,observedAt:hasGoalEvidence(activity) && goalEvidenceFresh(activity,Date.now())}
 }
 function identityExpired(projectId:string,activity:RepositoryActivity|undefined,report:Overview|null) {
   return !!(activity && report && report.observedAt>=activity.observedAt &&
     report.projects.some(p=>p.projectId===projectId && !p.repository))
 }
+function panelVisible() {
+  return !!operatorPanel && !operatorPanel.signal.aborted && read(operatorPanel.visible)
+}
+function issueListVisible() { return panelVisible() && !read(drawer) }
 async function refreshRepository(id:string|null, invalidate=false, fresh=false) {
-  const version=++repositoryVersion
   const project=read(inventory)?.projects.find(p=>p.id===id)
   const previous=read(repositoryRead)
+  const version=++repositoryVersion
   if (!id || !eligibleRepository(project)) {
     readingRepository=false
-    if (previous) repositoryStore.replace(null)
+    if (previous) {
+      resetRepositoryView()
+      repositoryStore.replace(null)
+    }
     return
   }
-  readingRepository=true
-  lastRepositoryRead=Date.now()
-  if (invalidate || previous?.projectId!==id) repositoryStore.replace({projectId:id,loading:true})
+  if (invalidate || previous?.projectId!==id) {
+    if (invalidate) resetRepositoryView()
+    repositoryStore.replace({projectId:id,loading:true})
+  }
+  readingRepository=panelVisible()
+  if (!readingRepository) return
   try {
     const result=await plugin.request('dashboard.repositoryActivity',{projectId:id,...(fresh?{refresh:true}:{})})
     if (version!==repositoryVersion || read(selectedProject)!==id) return
-    syncIssueSource(id,result,fresh)
+    const prior=previous?.activity
+    if (prior && (prior.repository!==result.repository || prior.issuePage && result.issuePage &&
+      (prior.issuePage.viewerId!==result.issuePage.viewerId || prior.issuePage.repositoryId!==result.issuePage.repositoryId))) {
+      resetRepositoryView()
+    }
+    await syncIssueSource(id,result,fresh,issueListVisible)
+    if (version!==repositoryVersion || read(selectedProject)!==id) return
     const cached=read(repositoryRead)?.activity
     const report=read(overview)
     repositoryStore.replace({projectId:id,activity:result,loading:false},
@@ -77,12 +100,12 @@ async function refreshRepository(id:string|null, invalidate=false, fresh=false) 
   } catch (cause) {
     if (version===repositoryVersion && read(selectedProject)===id) {
       syncIssueSource(id)
-      lastRepositoryRead=Date.now()
       const failed={projectId:id,loading:false,failure:cause instanceof Error?cause.message:String(cause)}
       if (!samePayload(read(repositoryRead),failed)) repositoryStore.replace(failed)
     }
   } finally {
     if (version===repositoryVersion) {
+      lastRepositoryRead=Date.now()
       readingRepository=false
       reconcileOperatorSelection()
     }
@@ -105,15 +128,30 @@ let returnVersion = 0
 let syncFocusedProject: (()=>void) | undefined
 let pendingProfile:string|null=null
 let lastOverviewRequest = 0
+let overviewVersion=0
+let observationsStarted=false
+let overviewScope:string|null|undefined
+let loadedOverviewScope:string|null|undefined
+const activeRefreshMs = 60_000
 const idleRefreshMs = 5 * 60_000
-function overviewRefreshDue(now:number) {
+function refreshInterval(now:number) {
   const report=read(overview)
+  const selected=read(selectedProject)
+  const local=read(snapshot)
+  const selectedActivity=read(repositoryRead)
+  if (selected && selectedActivity?.projectId===selected && selectedActivity.activity?.pulls.some(pr=>!pr.merged)) return activeRefreshMs
   const eligible=report && !read(overviewError) && now-report.observedAt<idleRefreshMs
-  const active=eligible && (report.projects.some(project=>project.repositoryActivity?.pulls.some(pr=>!pr.merged)) ||
-    !report.partial && (read(snapshot)?.status==='Running' ||
-      report.projects.some(project=>project.sources.tasks==='current' && project.tasks.some(task=>assignmentRoles.has(task.state)))))
-  const watchingTeam=eligible && report.projects.some(p=>p.sources.stations==='current' && (p.observationOnly || p.stations.some(s=>s.name)))
-  return !readingOverview && now-lastOverviewRequest >= (active ? 30_000 : watchingTeam ? 60_000 : idleRefreshMs)
+  const projects=report?.projects.filter(p=>!selected || p.projectId===selected) ?? []
+  const directory=read(inventory)
+  const nativeWork=directory?.projects.some(p=>(!selected || p.id===selected) && eligibleRepository(p) && (p.working ?? 0)>0) ||
+    directory?.nativeSessions?.some(s=>(!selected || s.projectId===selected) && s.local && s.branch && s.state==='working' &&
+      eligibleRepository(directory.projects.find(p=>p.id===s.projectId)))
+  const active=eligible && (projects.some(project=>project.repositoryActivity?.pulls.some(pr=>!pr.merged)) ||
+    !report.partial && (nativeWork || local?.status==='Running' && (!selected || local.repositoryId===selected) ||
+      projects.some(project=>project.sources.tasks==='current' && project.tasks.some(task=>assignmentRoles.has(task.state)))))
+  const watchingTeam=eligible && projects.some(p=>p.sources.stations==='current' && p.stations.some(s=>s.name && s.at<=now &&
+    now-s.at<branchFreshFor && (s.assigned>0 || s.branches?.some(b=>!b.state))))
+  return active || watchingTeam ? activeRefreshMs : idleRefreshMs
 }
 function overviewContent(report:Overview) {
   // The overview contract carries a single repository activity per GitHub origin.
@@ -121,17 +159,18 @@ function overviewContent(report:Overview) {
     ...project,repositoryActivity:activityContent(project.repositoryActivity)
   }))}
 }
-async function refreshOverview() {
-  if (readingOverview) return
-  const version=panelVersion
+async function refreshOverview(fresh=false) {
+  const selected=read(selectedProject)
+  if (!panelVisible() || readingOverview && overviewScope===selected && !fresh) return
+  const version=++overviewVersion
+  overviewScope=selected
   readingOverview=true
-  lastOverviewRequest=Date.now()
   const initial=!read(overview) && !read(overviewError)
   if (initial) set(overviewLoading,true)
   try {
-    const result = await plugin.request('dashboard.overview')
-    if (version!==panelVersion) return
-    const selected=read(selectedProject)
+    const result = await plugin.request('dashboard.overview',{...(selected && {projectId:selected}),...(fresh && {refresh:true})})
+    if (version!==overviewVersion || selected!==read(selectedProject)) return
+    loadedOverviewScope=selected
     const previous=read(overview)
     const before=previous?.projects.find(p=>p.projectId===selected)
     const after=result.projects.find(p=>p.projectId===selected)
@@ -141,20 +180,19 @@ async function refreshOverview() {
       !samePayload(workflowContent(data,previous),workflowContent(data,result)) ||
       !!cached && identityExpired(cached.projectId,cached.activity,previous)!==identityExpired(cached.projectId,cached.activity,result))
     const previousOrigin=before?.repository ?? read(repositoryRead)?.activity?.repository
-    if (selected && previousOrigin?.toLowerCase()!==after?.repository?.toLowerCase() && (before || after)) {
+    if (selected && previousOrigin && previousOrigin.toLowerCase()!==after?.repository?.toLowerCase() && (before || after)) {
       void refreshRepository(selected,true)
     }
     if (read(overviewError)) set(overviewError,'')
-    if (result.partial) lastOverviewRequest=Date.now()
   } catch (cause) {
-    if (version!==panelVersion) return
-    lastOverviewRequest=Date.now()
+    if (version!==overviewVersion) return
     set(overviewError,cause instanceof Error ? cause.message : String(cause))
   }
   finally {
-    if (version===panelVersion) {
+    if (version===overviewVersion) {
       readingOverview=false
-      if (initial) set(overviewLoading,false)
+      lastOverviewRequest=Date.now()
+      if (read(overviewLoading)) set(overviewLoading,false)
       reconcileOperatorSelection()
     }
   }
@@ -168,7 +206,34 @@ function freshnessChanged(from:number, now:number) {
       (eta && (crossed(eta) || crossed(effort.observedAt+5*60_000)))))
   const claimsChanged=(claims:OverviewProject['claims'])=>claims.some(claim=>crossed(claim.expiresAt) ||
     crossed(claim.heartbeatAt) || crossed(claim.heartbeatAt+15*60_000))
-  const issueTimesChanged=(activity?:RepositoryActivity)=>activity?.issues.some(issue=>issue.subIssues?.eta && crossed(issue.subIssues.eta))
+  function issueTimesChanged(activity?:RepositoryActivity) {
+    if (!activity || read(drawer) || !hasGoalEvidence(activity)) return false
+    const fresh=goalEvidenceFresh(activity,now)
+    const expiry=goalEvidenceFresh(activity,from)!==fresh
+    if (!expiry && !fresh) return false
+    const changed=new Set<number>()
+    if (expiry) for (const issue of activity.closedIssues ?? []) changed.add(issue.number)
+    for (const issue of activity.issues) {
+      if (!issue.subIssues) continue
+      const finish=issue.goalEta
+      if (expiry || issue.subIssues.eta && crossed(issue.subIssues.eta) || typeof finish==='number' && finish>from &&
+          Math.ceil((finish-from)/60_000)!==Math.ceil((finish-now)/60_000)) changed.add(issue.number)
+    }
+    if (!changed.size) return false
+    const repository=activity.repository.toLowerCase()
+    for (const session of read(inventory)?.nativeSessions ?? []) {
+      if ((!selected || selected===session.projectId) && session.local && session.branch && session.state!=='done' &&
+          session.linkedIssue?.repository.toLowerCase()===repository && changed.has(session.linkedIssue.number)) return true
+    }
+    function sharedChanged(claims:OverviewProject['claims'],stations:OverviewProject['stations']) {
+      return claims.some(c=>changed.has(c.issue)) || stations.some(s=>s.branches?.some(b=>b.issue && changed.has(b.issue)))
+    }
+    for (const project of read(overview)?.projects ?? []) {
+      if ((!selected || selected===project.projectId) && project.repository.toLowerCase()===repository && sharedChanged(project.claims,project.stations)) return true
+    }
+    return data && (!selected || data.repositoryId===selected) && repositoryOrigin(data)===repository &&
+      sharedChanged(data.ledger?.claims ?? [],data.presence?.rows ?? [])
+  }
   const stationsChanged=(stations:OverviewProject['stations'])=>stations.some(station=>crossed(station.at+30*60_000) ||
     (station.branches?.length && (crossed(station.at+branchFreshFor) || station.branches.some(b=>b.forecast &&
       (crossed(b.forecast.finishAt) || crossed(b.forecast.observedAt+branchFreshFor))))))
@@ -196,7 +261,7 @@ function inventoryUpdate(value: ProjectInventory) {
   lastInventoryAt=now
   if (read(inventoryError)) set(inventoryError,'')
   const after=value.projects.find(p=>p.id===selected)
-  if (selected && eligibleRepository(before)!==eligibleRepository(after)) void refreshRepository(selected)
+  if (observationsStarted && selected && eligibleRepository(before)!==eligibleRepository(after)) void refreshRepository(selected)
   syncFocusedProject?.()
   reconcileOperatorSelection()
 }
@@ -214,6 +279,17 @@ async function refreshInventory() {
       set(inventoryError,cause instanceof Error ? cause.message : String(cause))
     }
   } finally { if (generation===panelVersion) set(inventoryLoading,false) }
+}
+function refreshManually() {
+  if (!panelVisible()) return
+  const projectId=read(selectedProject)
+  if (manualRefresh?.projectId===projectId) return manualRefresh.done
+  const done=Promise.all([refreshInventory(),refreshOverview(true),refreshRepository(projectId,false,true),
+    request(undefined,undefined,true)]).then(()=>{}).finally(()=>{
+    if (manualRefresh?.done===done) manualRefresh=undefined
+  })
+  manualRefresh={projectId,done}
+  return done
 }
 const snapshotStore=observations<DashboardSnapshot>()
 const snapshot=snapshotStore.value
@@ -444,7 +520,7 @@ function receive(next: DashboardSnapshot) {
     const previousOrigin=sameProject ? repositoryOrigin(current) : undefined
     const changedNode=sameProject && !!current.issueRepository && current.issueRepository.nodeId!==next.issueRepository?.nodeId
     const changedOrigin=previousOrigin!==nextOrigin && (!nextOrigin || nextOrigin!==cachedOrigin)
-    if (changedNode || changedOrigin) {
+    if (observationsStarted && (changedNode || changedOrigin)) {
       void refreshRepository(next.repositoryId,true)
     }
   }
@@ -456,7 +532,8 @@ function repositoryOrigin(data:DashboardSnapshot) {
   return (repositoryOf(data) ?? data.readiness.find(item=>item.label==='GitHub origin' && item.ready)?.detail)?.toLowerCase()
 }
 
-async function request(action?: Extract<DashboardAction,{type:'emergencyStop'|'selectRepository'|'task'}>, expectedProject?: string | null) {
+async function request(action?: Extract<DashboardAction,{type:'emergencyStop'|'selectRepository'|'task'}>, expectedProject?: string | null,fresh=false) {
+  if (!action && !panelVisible()) return
   const isStop = action?.type === 'emergencyStop'
   if (isStop && action.projectId !== read(snapshot)?.repositoryId) return
   if (action && !isStop && action.type !== 'selectRepository' &&
@@ -468,7 +545,7 @@ async function request(action?: Extract<DashboardAction,{type:'emergencyStop'|'s
   if (action) set(pending, true)
   if (read(error)) set(error, '')
   try {
-    const answer = action ? await plugin.request('dashboard.action', action) : await plugin.request('dashboard.get')
+    const answer = action ? await plugin.request('dashboard.action', action) : await plugin.request('dashboard.get',fresh?{refresh:true}:{})
     if (version===panelVersion) receive(answer)
   } catch (cause) {
     if (version===panelVersion && (action?.type!=='selectRepository' || action.repositoryId===read(selectedProject)))
@@ -490,7 +567,7 @@ function followWorkspace(ctx:PanelContext, initialVersion:number) {
   let selectionAtRead=initialVersion
   function sync() {
     const directory=read(inventory)
-    if (ctx.signal.aborted || !directory || focused===undefined) return
+    if (ctx.signal.aborted || !panelVisible() || !directory || focused===undefined) return
     const entry=directory.projects.find(p=>p.id===focused)
     if (focused && !entry && directory.directoryPartial && shown===focused) return
     const id=entry && !entry.hidden ? entry.id : null
@@ -498,7 +575,6 @@ function followWorkspace(ctx:PanelContext, initialVersion:number) {
     shown=id
     if (selectionAtRead===returnVersion && read(selectedProject)!==id) {
       displayProject(id)
-      void refreshRepository(id)
       pendingProfile=id
       void alignSelectedProfile()
     }
@@ -533,9 +609,10 @@ function followWorkspace(ctx:PanelContext, initialVersion:number) {
     sync()
     if (retryLookup) void observe(undefined)
   }
-  ctx.subscriptions.push(on('workspace.changed',({context})=>{ void observe(context===null ? null : context.workspaceId) }))
+  let initial:Promise<void>|undefined
+  ctx.subscriptions.push(on('workspace.changed',({context})=>{ initial=observe(context===null ? null : context.workspaceId) }))
   // Some panel mounts attach to a host that already has a workspace open.
-  if (!sequence) void observe(undefined)
+  return initial ?? observe(undefined)
 }
 
 export function setup(ctx: PanelContext) {
@@ -544,6 +621,12 @@ export function setup(ctx: PanelContext) {
   inventoryVersion++
   readingRepository=false
   readingOverview=false
+  observationsStarted=false
+  manualRefresh=undefined
+  overviewScope=undefined
+  loadedOverviewScope=undefined
+  overviewVersion++
+  set(overviewLoading,false)
   inventoryStore.replace(null)
   set(inventoryLoading,false)
   set(inventoryError,'')
@@ -557,44 +640,68 @@ export function setup(ctx: PanelContext) {
   repositoryVersion++
   repositoryStore.replace(null)
   resetRepositoryView()
+  resetBranchPage()
   resetTimelineActions()
   set(projectMenu,null)
   set(drawer,null)
   ctx.subscriptions.push(plugin.on('operator.open',openOperator),plugin.on('dashboard.changed', receive), plugin.on('dashboard.inventoryChanged',value=>{
     inventoryUpdate(value)
-    if (overviewRefreshDue(Date.now())) void refreshOverview()
+    if (!panelVisible()) return
+    if (!observationsStarted) { start();return }
+    const now=Date.now()
+    const interval=refreshInterval(now)
+    if (!readingOverview && (overviewScope!==read(selectedProject) || now-lastOverviewRequest >= (read(overviewError)?idleRefreshMs:interval))) void refreshOverview()
     const selected=read(selectedProject)
     const latest=read(repositoryRead)
-    if (selected && latest?.projectId===selected && !readingRepository &&
-        Date.now()-lastRepositoryRead >= (latest.failure ? idleRefreshMs : 30_000)) void refreshRepository(selected)
+    if (selected && eligibleRepository(value.projects.find(p=>p.id===selected)) && !readingRepository &&
+        (!latest || latest.loading || now-lastRepositoryRead >= (latest.failure ? idleRefreshMs : interval))) void refreshRepository(selected)
   }))
   resetOperatorSelection()
   set(taskPage,0)
-  void refreshOverview()
   const version=++returnVersion
   const directory=refreshInventory()
-  followWorkspace(ctx,version)
-  void Promise.all([plugin.request('dashboard.takeTasksReturn'),directory]).then(([back])=>{
-    if (!back || ctx.signal.aborted || version!==returnVersion || Date.now()>=back.expiresAt) return
-    const {target,activity}=back
-    if (!eligibleRepository(read(inventory)?.projects.find(p=>p.id===target.projectId)) ||
-        !matchesTasksReturn(activity,target,back.issueContinuation)) return
-    returnVersion++ // A restored item wins over the initial workspace observation.
-    if (target.surface==='all') {
-      if (read(selectedProject)!==null) { displayProject(null); void refreshRepository(null) }
-      const kind=target.group==='issues'?'issue':'pr'
-      set(taskPage,target.page)
-      set(expandedTask,target.repository.toLowerCase()+(kind==='issue'?'/issues/':'/pull/')+target.number)
-      void inspectTimelineAgent({projectId:target.projectId,repository:target.repository,number:target.number,kind})
-      return
-    }
-    displayProject(target.projectId)
-    lastRepositoryRead=Date.now()
-    repositoryVersion++
-    repositoryStore.replace({projectId:target.projectId,activity,loading:false})
-    restoreRepositoryView(target,activity,back.issueContinuation)
-  }).catch(()=>{ /* A missing return record or unavailable repository leaves the initial All view. */ })
-  void request()
+  const focus=followWorkspace(ctx,version)
+  let starting=false
+  function start() {
+    if (starting || observationsStarted || !panelVisible()) return
+    starting=true
+    void request()
+    void Promise.all([plugin.request('dashboard.takeTasksReturn').catch(()=>null),directory,focus]).then(([back])=>{
+      if (ctx.signal.aborted || operatorPanel!==ctx) return
+      starting=false
+      if (!panelVisible()) return
+      observationsStarted=true
+      const restored=back && version===returnVersion && Date.now()<back.expiresAt &&
+        eligibleRepository(read(inventory)?.projects.find(p=>p.id===back.target.projectId)) &&
+        matchesTasksReturn(back.activity,back.target,back.issueContinuation)
+      if (!back || !restored) {
+        void refreshOverview()
+        void refreshRepository(read(selectedProject))
+        void alignSelectedProfile()
+        return
+      }
+      const {target,activity}=back
+      returnVersion++ // A restored item wins over the initial workspace observation.
+      if (target.surface==='all') {
+        displayProject(null,false)
+        void refreshOverview()
+        void refreshRepository(null)
+        const kind=target.group==='issues'?'issue':'pr'
+        set(taskPage,target.page)
+        set(expandedTask,target.repository.toLowerCase()+(kind==='issue'?'/issues/':'/pull/')+target.number)
+        void inspectTimelineAgent({projectId:target.projectId,repository:target.repository,number:target.number,kind})
+        return
+      }
+      displayProject(target.projectId,false)
+      void refreshOverview()
+      lastRepositoryRead=Date.now()
+      repositoryVersion++
+      readingRepository=false
+      repositoryStore.replace({projectId:target.projectId,activity,loading:false})
+      restoreRepositoryView(target,activity,back.issueContinuation)
+    })
+  }
+  start()
   return ()=>{
     if (operatorPanel!==ctx) return
     syncFocusedProject=undefined
@@ -604,6 +711,9 @@ export function setup(ctx: PanelContext) {
     binding=null
     openGeneration++
     panelVersion++
+    repositoryVersion++
+    overviewVersion++
+    inventoryVersion++
     if (prior) void plugin.request('operator.selection',{binding:prior.id,repository:null}).catch(()=>{})
   }
 }
@@ -693,7 +803,7 @@ const stageTones:Record<DashboardTask['stage'],Tone> = {
   queue:'neutral',active:'accent',review:'warning',ci:'accent',merge:'accent',complete:'success',blocked:'danger'
 }
 
-type TeamProject=Pick<OverviewProject,'projectId'|'repository'|'claims'|'tasks'|'sources'|'localInstallation'|'stations'|'repositoryActivity'>
+type TeamProject=Pick<OverviewProject,'projectId'|'repository'|'claims'|'tasks'|'sources'|'localInstallation'|'stations'|'repositoryActivity'|'repositoryActivityStatus'|'policy'>
 
 function connectedWorkstations(inventory:ProjectInventory|null, projects:TeamProject[]) {
   const now=Date.now()
@@ -912,8 +1022,14 @@ function rosterProject(data:DashboardSnapshot,report:Overview|null):TeamProject 
     [data.issueRepository,data.operatorRepository].every(repo=>!repo || scope(repo)===scope(target))
   const at=report?.observedAt ?? 0
   const {stations,ledger}=observedTeam(data,shared,at,current ? presence.rows : [])
+  const selected=projectId===read(selectedProject)
+  const verified=activityOrigin && activityOrigin===origin && !identityExpired(projectId,activity?.activity,report)
+  const work=selected ? (verified ? activity?.activity : undefined) : shared?.repositoryActivity
+  const policy=shared?.policy ?? (work && repositoryOrigin(data)===work.repository.toLowerCase()
+    ? {mode:data.mode,base:work.base,branchProtection:'unknown' as const} : undefined)
   return {projectId,repository:origin ?? '',stations,localInstallation:data.localInstallation ?? shared?.localInstallation,
-    repositoryActivity:activityOrigin && activityOrigin===origin ? activity?.activity ?? undefined : shared?.repositoryActivity,
+    policy:policy && {...policy,mode:data.mode},repositoryActivity:work,
+    repositoryActivityStatus:selected ? work ? work.partial?'partial':'current' : 'unavailable' : shared?.repositoryActivityStatus,
     claims:ledger?.claims ?? [],tasks:projectTasks(data,shared,at),
     sources:{claims:ledger?.status==='current'?'current':'unavailable',
       stations:shared?.sources.stations ?? (current && presence.status==='reported'?'current':'unavailable'),
@@ -986,7 +1102,7 @@ function pipeline(data: DashboardSnapshot, pending: boolean, allTasks:DashboardT
       <Button variant="ghost" size="xs" disabled={page + 1 >= pages} onPress={() => set(taskPage,page + 1)}>Next</Button>
     </Row>}
     {!!data.omittedTasks && <Text muted>{data.omittedTasks} additional tasks omitted from this view.</Text>}
-    {repositoryWork(work,data.repositoryId)}
+    {repositoryWork(work,data.repositoryId,issueListVisible)}
   </Stack>
 }
 
@@ -1004,14 +1120,15 @@ function canSelect(p: Project, coordinator: DashboardSnapshot | null) {
 // idle profile and the visible project are known, coalescing rapid selections.
 async function alignSelectedProfile() {
   const id=pendingProfile
-  if (!id || id!==read(selectedProject) || read(busy) || read(stopping)) return
+  if (!observationsStarted || !panelVisible() || !id || id!==read(selectedProject) || read(busy) || read(stopping)) return
   const coordinator=read(snapshot)
   const project=read(inventory)?.projects.find(p=>p.id===id)
   if (!coordinator || !project || !canSelect(project,coordinator)) return
   pendingProfile=null
   if (coordinator.repositoryId!==id) await request({type:'selectRepository',repositoryId:id})
 }
-function displayProject(id:string|null) {
+function displayProject(id:string|null,refresh=true) {
+  manualRefresh=undefined
   pendingProfile=null
   set(projectMenu,null)
   set(selectedProject,id)
@@ -1022,11 +1139,18 @@ function displayProject(id:string|null) {
   set(taskPage,0)
   set(error,'')
   resetRepositoryView()
+  resetBranchPage()
+  if (observationsStarted && refresh) {
+    const covered=loadedOverviewScope===id || loadedOverviewScope===null && read(overview)?.projects.some(p=>p.projectId===id)
+    if (!readingOverview && !read(overviewError) && covered && Date.now()-lastOverviewRequest<activeRefreshMs) overviewScope=id
+    else void refreshOverview()
+    void refreshRepository(id)
+  }
 }
 async function selectProject(id: string | null) {
   returnVersion++
+  if (id===read(selectedProject)) {set(projectMenu,null);return}
   displayProject(id)
-  void refreshRepository(id)
   if (!id) return
   const coordinator = read(snapshot)
   if (coordinator?.repositoryId===id && newerRepository(coordinator,read(overview))) {
@@ -1108,6 +1232,14 @@ function aggregateDashboard(all:ProjectInventory|null,coordinator:DashboardSnaps
   const projects=(read(overviewError)?[]:report?.projects ?? []).filter(p=>(!selected || p.projectId===selected) &&
     (!all || eligibleRepository(all.projects.find(local=>local.id===p.projectId))) &&
     (p.projectId!==coordinator?.repositoryId || matchesProject(coordinator,p) || (p.observationOnly && !coordinator.onboarded)))
+  if (selected) {
+    const cached=read(repositoryRead)
+    const row=projects[0]
+    if (row) {
+      const activity=cached?.projectId===selected && cached.activity?.repository.toLowerCase()===row.repository.toLowerCase() ? cached.activity : undefined
+      projects[0]={...row,repositoryActivity:activity,repositoryActivityStatus:activity ? (activity.partial?'partial':'current') : 'unavailable'}
+    }
+  }
   const repo=coordinator && repositoryOf(coordinator)
   if (coordinator?.repositoryId && repo && (!selected || coordinator.repositoryId===selected) &&
       (!all || eligibleRepository(all.projects.find(p=>p.id===coordinator.repositoryId)))) {
@@ -1220,7 +1352,7 @@ function aggregateDashboard(all:ProjectInventory|null,coordinator:DashboardSnaps
     {read(overviewLoading) && !rows.length && !work.sources.length && <Spinner label="Loading task activity"/>}
     {read(overviewError) && <Text muted>{'Workflow overview unavailable · '+read(overviewError)}</Text>}
     {rows.length>0 && issueRows(rows,work)}
-    {repositoryWork(work,selected)}
+    {repositoryWork(work,selected,issueListVisible)}
     </Stack>
     {aggregatePolicies(projects,!projects.length || !!read(overviewError))}
   </Stack>
@@ -1350,7 +1482,7 @@ export default function Panel() {
               set(drawer,tab ? null : 'activity')
             }}>{tab ? 'Back to dashboard' : 'Activity'}</Button>}
           <IconButton icon="refresh" label="Refresh" variant="ghost" size="sm" disabled={read(inventoryLoading)}
-            onPress={async () => { await Promise.all([refreshInventory(),refreshOverview(),refreshRepository(read(selectedProject),false,true),request()]) }}/>
+            onPress={refreshManually}/>
         </Row>
       </Row>
       {stopProject && <Button disabled={stopPending} onPress={()=>request({type:'emergencyStop',projectId:stopProject})}>{stopLabel}</Button>}

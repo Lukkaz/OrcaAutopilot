@@ -1,4 +1,5 @@
-import { assert, mockHost, mount, test } from 'orca/testing'
+import { assert, mockHost, mount, mountWorker, test } from 'orca/testing'
+import { register } from './worker'
 import type { DashboardAction, DashboardSnapshot, DashboardTask, OperatorIntent, OverviewProject, ProjectInventory, TaskRepository } from './protocol'
 import type { RepositoryActivity } from './repository-activity'
 import * as panel from './panel'
@@ -50,6 +51,236 @@ function ordinary(repository='studio/tools'):RepositoryActivity {
       {number:23,title:'Inspect runner image',url:'',assignees:['jules'],labels:['taken']},
       {number:24,title:'Backlog',url:'',assignees:[],labels:['ready']}]}
 }
+
+test('demand profile uses the selected scope and sleeps while hidden',async()=>{
+  const clock=Date.now
+  let now=clock()
+  Date.now=()=>now
+  let view:Awaited<ReturnType<typeof mount>>|undefined
+  try {
+    const calls={overview:0,repository:0}
+    const scopes:unknown[]=[]
+    const activity=ordinary()
+    view=await mount(panel,{host:mockHost({requests:{
+      'dashboard.get':()=>fresh,'dashboard.inventory':()=>inventory,'dashboard.workspaceProject':()=>local.id,
+      'dashboard.overview':input=>{calls.overview++;scopes.push(input);return {observedAt:now,partial:false,projects:[
+        {projectId:local.id,repository:activity.repository,repositoryActivity:activity,tasks:[],claims:[],stations:[],
+          sources:{tasks:'current',claims:'current',stations:'current'}}]}},
+      'dashboard.repositoryActivity':()=>{calls.repository++;return activity}
+    }})})
+    const mounted={...calls}
+    async function minute() {
+      for (let tick=0;tick<6;tick++) {
+        now+=10_000
+        await view!.post('dashboard.inventoryChanged',inventory)
+      }
+    }
+    await minute()
+    const watched={overview:calls.overview-mounted.overview,repository:calls.repository-mounted.repository}
+    await view.setVisible(false)
+    const beforeHidden={...calls}
+    await minute()
+    const hidden={overview:calls.overview-beforeHidden.overview,repository:calls.repository-beforeHidden.repository}
+    assert.deepEqual({mounted,watched,hidden},{mounted:{overview:1,repository:1},watched:{overview:1,repository:1},hidden:{overview:0,repository:0}})
+    assert.deepEqual(scopes,[{projectId:local.id},{projectId:local.id}])
+    await view.setVisible(true)
+    await view.post('dashboard.inventoryChanged',inventory)
+    assert.equal(calls.overview,3)
+    await view.press({label:'Refresh'})
+    assert.deepEqual(scopes.at(-1),{projectId:local.id,refresh:true})
+  } finally {Date.now=clock;await view?.unmount()}
+})
+
+test('a hidden mount defers discovery and a quiet selected project waits five minutes between reads',async()=>{
+  const clock=Date.now
+  let now=clock()
+  Date.now=()=>now
+  let view:Awaited<ReturnType<typeof mount>>|undefined
+  try {
+    const activity={...ordinary(),pulls:[],issues:[]}
+    const directory:ProjectInventory={...inventory,projects:[{...local,working:0,waiting:0}],localStation:{name:'Desktop',at:now}}
+    const calls={overview:0,work:0,get:0,back:0}
+    const host=mockHost({requests:{
+      'dashboard.inventory':()=>directory,'dashboard.workspaceProject':()=>local.id,
+      'dashboard.get':()=>{calls.get++;return fresh},
+      'dashboard.takeTasksReturn':()=>{calls.back++;return null},
+      'dashboard.overview':()=>{calls.overview++;return {observedAt:now,partial:false,projects:[{projectId:'one',repository:activity.repository,
+        claims:[],tasks:[],sources:{stations:'current',tasks:'current',claims:'current'},localInstallation:'owner',
+        stations:[{id:'owner',name:'Desktop',at:now,assigned:0,branches:[]}]}]}},
+      'dashboard.repositoryActivity':()=>{calls.work++;return activity}
+    }})
+    view=await mount(panel,{host,visible:false})
+    await view.post('dashboard.inventoryChanged',directory)
+    assert.deepEqual(calls,{overview:0,work:0,get:0,back:0})
+    await view.setVisible(true)
+    await view.post('dashboard.inventoryChanged',directory)
+    assert.deepEqual(calls,{overview:1,work:1,get:1,back:1})
+    now+=299_999
+    await view.post('dashboard.inventoryChanged',directory)
+    assert.equal(calls.work,1)
+    now++
+    await view.post('dashboard.inventoryChanged',directory)
+    assert.deepEqual(calls,{overview:2,work:2,get:1,back:1})
+    now+=60_000
+    await view.post('dashboard.inventoryChanged',{...directory,nativeSessions:[{projectId:'one',workspaceId:'w',workspaceName:'w',
+      terminalId:'t',local:true,title:'Build',branch:'build',state:'working',provider:'codex'}]})
+    assert.deepEqual(calls,{overview:3,work:3,get:1,back:1})
+    await view.select(projectSelect,'all')
+    now+=300_000
+    await view.post('dashboard.inventoryChanged',inventory)
+    assert.deepEqual(calls,{overview:5,work:3,get:1,back:1})
+  } finally {Date.now=clock;await view?.unmount()}
+})
+
+test('deep issue refresh is demand-driven, coalesces repeated presses and keeps the expanded row',async()=>{
+  const clock=Date.now
+  let now=clock()
+  Date.now=()=>now
+  let view:Awaited<ReturnType<typeof mount>>|undefined
+  let release:(()=>void)|undefined
+  try {
+    const activity=ordinary()
+    const issuePage={viewerId:'viewer',repositoryId:'origin',total:12,after:'five'}
+    const issues=Array.from({length:12},(_,i)=>({...activity.issues[0],title:'Issue '+(i+1),number:i+1}))
+    Object.assign(activity,{issuePage,issues:issues.slice(0,5)})
+    const after:string[]=[]
+    const flags:{overview:unknown[];get:unknown[];work:unknown[]}={overview:[],get:[],work:[]}
+    let enter!:()=>void
+    const started=new Promise<void>(resolve=>{enter=resolve})
+    view=await mount(panel,{host:mockHost({requests:{
+      'dashboard.workspaceProject':()=>local.id,'dashboard.inventory':()=>inventory,
+      'dashboard.get':input=>{flags.get.push(input);return fresh},
+      'dashboard.overview':input=>{flags.overview.push(input);return {observedAt:now,partial:false,projects:[]}},
+      'dashboard.repositoryActivity':input=>{flags.work.push(input);return activity},
+      'dashboard.issuePage':async input=>{
+        after.push(input.after)
+        if (after.length===2) {enter();await new Promise<void>(r=>{release=r})}
+        return {repository:activity.repository,issuePage:{...issuePage,after:null},issues:issues.slice(5)}
+      }
+    }})})
+    await view.select(workFilter,'issues')
+    await view.press({text:'Next items'})
+    const row={type:'ListItem' as const,text:/^#6 Issue 6/}
+    await view.press(row)
+    now+=60_000
+    await view.post('dashboard.inventoryChanged',inventory)
+    assert.deepEqual(after,['five'])
+    const refreshing=view.press({label:'Refresh'})
+    await started
+    const repeat=view.press({label:'Refresh'})
+    release!()
+    await Promise.all([refreshing,repeat])
+    assert.deepEqual(after,['five','five'])
+    assert.deepEqual(flags.work,[{projectId:'one'},{projectId:'one'},{projectId:'one',refresh:true}])
+    assert.deepEqual(flags.overview,flags.work)
+    assert.deepEqual(flags.get,[{},{refresh:true}])
+    assert.ok(view.find(row)?.props.current)
+    assert.ok(view.find({text:'Issues, results 6 to 10 of 12'}))
+  } finally {release?.();Date.now=clock;await view?.unmount()}
+})
+
+test('scoped worker overview supplies peer stations while one full repository read supplies exact issue paging',async()=>{
+  const repository='studio/tools'
+  const activity=ordinary(repository)
+  const issues=Array.from({length:47},(_,i)=>({...activity.issues[0],title:'Item '+i,number:i+1}))
+  const issuePage={total:47,after:'page2',repositoryId:'R',viewerId:'V'}
+  Object.assign(activity,{issuePage,openIssueTotal:47,issues:issues.slice(0,40)})
+  const calls={activity:0,pages:0}
+  const unexpected=():never=>{throw Error('Unexpected adapter call')}
+  let runtime!:ReturnType<typeof register>
+  const worker=await mountWorker({default(orca){runtime=register(orca,{
+    origin:async path=>{assert.equal(path,'selected');return repository},
+    presenceIdentity:async()=>({nodeId:'R',account:'V',visibility:'private',writable:true}),presence:async()=>[{id:'peer',name:'Studio Peer',assigned:0,at:Date.now()}],
+    repositoryActivity:async repo=>{assert.equal(repo,repository);calls.activity++;return activity},
+    issuePage:async input=>{assert.deepEqual(input,{projectId:'one',repository,repositoryId:'R',viewerId:'V',after:'page2'})
+      calls.pages++;return {repository,issuePage:{...issuePage,after:null},issues:issues.slice(40)}},
+    github:unexpected,policy:unexpected,engine:unexpected,identity:unexpected,cliAgents:unexpected,ledger:unexpected,
+    prepare:unexpected,designate:unexpected,createIssue:unexpected,verify:unexpected
+  })},deactivate:()=>runtime.close()},{host:mockHost({capabilities:['workspace:read','storage:own'],results:{
+    'project.list':{truncated:false,projects:[{id:'one',name:'Example',kind:'git',hostId:'local',path:'selected'},
+      {id:'other',name:'Other',kind:'git',hostId:'local',path:'other'}]}
+  }})})
+  let view:Awaited<ReturnType<typeof mount>>|undefined
+  try {
+    view=await mount(panel,{host:mockHost({requests:{
+      'dashboard.workspaceProject':()=>'one','dashboard.inventory':()=>inventory,
+      'dashboard.get':()=>({...fresh,repositoryId:'other',status:'Running'}),
+      'dashboard.overview':async input=>{
+        assert.equal(input?.projectId,'one')
+        const result=await worker.request('dashboard.overview',input)
+        assert.deepEqual(result.projects.map(p=>p.projectId),['one'])
+        assert.equal(result.projects[0].repositoryActivity,undefined)
+        return result
+      },
+      'dashboard.repositoryActivity':input=>worker.request('dashboard.repositoryActivity',input),
+      'dashboard.issuePage':input=>worker.request('dashboard.issuePage',input)
+    }})})
+    assert.ok(view.find({type:'Row',text:'Studio Peer Connected'}))
+    await view.select(workFilter,'issues')
+    assert.ok(view.find({type:'Tab',label:'Issues 47'}))
+    for(let i=0;i<8;i++) await view.press({text:'Next items'})
+    assert.ok(view.find({text:'Issues, results 41 to 45 of 47'}))
+    assert.deepEqual(calls,{activity:1,pages:1})
+  } finally {await view?.unmount();await worker.deactivate()}
+})
+
+test('unmount fences an unfinished refresh before it can request a continuation',async()=>{
+  const activity=ordinary()
+  const issuePage={viewerId:'viewer',repositoryId:'origin',total:7,after:'five'}
+  const issues=Array.from({length:7},(_,i)=>({...activity.issues[0],number:i+1}))
+  Object.assign(activity,{issuePage,issues:issues.slice(0,5)})
+  let enter!:()=>void, release!:()=>void, pages=0
+  const started=new Promise<void>(r=>{enter=r}), pending=new Promise<void>(r=>{release=r})
+  const view=await mount(panel,{host:mockHost({requests:{
+    'dashboard.get':()=>fresh,'dashboard.workspaceProject':()=>local.id,'dashboard.inventory':()=>inventory,
+    'dashboard.overview':()=>({observedAt:Date.now(),partial:false,projects:[]}),
+    'dashboard.repositoryActivity':async ({refresh})=>{if (refresh) {enter();await pending} return activity},
+    'dashboard.issuePage':()=>{pages++;return {repository:activity.repository,issuePage:{...issuePage,after:null},issues:issues.slice(5)}}
+  }})})
+  await view.select(workFilter,'issues')
+  await view.press({text:'Next items'})
+  const refreshing=view.press({label:'Refresh'})
+  await started
+  await view.unmount()
+  release()
+  await refreshing
+  assert.equal(pages,1)
+})
+
+test('inventory heartbeats repaint goal minutes and checklist expiry without extending cached evidence',async()=>{
+  const clock=Date.now
+  const observedAt=clock()
+  let now=observedAt, renders=0
+  Date.now=()=>now
+  let view:Awaited<ReturnType<typeof mount>>|undefined
+  try {
+    const activity={...ordinary(),pulls:[]}
+    Object.assign(activity.issues[0],{subIssues:{completed:1,total:2},goalEta:now+90_000})
+    const directory:ProjectInventory={...inventory,nativeSessions:[{projectId:'one',workspaceId:'w',workspaceName:'Work',title:'Work',terminalId:'t',local:true,
+      branch:'release',state:'working' as const,provider:'codex',linkedIssue:{repository:activity.repository,number:12}}]}
+    view=await mount({...panel,default:()=>{renders++;return panel.default()}},{host:mockHost({requests:{
+      'dashboard.get':()=>fresh,'dashboard.inventory':()=>directory,'dashboard.workspaceProject':()=>local.id,
+      'dashboard.repositoryActivity':()=>activity,'dashboard.overview':()=>({observedAt:now,partial:false,projects:[]})
+    }})})
+    async function tick(offset:number, repaint:boolean) {
+      const before=renders
+      now=observedAt+offset
+      await view!.post('dashboard.inventoryChanged',directory)
+      assert.equal(renders-before,repaint?1:0)
+    }
+    assert.ok(view.find({text:'ETA 2 min left'}))
+    await tick(29_999,false)
+    await tick(30_000,true)
+    assert.ok(view.find({text:'ETA 1 min left'}))
+    await tick(90_000,true)
+    assert.ok(view.find({text:'ETA unavailable'}))
+    await tick(719_999,false)
+    assert.ok(view.find({type:'Progress',label:/whole issue/}))
+    await tick(720_000,true)
+    assert.equal(view.find({type:'Progress',label:/whole issue/}),null)
+    await tick(721_000,false)
+  } finally {Date.now=clock;await view?.unmount()}
+})
 
 test('project picker follows native focus, preserves manual All within the project and leaves its running coordinator in place',async()=>{
   const requests:string[]=[]
@@ -230,16 +461,17 @@ test('periodic reads keep the selected tab, page and expanded issue until new ac
     let start!:()=>void
     const started=new Promise<void>(resolve=>{start=resolve})
     inspect=()=>new Promise(resolve=>{release=resolve;start()})
-    now+=30_000
+    now+=60_000
     const reading=view.post('dashboard.inventoryChanged',inventory)
     await started
+    const overlapping=view.post('dashboard.inventoryChanged',inventory)
     await new Promise(resolve=>setTimeout(resolve,0))
     assert.equal(view.valueOf(projectSelect),'project:one')
     assert.equal(view.valueOf(tabs),'issues')
     assert.ok(view.find(detail))
     assert.equal(view.find({text:/Reading repository work/}),null)
     release({...activity,issues:activity.issues.map(issue=>({...issue,title:issue.title+' updated'}))})
-    await reading
+    await Promise.all([reading,overlapping])
     assert.ok(view.find({type:'ListItem',text:/Issue title 6 updated/}))
     assert.ok(view.find({type:'ListItem',text:/^#6 Issue title 6 updated/})?.props.current)
     assert.ok(view.find(detail))
@@ -360,10 +592,10 @@ test('silent repository scans still order subsequent identity failures and recov
     await chooseProject(view,'Example')
     const row={type:'ListItem' as const,text:/Restore Windows cache/}
     assert.ok(view.find(row))
-    now+=30_000
+    now+=60_000
     scanAt=now
     await view.post('dashboard.inventoryChanged',inventory)
-    now+=270_000
+    now+=240_000
     identityFailureAt=scanAt-1
     await view.post('dashboard.inventoryChanged',inventory)
     assert.ok(view.find(row))
@@ -372,7 +604,7 @@ test('silent repository scans still order subsequent identity failures and recov
     await view.post('dashboard.inventoryChanged',inventory)
     assert.equal(view.find(row),null)
     assert.ok(view.find({text:/Repository identity changed/}))
-    now+=30_000
+    now+=60_000
     scanAt=now
     await view.post('dashboard.inventoryChanged',inventory)
     assert.ok(view.find(row))
@@ -394,16 +626,16 @@ test('inventory events pick up idle-scheduler PR updates and back off after fail
       'dashboard.action':()=>fresh,'dashboard.overview':()=>{overviews++;return {observedAt:now,partial:false,projects:[project]}},
       'dashboard.repositoryActivity':()=>{calls++;if(fail)throw new Error('Unavailable');return {...activity,pulls:activity.pulls.map(pr=>({...pr,title:'Revision '+calls}))}}
     }})})
-    now+=30_000
+    now+=60_000
     await view.post('dashboard.inventoryChanged',inventory)
     assert.equal(overviews,2)
     await chooseProject(view,'Example')
     assert.ok(view.find({text:/Revision 1/}))
-    now+=30_000
+    now+=60_000
     await view.post('dashboard.inventoryChanged',inventory)
     assert.ok(view.find({text:/Revision 2/}))
     fail=true
-    now+=30_000
+    now+=60_000
     await view.post('dashboard.inventoryChanged',inventory)
     assert.equal(view.find({text:/Revision 2/}),null)
     now+=299_999
@@ -446,13 +678,13 @@ test('live scans keep expanded PR details while progress, ownership and expirati
     const evidence={type:'Button' as const,text:'View on GitHub'}
     assert.ok(view.find(evidence))
     const before=renders
-    now+=30_000
+    now+=60_000
     await view.post('dashboard.changed',dashboard())
     await view.post('dashboard.inventoryChanged',inventory)
     assert.deepEqual([overviewReads,repositoryReads],[2,2])
     assert.equal(renders,before)
 
-    now+=30_000
+    now+=60_000
     task={...task,effort:{...task.effort!,completedUnits:8,remainingUnits:2,percentRemaining:20}}
     owner='Ren'
     activity={...activity,pulls:activity.pulls.map(pr=>({...pr,checks:'FAILURE',checkNote:''}))}
@@ -527,6 +759,7 @@ test('idle All refreshes observation time without a spinner or another render',a
 })
 
 test('inventory events refresh active estimates once per interval and back off on partial, idle and failed reads',async()=>{
+  const quiet={...inventory,projects:[{...local,working:0,waiting:0}]}
   const originalNow=Date.now
   let now=originalNow()
   Date.now=()=>now
@@ -535,7 +768,7 @@ test('inventory events refresh active estimates once per interval and back off o
   let view:Awaited<ReturnType<typeof mount>>|undefined
   try {
     view=await mount(panel,{host:mockHost({requests:{
-      'dashboard.inventory':()=>inventory, 'dashboard.get':()=>fresh,
+      'dashboard.inventory':()=>quiet, 'dashboard.get':()=>fresh,
       'dashboard.overview':()=>{
         calls++
         if (denied) throw new Error('Unavailable')
@@ -545,9 +778,9 @@ test('inventory events refresh active estimates once per interval and back off o
             actions:[],activity:[],dependencies:[],retries:0}]}]}
       }
     }})})
-    async function tick(ms:number) { now+=ms; await view!.post('dashboard.inventoryChanged',inventory) }
+    async function tick(ms:number) { now+=ms; await view!.post('dashboard.inventoryChanged',quiet) }
     assert.equal(calls,1)
-    await tick(29_999)
+    await tick(59_999)
     assert.equal(calls,1)
     taskState='REMEDIATING'
     await tick(1)
@@ -555,10 +788,10 @@ test('inventory events refresh active estimates once per interval and back off o
     await tick(0)
     assert.equal(calls,2)
     taskState='REVIEWING'
-    await tick(30_000)
+    await tick(60_000)
     assert.equal(calls,3)
     partial=true
-    await tick(30_000)
+    await tick(60_000)
     assert.equal(calls,4)
     await tick(299_999)
     assert.equal(calls,4)
@@ -566,7 +799,7 @@ test('inventory events refresh active estimates once per interval and back off o
     taskState='COMPLETE'
     await tick(1)
     assert.equal(calls,5)
-    await tick(30_000)
+    await tick(60_000)
     assert.equal(calls,5)
     await view.post('dashboard.changed',{...fresh,status:'Running',revision:fresh.revision+1})
     denied=true

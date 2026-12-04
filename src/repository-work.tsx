@@ -236,9 +236,12 @@ export function linkedPulls(work:RepositoryWork, task:DashboardTask, expanded:bo
     </Row>}
   </Stack>
 }
-export function syncIssueSource(projectId:string,activity?:RepositoryActivity,refresh=false) {
+export async function syncIssueSource(projectId:string,activity?:RepositoryActivity,refresh=false,isVisible=()=>true) {
   const saved=read(issueBrowser)
-  if (saved && (refresh || !activity?.issuePage || saved.key!==issueSourceKey(projectId,activity))) {
+  const info=activity?.issuePage
+  const windowChanged=refresh && saved && activity && (saved.first.after!==info?.after || saved.total!==info?.total ||
+    saved.first.issues.map(i=>i.number).join(',')!==activity.issues.map(i=>i.number).join(','))
+  if (saved && (!activity || !info || saved.key!==issueSourceKey(projectId,activity) || windowChanged)) {
     set(issueBrowser,null)
     if (read(tab)==='issues') {
       set(expandedItem,null)
@@ -246,32 +249,29 @@ export function syncIssueSource(projectId:string,activity?:RepositoryActivity,re
     }
     return
   }
-  const info=activity?.issuePage
-  if (!activity || !info || !saved || saved.pending || read(tab)!=='issues') return
-  if (saved.first.after!==info.after || saved.total!==info.total ||
-      saved.first.issues.map(i=>i.number).join(',')!==activity.issues.map(i=>i.number).join(',')) return
+  if (!refresh || !isVisible() || !activity || !info || !saved || saved.pending || read(tab)!=='issues') return
   const start=read(page)*pageSize
   const visible=saved.chunks.find(c=>c.requestedAfter && start<c.offset+c.issues.length && c.offset<start+pageSize)
   if (visible?.requestedAfter) {
     // Refresh only the continuation currently visible. A new first-page item
     // must not displace the user's open disclosure near the end of the list.
-    void plugin.request('dashboard.issuePage',{projectId,repository:activity.repository,
+    await plugin.request('dashboard.issuePage',{projectId,repository:activity.repository,
       repositoryId:info.repositoryId,viewerId:info.viewerId,after:visible.requestedAfter}).then(result=>{
-      if (read(issueBrowser)!==saved || read(tab)!=='issues' || read(page)*pageSize!==start ||
+      if (!isVisible() || read(issueBrowser)!==saved || read(tab)!=='issues' || read(page)*pageSize!==start ||
           result.repository!==activity.repository || result.issuePage.viewerId!==info.viewerId ||
           result.issuePage.repositoryId!==info.repositoryId || result.issuePage.total!==info.total) return
-      if (result.issuePage.after===visible.after && JSON.stringify(visible.issues)===JSON.stringify(result.issues)) return
+      if (!saved.error && result.issuePage.after===visible.after && JSON.stringify(visible.issues)===JSON.stringify(result.issues)) return
       const chunks=saved.chunks.filter(c=>c!==visible && (c.offset<visible.offset || result.issuePage.after===visible.after))
       chunks.push({...visible,issues:result.issues,after:result.issuePage.after})
       set(issueBrowser,{...saved,chunks,error:undefined})
     }).catch(()=>{
-      if (read(issueBrowser)===saved && read(page)*pageSize===start && read(tab)==='issues' && !saved.error)
+      if (isVisible() && read(issueBrowser)===saved && read(page)*pageSize===start && read(tab)==='issues' && !saved.error)
         set(issueBrowser,{...saved,error:'Could not refresh this issue page. Refresh the project to try again.'})
     })
   }
 }
 
-async function loadIssueSlice(projectId:string,activity:RepositoryActivity,next:number) {
+async function loadIssueSlice(projectId:string,activity:RepositoryActivity,next:number,visible:()=>boolean) {
   const info=activity.issuePage!
   const key=issueSourceKey(projectId,activity)
   const saved=read(issueBrowser)
@@ -287,6 +287,10 @@ async function loadIssueSlice(projectId:string,activity:RepositoryActivity,next:
     const targetStart=next*pageSize, end=Math.min(total,targetStart+pageSize)
     for (let i=targetStart;i<end;i++) {
       while (!issueAt([first,...chunks],i)) {
+        if (!visible() || read(issueBrowser)!==ticket || read(tab)!=='issues') {
+          if (read(issueBrowser)===ticket) set(issueBrowser,priorState ?? null)
+          return
+        }
         // Returning from native Tasks can leave a gap before a restored cursor.
         // Each press advances that gap by at most three GitHub requests.
         if (++reads>3) {
@@ -322,7 +326,7 @@ async function loadIssueSlice(projectId:string,activity:RepositoryActivity,next:
   }
 }
 
-export function repositoryWork(work:RepositoryWork, projectId?:string|null) {
+export function repositoryWork(work:RepositoryWork, projectId?:string|null, visible=()=>true) {
   const {sources,unavailable,loading,open,issues,merged}=work
   const selected=projectId && sources.length===1 ? sources[0].activity : undefined
   const reported=selected?.issuePage
@@ -360,7 +364,7 @@ export function repositoryWork(work:RepositoryWork, projectId?:string|null) {
     if (category==='issues' && projectId && activity && info &&
         Array.from({length:Math.min(pageSize,issueCount-next*pageSize)},(_,i)=>i+next*pageSize).some(i=>!issueAt(chunks,i))) {
       set(tab,'issues')
-      return loadIssueSlice(projectId,activity,next)
+      return loadIssueSlice(projectId,activity,next,visible)
     }
     set(tab,category); set(expandedItem,null); set(page,next)
   }
