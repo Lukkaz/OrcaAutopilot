@@ -839,13 +839,14 @@ function metricStrip(tasks:DashboardTask[],work:RepositoryWork,complete:boolean,
   const managed=(project?.tasks ?? tasks).filter(t=>t.journal || t.state!=='Designation or dependencies require review')
   const rows=projectQueue({activity,tasks:managed,branchIssues:evidence.branchIssues,branches:evidence.branches})
   const depth=activity?.mergeQueueDepth
-  const completeQueue=!!activity && (activity.queueCoverage ? activity.queueCoverage==='current' : !activity.partial) &&
+  const observedCount=Math.max(rows.length,activity?.openPullTotal ?? 0)
+  const completeQueue=observedCount===rows.length && !!activity && (activity.queueCoverage ? activity.queueCoverage==='current' : !activity.partial) &&
     tasksComplete && evidence.branchesComplete && (depth===undefined || depth<=(activity.mergeQueueEntries?.length ?? 0) || activity.queueCoverage==='current')
   const observed=!!activity || rows.length>0 || tasksComplete || evidence.branchesComplete
   function number(count:number,exact:boolean,known:boolean) {
     return exact ? String(count) : known ? count+'+' : '\u2014'
   }
-  const queued=number(rows.length,completeQueue,observed)
+  const queued=number(observedCount,completeQueue,observed)
   const active=number(evidence.active,evidence.activeComplete,evidence.activeObserved)
   const scope=JSON.stringify([projectId,repository?.toLowerCase()])
   const selection=read(openQueue)
@@ -867,9 +868,9 @@ function metricStrip(tasks:DashboardTask[],work:RepositoryWork,complete:boolean,
     <Box gap="xs" minWidth={0}><Text size="xs" muted>Review</Text><Heading>{reviewDisplay}</Heading></Box>
     <Box gap="xs" minWidth={0}><Text size="xs" muted>Merged</Text><Heading>{mergedDisplay}</Heading></Box>
   </Grid>{opened && <Card title="Project work queue"><Stack gap="sm">
-    <Text>{(completeQueue ? rows.length+' distinct work items' : observed ? 'At least '+rows.length+' distinct work items' : 'Work count unavailable')+
+    <Text>{(completeQueue ? rows.length+' distinct work items' : observed ? 'At least '+observedCount+' distinct work items' : 'Work count unavailable')+
       ' \u00b7 GitHub merge queue: '+(depth===undefined ? 'unavailable' : depth+' admitted')}</Text>
-    {!completeQueue && <Text size="xs" muted>Some project work sources are incomplete.</Text>}
+    {!completeQueue && <Text size="xs" muted>{observedCount>rows.length ? 'Details available for '+rows.length+' items.' : 'Some project work sources are incomplete.'}</Text>}
     {completeQueue && !rows.length && <Text muted>No work is queued.</Text>}
     {rows.slice(page*5,(page+1)*5).map(row=><Stack key={row.key} gap="xs">
       <Row gap="xs" wrap><Text weight="semibold">{row.title}</Text><Badge>{row.state}</Badge></Row>

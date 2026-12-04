@@ -555,7 +555,7 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
   const queueReadError=errors.some(({path})=>!Array.isArray(path) || path.length<2 ||
     (path[1]==='issues' || path[1]==='open') && (path.length<5 ||
       ['number','baseRefName','headRefName','headRepository','assignees','labels','closingIssuesReferences'].includes(String(path[4]))))
-  result.queueCoverage=!queueReadError && !openPartial && completeLinks && completeIssues && branch(base) ? 'current' : 'partial'
+  result.queueCoverage=!queueReadError && (openTotal===undefined || openTotal===result.pulls.length) && !openPartial && completeLinks && completeIssues && branch(base) ? 'current' : 'partial'
   // Certify the branch binding here, before the overview truncates its PR window.
   // A fork may use the same branch name. Two PRs can also share one head across different bases.
   const heads = new Map<string,Node[]>()
