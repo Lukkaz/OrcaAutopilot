@@ -39,6 +39,13 @@ function fixture() {
       if (lostResponse) throw new Error('connection lost after send')
       return JSON.stringify({data:{createCommitOnBranch:{commit:{oid:oid()}}}})
     }
+    if (fields.query.includes('file(path:$path)')) {
+      assert.ok(args.includes('--include'))
+      const text=versions.get(oid())?.get(fields.path)
+      const file=text ? {object:{text,isTruncated:false}} : null
+      return 'HTTP/2 200 OK\r\nDate: '+new Date(now).toUTCString()+'\r\n\r\n'+
+        JSON.stringify({data:{repository:{defaultBranchRef:{name:defaultBranch},ref:{target:{oid:oid(),file}}}}})
+    }
     if (fields.expr) {
       const [sha,path] = fields.expr.split(':')
       const files = versions.get(sha)
@@ -77,6 +84,29 @@ test('claim renewal stops when the coordination branch becomes the repository de
   f.changeDefault('autopilot/coordination')
   await assert.rejects(client.renew(claim,120000),/coordination base/i)
   assert.equal(f.file('claims/1.json'),before)
+})
+test('an incomplete or expired single-response claim cannot authorize renewal',async()=>{
+  const f=fixture()
+  const claim=await f.client().acquire(1,owner('first'),60000)
+  const file={object:{text:JSON.stringify(claim),isTruncated:false}}
+  const target={oid:'a'.repeat(40),file}
+  const data=(value:unknown)=>({repository:{defaultBranchRef:{name:'main'},ref:{target:value}}})
+  const date=new Date(claim.heartbeatAt).toUTCString()
+  for (const [stamp,body] of [
+    [date,{data:data(target),errors:[{message:'partial result'}]}],['bad date',{data:data(target)}],
+    [date,{data:data({oid:target.oid})}],[date,{data:data({...target,oid:'bad'})}],
+    [date,{data:data({...target,file:{object:{...file.object,isTruncated:true}}})}],
+    [new Date(claim.expiresAt).toUTCString(),{data:data(target)}]
+  ] as const) {
+    let reads=0
+    const gh=new GitHub('team/repo',async args=>{
+      reads++
+      assert.ok(args.includes('--include') && args.includes('path=claims/1.json'))
+      return 'HTTP/2 200 OK\r\nDate: '+stamp+'\r\n\r\n'+JSON.stringify(body)
+    })
+    await assert.rejects(gh.renew(claim,60000))
+    assert.equal(reads,1)
+  }
 })
 test('a claim bound to a PR cannot create a replacement when the original no longer matches',async()=>{
   const f=fixture()

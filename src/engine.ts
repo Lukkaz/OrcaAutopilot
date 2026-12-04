@@ -10,7 +10,7 @@ import type { OrcaWorkerApi, JsonValue } from 'orca/worker'
 import { randomUUID } from 'node:crypto'
 import { freemem } from 'node:os'
 import { metadata, provider, requireClaimPaths } from './metadata'
-import { GitHub, ScopeContention, acquisitionExcluded, checksPassed, type AcquisitionAttempt, type Claim } from './github'
+import { GitHub, ScopeContention, acquisitionExcluded, checksPassed, type AcquisitionAttempt, type Claim, type GhRunner } from './github'
 import { createExecution } from './execution'
 import { RetryableRead, safeRead, checkMergeConflict, issueBranch, worktreeName, PipelineController, type PipelineRun, type PipelineTask, type PipelineConfig } from './pipeline'
 import { githubRead, command, verifyDesignation } from './policy'
@@ -87,11 +87,11 @@ export async function externalCompletion(repository:string, issue:number, claim:
 class ClaimRenewalHeld extends Error {}
 const authorityReads = {readAuthority,verifyDesignation}
 export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: string, checkpoint:()=>void = () => {},
-  {readAuthority,verifyDesignation} = authorityReads) {
+  {readAuthority,verifyDesignation} = authorityReads, githubCommand:GhRunner = args => command('gh',args)) {
   const prefix = 'engine.v1.' + projectId + '.' + repository.toLowerCase().replace('/','.')
   const get = async <T>(key: string) => (await orca.storage.get(prefix + '.' + key)) as unknown as T | null
   const set = (key: string, value: unknown) => orca.storage.set(prefix + '.' + key, JSON.parse(JSON.stringify(value)) as JsonValue)
-  const runGh = (args:string[]) => { checkpoint(); return command('gh', args) }
+  const runGh = (args:string[]) => { checkpoint(); return githubCommand(args) }
   const gh = new GitHub(repository, runGh)
   const execution = createExecution(orca,undefined,undefined,checkpoint)
   const branchCleanup=mergedCleanupQueue({get,set},repository,runGh,issue=>gh.readClaim(issue),async()=>{
@@ -114,6 +114,14 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
     const claim = await get<Claim>('claim.' + t.number)
     if (!matchesTask(claim,t,ctx)) throw new Error('Local task claim identity changed')
     return gh.verify(claim)
+  }
+  // The controller passes the same task object from its heartbeat into its next observation.
+  // Consume that proof once. Every action and subsequent heartbeat verifies ownership afresh.
+  const heartbeatClaims=new WeakMap<PipelineTask,Claim>()
+  async function observationClaim(t:PipelineTask,ctx:Context) {
+    const claim=heartbeatClaims.get(t)
+    heartbeatClaims.delete(t)
+    return claim && matchesTask(claim,t,ctx) ? claim : owned(t,ctx)
   }
   async function authorized(c:PipelineConfig, live?:Awaited<ReturnType<typeof readAuthority>>, mergedCleanup = false) {
     const ctx = await context(c)
@@ -155,6 +163,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
     return gh.renew(claim,ttl,pr,sample)
   }
   async function heartbeat(c: PipelineConfig, t: PipelineTask) {
+    heartbeatClaims.delete(t)
     const ctx = await context(c)
     const id = c.id + '-' + t.number
     const key = 'claim.' + t.number
@@ -165,10 +174,11 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
       claim = await safeRead('Verify claim',() => gh.verify(claim!))
       if (claim.maxConcurrency !== undefined || Date.now() + ttl / 2 >= claim.expiresAt || (t.pr && claim.pr !== t.pr)) {
         const sample = stageSample(c,t)
-        const renewed = await renew(c,t,ctx,claim,t.pr,sample)
-        await set(key,renewed)
+        claim = await renew(c,t,ctx,claim,t.pr,sample)
+        await set(key,claim)
         await set('progress.'+t.number,{execution:id,generation:claim.generation,time:Date.now(),sent:JSON.stringify(sample)})
       }
+      heartbeatClaims.set(t,claim)
       return
     }
     await safeRead('Verify repository authority',() => authorized(c))
@@ -294,17 +304,24 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
       const prNumber=t.pr, head=t.head
       return pollWithCI(()=>safeRead('Read agent status',()=>execution.poll(t,role)),async()=>{
         const key='ci.review.'+t.number
-        const last=await get<{head:string;next:number}>(key)
-        if(last?.head===head && last.next>Date.now()) return
-        await set(key,{head,next:Date.now()+60_000})
-        const ctx=await get<Context>('context')
-        if (!ctx) return
-        const claim=await owned(t,ctx)
-        if(claim.pr!==prNumber || (await gh.findPr(claim.branch,ctx.base))?.number!==prNumber) return
-        const pr=await gh.checks(prNumber)
-        if(pr.number!==prNumber || pr.headRefOid!==head || pr.state!=='OPEN') return
-        const evidence=await ciEvidence(repository,pr,head,ctx.policy.requiredChecks)
-        await set('ci.'+t.number,{head,detail:evidence.detail})
+        const last=await get<{head:string;pr?:number;next:number;failures?:number}>(key)
+        const same=last?.head===head && (last.pr===undefined || last.pr===prNumber)
+        if(same && last.next>Date.now()) return
+        const observation={head,pr:prNumber,next:Date.now()+60_000}
+        await set(key,observation)
+        try {
+          const ctx=await get<Context>('context')
+          if (!ctx) return
+          const claim=await observationClaim(t,ctx)
+          if(claim.pr!==prNumber || (await gh.findPr(claim.branch,ctx.base))?.number!==prNumber) return
+          const pr=await gh.checks(prNumber)
+          if(pr.number!==prNumber || pr.headRefOid!==head || pr.state!=='OPEN') return
+          const evidence=await ciEvidence(repository,pr,head,ctx.policy.requiredChecks)
+          await set('ci.'+t.number,{head,detail:evidence.detail})
+        } catch {
+          const failures=Math.min(4,(same ? last.failures ?? 0 : 0)+1)
+          await set(key,{...observation,failures,next:Date.now()+60_000*2**failures})
+        }
       })
     },
     async create(c,t) {
@@ -351,7 +368,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
     },
     async inspect(c,t) {
       const ctx = await context(c)
-      const claim = await safeRead('Verify PR claim',() => owned(t,ctx))
+      const claim = await safeRead('Verify PR claim',() => observationClaim(t,ctx))
       if (!t.pr || (await safeRead('Read claimed PR',() => gh.findPr(claim.branch,ctx.base)))?.number !== t.pr) throw new Error('PR identity changed')
       const pr = await safeRead('Read PR checks',() => gh.checks(t.pr!))
       if(pr.number!==t.pr) throw new Error('PR check identity changed')

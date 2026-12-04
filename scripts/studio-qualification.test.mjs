@@ -33,6 +33,13 @@ const base = 'a'.repeat(40)
 const accepted = 'b'.repeat(40)
 const conflictMessage = 'The branch is at ' + accepted + ' but expected ' + base
 
+function ownedResponse(oid,claim,now=Date.now()) {
+  const file=claim && {object:{text:JSON.stringify(claim),isTruncated:false}}
+  return 'HTTP/2 200 OK\r\nDate: '+new Date(now).toUTCString()+'\r\n\r\n'+JSON.stringify({
+    data:{repository:{defaultBranchRef:{name:'main'},ref:{target:{oid,file}}}}
+  })
+}
+
 test('release retries only readbacks of its acknowledged commit parent', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'studio-release-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
@@ -55,6 +62,10 @@ test('release retries only readbacks of its acknowledged commit parent', async t
         writes++
         if (mutationError) throw mutationError
         return JSON.stringify({ data: { createCommitOnBranch: { commit: { oid: accepted } } } })
+      }
+      if (args.some(v => v.includes('file(path:$path)'))) {
+        assert.ok(args.includes('path=claims/27.json') && !writes)
+        return ownedResponse(base,active,now)
       }
       if (args.some(v => v.includes('defaultBranchRef'))) {
         snapshot = writes ? observations[reads++] : stale
@@ -105,6 +116,10 @@ test('independent runner receipts bind both identities, verified reads, conflict
     if (args.includes('repos/' + repo + '/issues/1')) return JSON.stringify({ title: title(run, 'race'), state: 'open' })
     const field = key => args.find(x => x.startsWith(key + '='))?.slice(key.length + 1)
     const query = field('query')
+    if (query?.includes('file(path:$path)')) {
+      assert.equal(field('path'),'claims/1.json')
+      return ownedResponse(head,snapshots.get(head))
+    }
     if (query?.includes('defaultBranchRef')) return JSON.stringify({
       data: { repository: { defaultBranchRef: { name: 'main', target: { oid: base } }, ref: { target: { oid: head } } } }
     })
