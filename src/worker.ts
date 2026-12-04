@@ -7,7 +7,11 @@ import { inspectStudio } from './studio'
 import type { ProjectInventory } from './protocol'
 import { readProjectInventory, readWorkspaceProject } from './project-inventory'
 import { readRepositoryActivity, type RepositoryActivity } from './repository-activity'
-import { currentNames, presenceInterval, syncPresence } from './presence'
+import { checkoutOrigin, observeOrigin, type ObservedOrigin } from './project-origin'
+export { githubOrigin } from './project-origin'
+import { currentNames, maxPresenceBranches, presenceInterval, syncPresence, validPresenceBranch } from './presence'
+import { Buffer } from 'node:buffer'
+import { isAbsolute } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import type { AutomationMode, TaskRepository, DashboardAction, DashboardSnapshot, DashboardTask, Station } from './protocol'
@@ -27,13 +31,6 @@ const KEY = 'dashboard.v1'
 type Status = 'Idle' | 'Running' | 'Paused' | 'Stopped' | 'Blocked'
 type Profile = { project: string; consent: string; status: Status; audit: string[]; mode: AutomationMode }
 type State = Profile & { revision: number; others: Profile[] }
-
-export function githubOrigin(raw: string): string {
-  const match = /^(?:https:\/\/github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)([a-z0-9][a-z0-9-]{0,38})\/([a-z0-9_.-]+?)\/?$/i.exec(raw.trim())
-  const repo = match?.[2].replace(/\.git$/i, '')
-  if (!match || !repo || repo === '.' || repo === '..') throw new Error('Origin must identify a GitHub.com repository via HTTPS or SSH.')
-  return (match[1] + '/' + repo).toLowerCase()
-}
 
 function freshProfile(project: string): Profile {
   return { project, consent: '', status: 'Idle', audit: [], mode: 'assisted' }
@@ -77,13 +74,22 @@ async function projects(orca: OrcaWorkerApi) {
   return result.projects.filter(p => p.kind === 'git' && p.hostId === 'local' && !p.hidden)
 }
 
+type PresenceIdentity = {nodeId:string; account:string}
+type PresenceConsent = {repository:string; nodeId:string; account?:string; installation?:string; name?:string; shareBranches?:boolean}
+type PresenceEntry = {
+  identity?:PresenceIdentity; readAt:number; publishAt:number; readFailures:number; publishFailures:number; rows:Station[]; pending?:Promise<void>
+}
+
 type Adapters = {
   revealOperatorPanel?: (signal:AbortSignal)=>Promise<void>
   localName?: ()=>Promise<string|undefined>
   repositoryActivity?: (repo:string)=>Promise<RepositoryActivity>
   sharedProgress?: (repo:string) => Promise<TeamProgress>
-  presence?: (nodeId: string, own?: Station) => Promise<Station[]>
+  checkPresenceCheckout?: (path:string)=>Promise<void>
+  presenceIdentity?: (repository:string)=>Promise<PresenceIdentity>
+  presence?: (nodeId: string, own?: Station, expectedViewerId?:string) => Promise<Station[]>
   origin(path: string): Promise<string>
+  observationOrigin?: (project:{id:string;path:string})=>Promise<ObservedOrigin>
   github(repo: string): Pick<GitHub, 'inspect' | 'readyIssues'>
   policy(repo: string, base: string): Promise<{ readyLabel: string; issueOwnership?: IssueOwnership; requireDisjointPaths?:boolean; guardedQueue: boolean; requiredChecks: string[]; preferredAgent: string; roleAgents?: RoleAgents }>
   ledger: (repo: string) => ReturnType<typeof readLedger>
@@ -116,9 +122,23 @@ const defaults: Adapters = {
   localName: localWorkstationName,
   repositoryActivity: repo => readRepositoryActivity(repo),
   sharedProgress: repo => readTeamProgress(repo,args=>command('gh',args)),
-  presence: (id,own) => syncPresence(args=>command('gh',args),id,own),
-  async origin(path: string) {
-    return githubOrigin(await command('git', ['remote', 'get-url', 'origin'], path))
+  origin: checkoutOrigin,
+  observationOrigin: project=>observeOrigin(project),
+  presence: (id,own,viewer) => syncPresence(args=>command('gh',args),id,own,viewer),
+  async checkPresenceCheckout(path) {
+    // Git otherwise walks up from a missing nested checkout to its enclosing repository.
+    if (!isAbsolute(path) || await command('git',['-C',path,'rev-parse','--is-inside-work-tree','--show-prefix'])!=='true')
+      throw new Error('Presence requires the registered checkout root.')
+  },
+  async presenceIdentity(repo) {
+    const [owner,name] = repo.split('/')
+    const query = 'query($owner:String!,$name:String!){viewer{id} repository(owner:$owner,name:$name){id nameWithOwner}}'
+    const {data,errors} = JSON.parse(await command('gh',['api','--hostname','github.com','graphql','-f','query='+query,
+      '-f','owner='+owner,'-f','name='+name]))
+    if (errors?.length || data?.repository?.nameWithOwner?.toLowerCase()!==repo ||
+        typeof data.repository.id!=='string' || !data.repository.id || typeof data.viewer?.id!=='string' || !data.viewer.id)
+      throw new Error('Presence account or repository identity unavailable.')
+    return {nodeId:data.repository.id,account:data.viewer.id}
   },
   github(repo: string) { return new GitHub(repo, args => command('gh', args)) },
   async policy(repo, base) {
@@ -164,20 +184,51 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
   const interlock = new StopInterlock(key=>orca.storage.get(key),async (key,value)=>{ await orca.storage.set(key,value) })
   let activeScope: {project:string;consent:string;status:Status} | undefined
   let tail = Promise.resolve()
-  const presenceKey = (s: State) => 'presence.v1.' + taskKey(s.project,s.consent,'consent')
+  const presenceKey = (project:string) => 'presence.v2.' + taskKey(project,'','consent')
   async function localName() {
     if (!orca.grantedCapabilities.includes('workspace:read')) return
     const name=await adapters.localName?.().catch(()=>undefined)
     if (workstationName(name)) return name
   }
-  async function presenceConsent(s:State) {
-    const value=await orca.storage.get(presenceKey(s))
-    if (typeof value==='string' && value) return {nodeId:value} // Previous releases shared counts only.
-    if (value && typeof value==='object' && !Array.isArray(value) && typeof value.nodeId==='string' &&
-        value.nodeId && typeof value.installation==='string' && workstationName(value.name))
-      return {nodeId:value.nodeId,installation:value.installation,name:value.name}
+  async function presenceConsent(profile:Profile):Promise<PresenceConsent|undefined> {
+    const value=await orca.storage.get(presenceKey(profile.project))
+    if (value!==null) {
+      if (value && typeof value==='object' && !Array.isArray(value) && typeof value.repository==='string' &&
+          typeof value.nodeId==='string' && typeof value.account==='string' && typeof value.installation==='string' &&
+          (value.name===undefined || workstationName(value.name))) {
+        return {repository:value.repository,nodeId:value.nodeId,account:value.account,installation:value.installation,
+          ...(value.name ? {name:value.name,shareBranches:value.shareBranches===true} : {})}
+      }
+      return // A disabled record also supersedes the old consent.
+    }
+    if (!profile.consent) return
+    const legacy=await orca.storage.get('presence.v1.'+taskKey(profile.project,profile.consent,'consent'))
+    if (typeof legacy==='string' && legacy) return {repository:profile.consent,nodeId:legacy}
+    if (legacy && typeof legacy==='object' && !Array.isArray(legacy) && typeof legacy.nodeId==='string' &&
+        legacy.nodeId && typeof legacy.installation==='string' && workstationName(legacy.name))
+      return {repository:profile.consent,nodeId:legacy.nodeId,installation:legacy.installation,name:legacy.name}
   }
-  let lastPresence: { key: string; next: number; failures: number; rows: Station[] } | undefined
+  function dashboardStations(rows:Station[]) {
+    // Leave room in the panel message for every station's name and the selected project's tasks.
+    let remaining=16*1024
+    return currentNames(rows).map(({branches,...station})=>{
+      if (!branches) return station
+      const bytes=Buffer.byteLength(JSON.stringify(branches))
+      if (bytes>remaining) return station
+      remaining-=bytes
+      return {...station,branches}
+    })
+  }
+  const reports=new Map<string,PresenceEntry>()
+  function presenceEntry(project:string,repo:string) {
+    const key=taskKey(project,repo,'presence')
+    let entry=reports.get(key)
+    if (!entry) {
+      entry={readAt:0,publishAt:0,readFailures:0,publishFailures:0,rows:[]}
+      reports.set(key,entry)
+    }
+    return entry
+  }
   let pendingPoll = false
   let closed = false
   let lastRevision = 0
@@ -192,9 +243,10 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     await orca.storage.set(KEY, storedState(s))
     activeScope = ['Running','Paused','Blocked'].includes(s.status) ? {project:s.project,consent:s.consent,status:s.status} : undefined
   }
-  async function selected(s: State) {
+  async function selected(s: Pick<Profile,'project'>, presence=false) {
     const project = (await projects(orca)).find(p => p.id === s.project)
     if (!project) throw new Error('Selected repository is unavailable on the local host.')
+    if (presence) await adapters.checkPresenceCheckout?.(project.path)
     return adapters.origin(project.path)
   }
   async function bound(s: State) {
@@ -276,6 +328,29 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       const repo = await adapters.origin(project.path)
       originAtStart = repo
       check('GitHub origin', true, repo)
+      if (adapters.presence && adapters.presenceIdentity && s.project.length<=512 && repo.length<=160) {
+        const entry=presenceEntry(s.project,repo)
+        const consent=await presenceConsent(s)
+        if (scan && !entry.pending && Date.now()>=entry.readAt) {
+          void refreshPresence(s,repo,entry).then(()=>serial(async ()=>{
+            const latest=await load()
+            if (!closed && latest.project===s.project) orca.panels.post('dashboard.changed',await snapshot(latest,false))
+          })).catch(error=>orca.log(message(error)))
+        }
+        const identity=entry.identity
+        // Saved consent remains revocable locally when GitHub is offline.
+        const nodeId=identity?.nodeId ?? (consent?.repository===repo ? consent.nodeId : undefined)
+        if (nodeId) {
+          const installation=await orca.storage.get('engine.v1.'+s.project+'.'+repo.replace('/','.')+'.installation')
+          if (typeof installation==='string' && /^[a-f0-9-]{36}$/i.test(installation)) view.localInstallation=installation
+          const enabled=consent?.repository===repo && consent.nodeId===nodeId
+          const accountChanged=enabled && consent.account && consent.account!==identity?.account
+          view.presence={target:{projectId:s.project,fullName:repo,nodeId},enabled,
+            shareName:enabled && consent.installation===installation && !!consent.name,
+            shareBranches:enabled && consent.installation===installation && consent.shareBranches===true,
+            status:!identity || accountChanged || entry.readFailures || (enabled && entry.publishFailures) ? 'unavailable' : entry.rows.length ? 'reported' : 'waiting',rows:dashboardStations(entry.rows)}
+        }
+      }
       view.onboarded = s.consent === repo
       if (view.onboarded) view.audit = s.audit
       if (view.onboarded && repo.length<=160) view.observedRepository = repo
@@ -291,14 +366,6 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         view.ledger = { status: 'unknown', claims: [] }
         const prefix = 'engine.v1.' + s.project + '.' + repo.replace('/','.')
         const [savedRun, installation] = await Promise.all([orca.storage.get(prefix + '.run'), orca.storage.get(prefix + '.installation')])
-        const consent = await presenceConsent(s)
-        if (consent) {
-          const key = presenceKey(s) + consent.nodeId
-          const last = lastPresence?.key === key ? lastPresence : undefined
-          view.presence = {target:{projectId:s.project,fullName:repo,nodeId:consent.nodeId},enabled:true,
-            shareName:!!consent.name && consent.installation===installation,
-            status:last?.failures ? 'unavailable' : last?.rows.length ? 'reported' : 'waiting',rows:currentNames(last?.rows ?? [])}
-        }
         const run = savedRun as unknown as PipelineRun | null
         if (s.status === 'Stopped') settingsUnlocked = !run || (run.status === 'complete' &&
           run.config.repository === repo && run.config.projectId === s.project && run.tasks.every(t => !t.pending && ['complete','cancelled'].includes(t.phase)))
@@ -373,11 +440,6 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       if (view.onboarded && !entry.error && !entry.pending && !result.info.repo.isArchived && result.info.repo.hasIssuesEnabled) {
         view.issueRepository = { projectId: s.project, fullName: repo, nodeId: result.nodeId }
       }
-      if (view.presence && view.presence.target.nodeId!==result.nodeId) delete view.presence
-      if (!view.presence && view.issueRepository) {
-        const last = lastPresence?.key === presenceKey(s) + result.nodeId ? lastPresence : undefined
-        view.presence = {target:view.issueRepository,enabled:false,status:last?.failures ? 'unavailable' : 'waiting',rows:currentNames(last?.rows ?? [])}
-      }
       view.settingsEditable = view.onboarded && !!journal && settingsUnlocked && !entry.error && !entry.pending
       if (view.settingsEditable) view.modes = eligible ? ['observe', 'assisted', 'automatic'] : ['observe', 'assisted']
       const detail = s.mode === 'observe' ? 'Start prepares implementation branches and draft pull requests. A person reviews and merges on GitHub.'
@@ -420,13 +482,26 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       }
     } else if (input.type === 'setPresence') {
       const target = input.repository
-      if (typeof input.enabled !== 'boolean' || target?.projectId !== s.project || target.fullName !== s.consent) throw new Error('Presence repository changed.')
-      let consent:JsonValue=null
+      if (!target || typeof input.enabled!=='boolean' || target.projectId!==s.project ||
+          (input.shareBranches!==undefined && typeof input.shareBranches!=='boolean')) throw new Error('Presence repository changed.')
+      const repo=target.fullName
+      const entry=presenceEntry(s.project,repo)
+      const prior=await presenceConsent(s)
       if (input.enabled) {
-        await assertTarget(s,target)
-        if (input.shareName!==undefined && (!workstationName(input.shareName) || input.shareName!==await localName()))
+        if (!adapters.presence || !adapters.presenceIdentity || await selected(s,true)!==repo)
+          throw new Error('Presence repository changed.')
+        const identity=await adapters.presenceIdentity(repo)
+        if (!entry.identity || entry.identity.account!==identity.account || entry.identity.nodeId!==identity.nodeId) {
+          entry.readAt=0
+          entry.identity=undefined
+          entry.rows=[]
+          throw new Error('Presence account or repository changed. Refresh the selected project.')
+        }
+        if (identity.nodeId!==target.nodeId) throw new Error('Presence repository changed.')
+        if ((input.shareBranches && !input.shareName) || (input.shareName!==undefined &&
+            (!workstationName(input.shareName) || input.shareName!==await localName())))
           throw new Error('Local workstation name changed or is unavailable.')
-        const key = 'engine.v1.' + s.project + '.' + s.consent.replace('/','.') + '.installation'
+        const key = 'engine.v1.' + s.project + '.' + repo.replace('/','.') + '.installation'
         let installation=await orca.storage.get(key)
         if (installation===null) {
           await guard?.()
@@ -434,11 +509,22 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
           await orca.storage.set(key,installation)
         }
         if (typeof installation!=='string') throw new Error('Workstation identity unavailable')
-        consent=input.shareName ? {nodeId:target.nodeId,installation,name:input.shareName} : target.nodeId
+        const consent={repository:repo,...identity,installation,...(input.shareName ?
+          {name:input.shareName,shareBranches:input.shareBranches===true} : {})}
+        await guard?.()
+        if (await selected(s,true)!==repo) throw new Error('Presence repository changed.')
+        await orca.storage.set(presenceKey(s.project),consent)
+        if (!prior || prior.repository!==repo || prior.nodeId!==consent.nodeId || prior.account!==consent.account ||
+            prior.name!==input.shareName || !!prior.shareBranches!==!!input.shareBranches || prior.installation!==installation)
+          entry.publishAt=0
+        await refreshPresence(s,repo,entry,consent)
+      } else {
+        if (prior?.repository!==repo || prior.nodeId!==target.nodeId) throw new Error('Presence repository changed.')
+        await guard?.()
+        await orca.storage.set(presenceKey(s.project),false)
+        entry.readAt=entry.publishAt=entry.publishFailures=0
+        entry.rows=[]
       }
-      await guard?.()
-      await orca.storage.set(presenceKey(s),consent)
-      lastPresence = undefined
       note = input.enabled ? 'Enabled repository presence sharing' : 'Stopped repository presence sharing'
     } else if (input.type === 'setMode') {
       const view = await snapshot(s)
@@ -522,8 +608,9 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     async check(kind,target) {
       const state = await load()
       const view = await snapshot(state,false)
-      if (!view.operatorRepository || !sameRepository(view.operatorRepository,target) ||
-          (kind!=='finishOnboarding' && !view.onboarded) ||
+      const operationTarget=kind==='presence' ? view.presence?.target : view.operatorRepository
+      if (!operationTarget || !sameRepository(operationTarget,target) ||
+          (kind!=='finishOnboarding' && kind!=='presence' && !view.onboarded) ||
           await adapters.identity(target.fullName)!==target.nodeId || await selected(state)!==target.fullName)
         throw new Error('The selected repository changed or discovery is incomplete. Refresh Autopilot and select the project again.')
       const available = kind==='createIssue' || kind==='designate' ? !!view.issueRepository :
@@ -541,7 +628,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         }
         if (kind==='mode' && input.mode) return action({type:'setMode',mode:input.mode},undefined,guard)
         if (kind==='presence' && typeof input.enabled==='boolean')
-          return action({type:'setPresence',repository,enabled:input.enabled,shareName:input.shareName},undefined,guard)
+          return action({type:'setPresence',repository,enabled:input.enabled,shareName:input.shareName,shareBranches:input.shareBranches},undefined,guard)
         if (kind==='finishOnboarding' || kind==='start' || kind==='pause') return action({type:kind},undefined,guard)
         throw new Error('Use the confirmation for the requested operation.')
       })
@@ -634,7 +721,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
   function repositoryActivity(repo:string, fresh=false) {
     const now = Date.now()
     const existing = activityReads.get(repo)
-    if (!fresh && existing && existing.until > now) return existing.result
+    if (existing && (existing.until===Infinity || !fresh && existing.until>now)) return existing.result
     for (const [key,entry] of activityReads) if (entry.until <= now) activityReads.delete(key)
     if (!adapters.repositoryActivity) throw new Error('Repository activity is unavailable.')
     const entry = {until:Infinity,result:adapters.repositoryActivity(repo).then(activity=>{
@@ -646,19 +733,24 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     return entry.result
   }
 
-  async function readProjectActivity(projectId:string, expectedRepository?:string) {
+  async function observation(project:{id:string;path:string}):Promise<ObservedOrigin> {
+    return adapters.observationOrigin ? adapters.observationOrigin(project) : {repository:await adapters.origin(project.path),source:'checkout'}
+  }
+  async function readProjectActivity(projectId:string, expectedRepository?:string, fresh=false) {
     const lookup = async () => {
       const project = (await projects(orca)).find(item=>item.id===projectId)
       if (!project) throw new Error('Repository activity requires a visible local Git project.')
-      return adapters.origin(project.path)
+      return {project,origin:await observation(project)}
     }
-    const repo = await lookup()
+    const initial = await lookup()
+    const repo = initial.origin.repository
     if (expectedRepository && expectedRepository!==repo) throw new Error('Project origin changed.')
-    const activity = await repositoryActivity(repo,!!expectedRepository)
-    if (await lookup() !== repo) throw new Error('Project origin changed. Refresh to read its current activity.')
-    return activity
+    const activity = await repositoryActivity(repo,!!expectedRepository || fresh)
+    const current=await lookup()
+    if (current.origin.repository!==repo || current.project.path!==initial.project.path) throw new Error('Project origin changed. Refresh to read its current activity.')
+    return current.origin.source==='registration' ? {...activity,registeredOrigin:true as const} : activity
   }
-  orca.panels.handle('dashboard.repositoryActivity',({projectId})=>readProjectActivity(projectId))
+  orca.panels.handle('dashboard.repositoryActivity',({projectId,refresh})=>readProjectActivity(projectId,undefined,refresh===true))
   const openTasks=registerTasksNavigation(orca,target=>readProjectActivity(target.projectId,target.repository))
   registerTimelineNavigation(orca,{
     async project(item) {
@@ -684,6 +776,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         currentDirectory: ()=>orca.host.call('project.list'),
         activity: adapters.repositoryActivity ? repositoryActivity : undefined,
         origin: adapters.origin,
+        observationOrigin: observation,
         progress: adapters.sharedProgress,
         async installation(project,repo) {
           const id = await orca.storage.get('engine.v1.' + project + '.' + repo.replace('/','.') + '.installation')
@@ -701,6 +794,10 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         claims: adapters.ledger,
         async stations(repo) {
           if (!adapters.presence) throw new Error('Presence unavailable')
+          if (adapters.presenceIdentity) {
+            const identity=await adapters.presenceIdentity(repo)
+            return adapters.presence(identity.nodeId,undefined,identity.account)
+          }
           return adapters.presence(await adapters.identity(repo))
         }
       })
@@ -763,66 +860,120 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     if (state.status !== 'Running') throw new Error('Sync requires a running scheduler.')
     return reconcile(state)
   }))
-  async function heartbeat(s: State) {
-    if (!s.project || !s.consent || !adapters.presence) return
-    const consent = await presenceConsent(s)
-    const target = cache?.key === JSON.stringify([s.project,s.consent,true]) ? cache.result?.nodeId : undefined
-    const nodeId = consent?.nodeId ?? target
-    if (!nodeId) return
-    const key = presenceKey(s) + nodeId
-    if (lastPresence?.key !== key) lastPresence = {key,next:0,failures:0,rows:[]}
-    const entry = lastPresence
-    if (Date.now() < entry.next) return
-    try {
-      if (await selected(s) !== s.consent || await adapters.identity(s.consent) !== nodeId) throw new Error('Repository changed')
-      let sample: Station | undefined
-      if (consent) {
-        const prefix = 'engine.v1.' + s.project + '.' + s.consent.replace('/','.')
-        const id = await orca.storage.get(prefix + '.installation')
-        if (typeof id !== 'string') throw new Error('Workstation identity unavailable')
-        if (consent.installation && consent.installation!==id) throw new Error('Presence installation changed')
-        const run = await orca.storage.get(prefix + '.run') as unknown as PipelineRun | null
-        if (run && (run.config.projectId !== s.project || run.config.repository !== s.consent)) throw new Error('Run changed')
-        const assigned = run?.tasks.filter(t => {
-          if (!t.assignment) return false
-          const terminal = t.assignment.role === 'author' ? t.author : t.reviewer
-          return t.phase === 'working' || t.phase === 'reviewing' ||
-            (t.phase === 'blocked' && !t.completedTerminals?.some(e=>e.id === terminal))
-        }).length ?? 0
-        const name=consent.name && consent.name===await localName() ? consent.name : undefined
-        if (await selected(s)!==s.consent) throw new Error('Repository changed')
-        sample = {id,at:Date.now(),assigned,...(name ? {name} : {})}
+  async function stationSample(profile:Profile,consent:PresenceConsent):Promise<Station> {
+    const prefix='engine.v1.'+profile.project+'.'+consent.repository.replace('/','.')
+    const id=await orca.storage.get(prefix+'.installation')
+    if (typeof id!=='string' || (consent.installation && consent.installation!==id)) throw new Error('Presence installation changed')
+    const run=profile.consent===consent.repository ? await orca.storage.get(prefix+'.run') as unknown as PipelineRun|null : null
+    if (run && (run.config.projectId!==profile.project || run.config.repository!==consent.repository)) throw new Error('Run changed')
+    const assigned=run?.tasks.filter(t=>{
+      if (!t.assignment) return false
+      const terminal=t.assignment.role==='author' ? t.author : t.reviewer
+      return t.phase==='working' || t.phase==='reviewing' ||
+        (t.phase==='blocked' && !t.completedTerminals?.some(e=>e.id===terminal))
+    }).length ?? 0
+    const name=consent.name && consent.name===await localName() ? consent.name : undefined
+    const sample:Station={id,at:Date.now(),assigned,...(name ? {name} : {})}
+    if (name && consent.shareBranches && orca.grantedCapabilities.includes('agent:read')) {
+      const local=await inventory()
+      const branches:NonNullable<Station['branches']>=[]
+      let complete=!local.nativeSessionsPartial
+      for (const session of local.nativeSessions ?? []) {
+        if (session.projectId!==profile.project || session.local!==true || session.state!=='working') continue
+        const row={branch:session.branch,provider:session.provider}
+        if (!validPresenceBranch(row) || session.provider==='Unknown') {
+          complete=false
+          continue
+        }
+        if (!branches.some(b=>b.branch===row.branch && b.provider===row.provider)) branches.push(row)
+        if (branches.length===maxPresenceBranches) break
       }
-      entry.rows = await adapters.presence(nodeId,sample)
-      entry.failures = 0
-      entry.next = Date.now() + presenceInterval
-    } catch {
-      entry.rows=[]
-      entry.failures++
-      entry.next = Date.now() + Math.min(30 * 60_000, 60_000 * 2 ** Math.min(5,entry.failures-1))
+      if (branches.length || complete) sample.branches=branches
     }
-    orca.panels.post('dashboard.changed',await snapshot(s,false))
+    return sample
+  }
+  async function refreshPresence(profile:Profile,repo:string,entry:PresenceEntry,consent?:PresenceConsent) {
+    const {presence,presenceIdentity}=adapters
+    if (!presence || !presenceIdentity) return
+    // A snapshot can race the publisher. Recheck its own deadline after the in-flight read or write.
+    while (entry.pending) await entry.pending
+    if (closed || Date.now()<(consent ? entry.publishAt : entry.readAt)) return false
+    entry.pending=(async ()=>{
+      let verified=false
+      try {
+        if (await selected(profile,true)!==repo) throw new Error('Presence checkout changed')
+        const identity=await presenceIdentity(repo)
+        if (!identity.nodeId || identity.nodeId.length>256 || !identity.account) throw new Error('Missing presence identity')
+        if (entry.identity?.nodeId!==identity.nodeId || entry.identity.account!==identity.account) entry.rows=[]
+        entry.identity=identity
+        verified=true
+        if (consent && (consent.nodeId!==identity.nodeId || (consent.account && consent.account!==identity.account)))
+          throw new Error('Presence repository or account changed')
+        const sample=consent ? await stationSample(profile,consent) : undefined
+        if (await selected(profile,true)!==repo) throw new Error('Presence checkout changed')
+        entry.rows=await presence(identity.nodeId,sample,identity.account)
+        entry.readFailures=0
+        entry.readAt=Date.now()+60_000
+        if (consent) {
+          entry.publishFailures=0
+          entry.publishAt=Date.now()+presenceInterval
+        }
+      } catch {
+        if (!verified) entry.identity=undefined
+        const failures=consent ? ++entry.publishFailures : ++entry.readFailures
+        const retryAt=Date.now()+Math.min(30*60_000,60_000*2**Math.min(5,failures-1))
+        if (consent) {
+          entry.publishAt=retryAt
+          entry.readAt=0 // A refused publication can still read the team.
+        } else {
+          entry.rows=[]
+          entry.readAt=retryAt
+        }
+      }
+    })().finally(()=>{entry.pending=undefined})
+    await entry.pending
+    return true
+  }
+  async function heartbeat(state:State) {
+    if (!adapters.presence || !adapters.presenceIdentity) return
+    let selectedUpdated=false
+    for (const profile of [state,...state.others]) {
+      if (!profile.project || closed) continue
+      await serial(async ()=>{
+        const consent=await presenceConsent(profile)
+        if (consent && await refreshPresence(profile,consent.repository,presenceEntry(profile.project,consent.repository),consent) &&
+            profile.project===state.project) selectedUpdated=true
+      })
+    }
+    if (closed) return
+    const latest=await load()
+    if (latest.project) {
+      const repo=await selected(latest).catch(()=>undefined)
+      const read=repo && await refreshPresence(latest,repo,presenceEntry(latest.project,repo))
+      if (!closed && (read || (selectedUpdated && latest.project===state.project))) orca.panels.post('dashboard.changed',await snapshot(await load(),false))
+    }
   }
   async function poll() {
     if (closed || pendingPoll) return
     pendingPoll = true
     try {
-      await serial(async () => {
+      const state=await serial(async () => {
         const state = await load()
         if (closed) return
         const scope = stopScope(state.project,state.consent)
         if (state.project && state.consent && await interlock.restore(scope)) {
           await action({type:'emergencyStop'},scope)
         } else if (state.status === 'Running') await reconcile(state)
-        await heartbeat(state)
+        return state
       })
+      if (state) await heartbeat(state)
     } finally { pendingPoll = false }
   }
   const timer = setInterval(() => {
     void poll().catch(error => orca.log(message(error)))
     void postInventory().catch(error => orca.log(message(error)))
   }, 30_000)
-  return { poll, async discoverySettled() { await cache?.pending; await tail }, async close() { closed = true; clearInterval(timer); await tail } }
+  return { poll, async discoverySettled() { await cache?.pending; await Promise.all([...reports.values()].map(entry=>entry.pending)); await tail }, async close() { closed = true; clearInterval(timer); await Promise.all([...reports.values()].map(entry=>entry.pending)); await tail } }
 }
 
 let current: ReturnType<typeof register> | undefined

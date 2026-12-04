@@ -1,5 +1,11 @@
 # Implementation status
 
+## 0.1.15 desktop and team checks
+
+On Windows with Orca Desktop 1.4.287, a process with an empty PATH resolved the installed Git and GitHub CLI, read a private repository’s current issues and PRs, and gave the sign-in step with an empty GitHub CLI profile. Two fresh isolated native workers on revision `06e4961` published and read each other’s scoped branch reports in a private disposable repository. Both scheduler consents remained empty. The pilot used one machine, one GitHub login, distinct installation IDs, and simulated working agents. A mounted panel test showed a verified 40% remaining estimate on the peer’s assignment.
+
+The integrated candidate passed `npm ci` and `npm run verify` with 351 plugin tests, 18 script tests, five panel render checks and TypeScript. Large-roster tests cover preserving peer names and sharing the available space across branch reports.
+
 ## 0.1.14 release checks
 
 On Windows with Orca Desktop 1.4.287, `npm ci` and `npm run verify` passed for the 0.1.14 release candidate with 332 plugin tests, 18 script tests, five render scenarios and TypeScript. Regression cases cover project selection during asynchronous requests, truncated workspace lists, returning from Tasks after a workspace switch, and tab selection when a background read adds PRs or omits an issue connection.

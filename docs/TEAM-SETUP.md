@@ -6,7 +6,7 @@ Install Autopilot on each Orca machine and connect a local checkout of the GitHu
 
 Use Orca Desktop 1.4.287 or later, Git and GitHub CLI (`gh`). Run the commands in a terminal on the computer running Orca. On Linux outside an Orca terminal, use `orca-ide` for the Orca commands.
 
-Install the public plugin from its newest version tag.
+Install the public plugin from its Git URL.
 
 ```sh
 orca plugin install Lukkaz/OrcaAutopilot
@@ -29,13 +29,21 @@ Each developer signs in with their own GitHub.com account on their own Orca mach
 1. If you need to sign in, run `gh auth login --hostname github.com`. Check the active login with `gh api --hostname github.com user --jq .login`. For HTTPS checkouts, `gh auth setup-git --hostname github.com` configures Git to use your GitHub CLI credentials.
 2. Open a terminal in your existing project checkout. If you need a checkout, replace `OWNER/REPO` with **your work repository**, run `gh repo clone https://github.com/OWNER/REPO` and change into the cloned directory.
 3. Run `git remote get-url origin` and confirm it points to the intended GitHub.com repository. If Orca does not already list the checkout, run `orca repo add --path . --kind git` from its root in a local Orca terminal.
-4. Open **Autopilot** in the desktop sidebar. Switch the project picker from **All** to your project. Inspect existing GitHub work, including PRs opened outside Orca. On each participating machine, run **Autopilot: Finish read-only setup** from Orca’s command palette and confirm the repository to authorize discovery of ready issues.
+4. Open **Autopilot** with the project active in Orca. The pipeline reads GitHub automatically. The refresh button retries immediately after you fix the checkout or sign in.
+
+## See each other’s work
+
+Open the same GitHub repository on both computers. Each person chooses **Share workstation** under **Connected development team** and confirms their Orca name and repository. Publishing a heartbeat requires write access. Reading shared reports requires read access. The scheduler can stay off on both machines.
+
+In the project view, **Connected development team** shows fresh named workstations. Active branches identify the workstation and agent. For Autopilot assignments that report completed and remaining work, both developers can see the remaining percentage. Ordinary Orca sessions expose activity and branch identity. They show **Estimating…** until an assignment supplies a real estimate. **All** shows the active branches across projects.
+
+The dedicated `autopilot/presence` branch contains the opted-in workstation name, installation ID, heartbeat, agent count and agreed branch and agent names. Stopping sharing stops future heartbeats. An existing report expires in 30 minutes. Prior commits remain in Git history.
 
 ## Run one supervised assignment
 
 Choose a repository with Issues enabled and an existing default branch. Start with one eligible issue so you can follow it from designation through cleanup.
 
-1. In Orca’s command palette, run **Autopilot: Inspect studio readiness**. Confirm the repository, default branch and GitHub login. The report identifies the ready label, CI policy, branch protection, approval rule and required checks it can verify.
+1. In Orca’s command palette, run **Autopilot: Finish read-only setup** to authorize discovery of ready issues, then **Autopilot: Inspect studio readiness**. Confirm the repository, default branch and GitHub login. The report identifies the ready label, CI policy, branch protection, approval rule and required checks it can verify.
 2. In GitHub, create the configured ready label if missing (default `ai:ready`). Have a maintainer submit `.autopilot/config.json` through a reviewed PR to your default branch. The panel previews a starter when the file is absent. Set `requiredChecks` to the exact check names from a successful PR in your repository. If you need CI first, generate and review a workflow proposal and confirm its jobs run. Verify that the default branch requires the intended checks and human approval. [Team configuration](CONFIGURATION.md) · [Operator tools](OPERATOR-TOOLS.md)
 3. Use an existing issue or run **Autopilot: Create GitHub issue**. Specify the expected result, acceptance criteria and permitted files. Run **Autopilot: Designate issue ready**, enter the issue number, select **Preview issue**, review the full title and description, then select **Confirm ready designation**. This records the reviewed revision and applies the ready label.
 4. Run **Autopilot: Choose automation mode** and confirm **Supervised**. On the machine running the assignment, run **Autopilot: Start scheduler** and confirm the displayed repository. This authorizes the coordinator to create the shared coordination branch, claim eligible issues, launch agents in worktrees and publish draft PRs. A teammate can follow reported stages, changed files and PR checks from their connected desktop.

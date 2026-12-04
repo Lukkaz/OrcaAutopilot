@@ -48,6 +48,7 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
         if (redirectDuringRead) origin='wrong/checkout'
         return {repository:repo,base:'main',observedAt:Date.now(),partial:false,issues:[],pulls:[]}
       },
+      presenceIdentity:async repo=>({account:'viewer-node',nodeId:'node-'+repo}),
       presence: async (_node,own) => { samples.push(own); return own ? [own] : [] },
       ledger: async () => ({ claims: [], partial: false }), cliAgents: async () => installed,
       sharedProgress: async () => ({partial:false,tasks:unavailable ? [{id:'3',issue:'#3',title:'Peer task',stage:'review',
@@ -147,38 +148,40 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
     await runtime.discoverySettled()
     const onboarded = await worker.request('dashboard.get')
     if (mode === 'observe') {
+      assert.equal(samples.filter(sample=>sample!==undefined).length,0)
       const inventory=await worker.request('dashboard.inventory')
       assert.equal(inventory.localStation?.name,localName)
       assert.ok(inventory.localStation!.at<=Date.now())
       const repository = onboarded.issueRepository!
       await runtime.poll()
-      assert.equal(samples.length,1)
-      assert.equal(samples[0],undefined)
+      assert.ok(samples.length>0)
+      assert.equal(samples.filter(sample=>sample!==undefined).length,0)
+      const passiveReads=samples.length
       await assert.rejects(worker.request('dashboard.action',{type:'setPresence',repository:{...repository,nodeId:'changed'},enabled:true}))
       await worker.request('dashboard.action',{type:'setPresence',repository,enabled:true})
       await runtime.poll()
       await runtime.poll()
-      assert.equal(samples.length,2)
-      assert.equal(samples[1]?.assigned,0)
-      assert.equal(samples[1]?.name,undefined)
-      const station = samples[1]?.id
+      assert.equal(samples.length,passiveReads+1)
+      assert.equal(samples[passiveReads]?.assigned,0)
+      assert.equal(samples[passiveReads]?.name,undefined)
+      const station = samples[passiveReads]?.id
       assert.ok(station)
       await worker.request('dashboard.action',{type:'setPresence',repository,enabled:false})
       await runtime.poll()
-      assert.equal(samples[2],undefined)
+      assert.equal(samples[passiveReads+1],undefined)
       await worker.request('dashboard.action',{type:'setPresence',repository,enabled:true})
       await runtime.poll()
-      assert.equal(samples[3]?.id,station)
-      assert.equal(samples[3]?.name,undefined)
+      assert.equal(samples[passiveReads+2]?.id,station)
+      assert.equal(samples[passiveReads+2]?.name,undefined)
       await assert.rejects(worker.request('dashboard.action',{type:'setPresence',repository,enabled:true,shareName:'other'}))
       const enabled=await worker.request('dashboard.action',{type:'setPresence',repository,enabled:true,shareName:localName})
       assert.equal(enabled.presence?.shareName,true)
       await runtime.poll()
-      assert.equal(samples[4]?.name,localName)
+      assert.equal(samples[passiveReads+3]?.name,localName)
       await worker.request('dashboard.action',{type:'setPresence',repository,enabled:true,shareName:localName})
       localName='Changed'
       await runtime.poll()
-      assert.equal(samples[5]?.name,undefined)
+      assert.equal(samples.length,passiveReads+4) // Repeating the same consent respects the heartbeat interval.
     }
     if (mode === 'observe') assert.deepEqual(onboarded.tasks, [])
     else assert.equal(onboarded.tasks[0].stage, 'queue')

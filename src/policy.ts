@@ -1,26 +1,84 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { promisify } from 'node:util'
+import { dirname } from 'node:path'
 import { verifyIssueOwnership, type IssueOwnership } from './issue-ownership.ts'
+import { desktopExecutable, type DesktopTool } from './desktop-tools.ts'
 
 const execute = promisify(execFile)
 export function commandFailure(program: 'git'|'gh', error: unknown) {
-  const stderr = String((error as {stderr?:unknown} | null)?.stderr ?? '')
+  const failure=error as {stderr?:unknown;code?:unknown;killed?:boolean} | null
+  const stderr = String(failure?.stderr ?? '')
+  if (failure?.code==='ENOENT') return new DesktopReadError(program==='git'?'missingGit':'missingGh')
+  if (program==='git') {
+    if (/dubious ownership|unsafe repository/i.test(stderr)) return new DesktopReadError('ownership')
+    if (/cannot change to|cannot chdir to/i.test(stderr)) return new DesktopReadError('checkout')
+    if (/not a git repository/i.test(stderr)) return new DesktopReadError('notGit')
+    if (/no such remote/i.test(stderr)) return new DesktopReadError('noOrigin')
+  }
+  if (program==='gh' && /HTTP 404|could not resolve to a repository|repository not found/i.test(stderr))
+    return new DesktopReadError('access')
   const category = /rate limit|HTTP 429/i.test(stderr) ? 'rate limit' :
     /HTTP 401|bad credentials|authentication failed|not logged|gh auth login/i.test(stderr) ? 'authentication' :
     /HTTP 403|forbidden|permission denied|resource not accessible/i.test(stderr) ? 'permissions' : 'connectivity or timeout'
   return new Error(program + ' operation failed (' + category + ').')
 }
-export async function command(program: 'git' | 'gh', args: string[], cwd?: string) {
+const setupMessages={
+  missingGit:'Install Git on the computer running Orca, then refresh Autopilot.',
+  missingGh:'Install GitHub CLI on the computer running Orca, then run gh auth login --hostname github.com and refresh.',
+  checkout:'Orca cannot open this checkout path. Select its current checkout in Orca, then refresh.',
+  notGit:'This Orca project path is not a Git checkout. Open the cloned repository in Orca.',
+  noOrigin:'This checkout has no origin remote. Set its GitHub origin in Git, then refresh.',
+  ownership:'Git refused the ownership of this checkout. Open a checkout owned by your account or review its ownership in Git.',
+  access:'GitHub could not find this repository for the current account. Check the GitHub CLI account and its repository access.'
+} as const
+export class DesktopReadError extends Error {
+  readonly reason:keyof typeof setupMessages
+  constructor(reason:keyof typeof setupMessages) { super(setupMessages[reason]); this.reason=reason }
+}
+export function requiredTool(program:DesktopTool) {
+  const file=desktopExecutable(program)
+  if (!file) throw new DesktopReadError(program==='git'?'missingGit':'missingGh')
+  return file
+}
+async function invoke(program:DesktopTool,args:string[],cwd?:string,partialActivity=false) {
+  const file=requiredTool(program)
+  const env:NodeJS.ProcessEnv={...process.env,GH_PROMPT_DISABLED:'1',GIT_TERMINAL_PROMPT:'0',GIT_NO_REPLACE_OBJECTS:'1'}
+  if (program==='git' && args[0]==='-C') {
+    for (const key of ['GIT_DIR','GIT_WORK_TREE','GIT_COMMON_DIR']) delete env[key]
+    env.GIT_CEILING_DIRECTORIES=dirname(args[1])
+  }
   try {
-    const { stdout } = await execute(program, args, {
-      cwd, windowsHide: true, timeout: 20_000, maxBuffer: 4 * 1024 * 1024,
-      env: { ...process.env, GH_PROMPT_DISABLED: '1', GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS:'1' }
+    const { stdout } = await execute(file, args, {
+      cwd, windowsHide: true, timeout: 20_000, maxBuffer: 4 * 1024 * 1024, env
     })
     return stdout.trimEnd()
   } catch (error) {
+    // gh exits 1 for partial GraphQL responses. Only the observational query may
+    // consume this data; its reader still verifies nameWithOwner and missing groups.
+    const failed=error as {code?:unknown;stdout?:unknown}
+    if (partialActivity && failed.code===1 && typeof failed.stdout==='string') {
+      try {
+        const partial=JSON.parse(failed.stdout)
+        if (partial.data?.repository && Array.isArray(partial.errors) && partial.errors.length) return failed.stdout
+      } catch { /* Use the redacted process error. */ }
+    }
     // Command arguments and stderr may contain repository data or authenticated URLs.
     throw commandFailure(program,error)
+  }
+}
+
+export function command(program: DesktopTool,args:string[],cwd?:string) { return invoke(program,args,cwd) }
+export async function activityQuery(args:string[]) {
+  try { return await invoke('gh',args,undefined,true) }
+  catch (error) {
+    if (error instanceof Error) {
+      if (error.message==='gh operation failed (authentication).')
+        throw new Error('Sign in on this computer with gh auth login --hostname github.com, then refresh Autopilot.')
+      if (error.message==='gh operation failed (permissions).')
+        throw new Error('The signed-in GitHub account needs read access to this repository. Check organization access, then refresh.')
+    }
+    throw error
   }
 }
 

@@ -2,6 +2,9 @@
 
 | Symptom | Action |
 | --- | --- |
+| The workstation is connected but the GitHub tabs are blank | Use a local GitHub checkout and sign in on that same computer with `gh auth login --hostname github.com`. Refresh after correcting the reported problem. The plugin checks standard desktop Git and GitHub CLI locations. If it shows a saved Orca origin, verify the registered checkout before running automation. |
+| I see only my workstation | On each computer, open the same repository and confirm **Share workstation** in the team section. Both developers need repository write access to publish, and read access to see peers. Choose the individual project to see idle connected machines as well. |
+| A teammate’s active branch has no percentage | The branch is visible from Orca session data. A percentage requires a fresh effort report for the current assignment. |
 | Invalid manifest | Run `orca plugin validate .` at the plugin root. Compare the CLI version with the manifest's engine requirement. |
 | git_auth_failed | Check access on the Orca host through its Git credential helper or SSH agent. |
 | Approval required | Inspect source and privileges. Use the newly printed command if authorized. |

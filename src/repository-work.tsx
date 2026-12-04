@@ -234,7 +234,10 @@ export function repositoryWork(work:RepositoryWork, projectId?:string|null) {
         </Tabs>
       </Row>
       {loading && <Text muted>Reading repository work…</Text>}
+      {sources.some(s=>s.activity.registeredOrigin) && <Text muted size="xs">Showing GitHub activity from Orca’s saved origin. Check the registered checkout before starting automation.</Text>}
       {unavailable && <Text muted size="sm">{unavailable}</Text>}
+      {unavailable?.includes('Install GitHub CLI') && <Link href="https://cli.github.com/">Install GitHub CLI</Link>}
+      {unavailable?.includes('Install Git on') && <Link href="https://git-scm.com/downloads">Install Git</Link>}
       {!loading && !unavailable && missing.has(group.key) && <Text muted size="sm">{group.missing}</Text>}
       {!group.count && !loading && !unavailable && !missing.has(group.key) && <Text muted size="sm">{sources.length ? group.empty : 'Repository activity unavailable.'}</Text>}
       {group.count>0 && <List label={group.name+' results'}>

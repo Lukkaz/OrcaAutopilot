@@ -181,6 +181,14 @@ test('selected project distinguishes confirmed local idle from incomplete or pau
   }
 })
 
+test('an earlier idle workstation report does not hide a newer verified agent estimate',async()=>{
+  const now=Date.now()
+  const atlas=project('atlas',[task(2,'Active work')],[claim(2,'peer',{branch:'peer/active',heartbeatAt:now})])
+  const peer={...station,key:'peer',title:'Build-PC',observedAt:now-5_000,assigned:0}
+  const view=await selectedBranches([atlas],[],{stations:[station,peer]})
+  try {assert.equal(view.find({type:'Progress'})?.props.value,25)} finally {await view.unmount()}
+})
+
 test('All requires a named connected workstation for each branch while selected projects retain unattributed active branches',async()=>{
   const uuid='01234567-89ab-cdef-0123-456789abcdef'
   const stations=[
@@ -207,4 +215,31 @@ test('All requires a named connected workstation for each branch while selected 
   assert.ok(selected.find({text:'Codex'}))
   assert.equal(selected.find({text:/Mira|Old-PC|Workstation|01234567/i}),null)
   await selected.unmount()
+})
+
+test('external branch reports are project and station scoped and never duplicate a managed assignment or a local session',async()=>{
+  const report={projectId:'atlas',branch:'feature/peer',provider:'codex'}
+  const peer:RosterStation={...station,key:'peer',title:'Build-PC',observedAt:Date.now(),assigned:0,
+    branchReports:[report,report,{...report,projectId:'tools',branch:'tools/private'}]}
+  const atlas=project('atlas',[],[])
+  const local=session('atlas','w',{branch:report.branch})
+  const stations=[peer,{...station,branchReports:[{...report,branch:'local/duplicate'}]},
+    {...peer,key:'mine',branchReports:[{...report,branch:'self/report'}]},
+    {...peer,key:'old',observedAt:Date.now()-30*60_000,branchReports:[{...report,branch:'expired'}]},
+    {...peer,key:'lease',state:'Lease active',branchReports:[{...report,branch:'lease-only'}]}]
+  const selected=await selectedBranches([atlas,project('tools',[],[])],[local],{stations})
+  assert.ok(selected.find({text:'Codex · Build-PC'}))
+  assert.ok(selected.find({text:'Codex · Studio-Mac'}))
+  assert.equal(selected.findAll({text:'Estimating…'}).length,2)
+  assert.equal(selected.find({type:'Progress'}),null)
+  assert.equal(selected.find({text:/tools\/private|local\/duplicate|self\/report|expired|lease-only/}),null)
+  await selected.unmount()
+
+  const managed=project('atlas',[task(5,'Author')],[claim(5,peer.key,{branch:report.branch})])
+  const all=await compact([managed],[],[{...peer,assigned:1,branchReports:[...peer.branchReports!,{...report,branch:'ordinary'}]}])
+  assert.ok(all.find({text:'Build-PC'}))
+  assert.ok(all.find({text:'ordinary'}))
+  assert.equal(all.findAll({text:'Estimating…'}).length,1)
+  assert.equal(all.findAll({type:'Progress'}).length,1)
+  await all.unmount()
 })

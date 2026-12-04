@@ -2,7 +2,8 @@ import { atom, Box, Button, Heading, Image, read, Row, set, Stack, Text, type To
 import { assignmentRoles, compactEffort } from './assignment-effort'
 import type { DashboardTask, OverviewProject, Ownership, ProjectInventory } from './protocol'
 
-export type RosterStation = { key:string; title:string; detail:string; state:string; tone:Tone; observedAt?:number; assigned?:number }
+export type RosterStation = { key:string; title:string; detail:string; state:string; tone:Tone; observedAt?:number; assigned?:number;
+  branchReports?:{projectId:string; branch:string; provider:string}[] }
 type Project = Pick<OverviewProject,'projectId'|'repository'|'claims'|'tasks'|'sources'|'localInstallation'>
 
 function providerName(name?:string) {
@@ -90,7 +91,9 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
       if (!local || session?.state!=='working') continue
     } else {
       // Shared role reports are read from the claim's exact heartbeat, generation and execution.
-      if (now-claim.heartbeatAt>=15*60_000 || stationByKey.get(station)?.assigned===0 || (local && locallyIdle)) continue
+      const report=stationByKey.get(station)
+      const idleAfterClaim=report?.assigned===0 && (report.observedAt ?? now)>=claim.heartbeatAt
+      if (now-claim.heartbeatAt>=15*60_000 || idleAfterClaim || (local && locallyIdle)) continue
     }
     const branch=session?.branch || claim.branch
     if (branch) {
@@ -104,6 +107,23 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
     if (session.terminalId && linked.has(sessionKey(session.projectId,session.workspaceId,session.terminalId))) continue
     rows.push({station:'local',branch:session.branch,projectId:session.projectId,project:projectNames.get(session.projectId) ||
       projects.find(p=>p.projectId===session.projectId)?.repository || 'Unknown project',provider:session.provider,claimed:false})
+  }
+  const byProject=new Map(projects.filter(p=>p.repository).map(p=>[p.projectId,p]))
+  const localIds=new Set(projects.map(p=>p.localInstallation))
+  const reportKey=(station:string,repository:string,branch:string,provider?:string)=>
+    JSON.stringify([station,repository.toLowerCase(),branch,providerName(provider)?.toLowerCase()])
+  const reported=new Set(rows.map(r=>reportKey(r.station,byProject.get(r.projectId)?.repository || '',r.branch,r.provider)))
+  for (const station of stationByKey.values()) {
+    if (station.key==='local' || localIds.has(station.key)) continue
+    for (const report of station.branchReports ?? []) {
+      const project=byProject.get(report.projectId)
+      if (!project || (inventory && !visibleProjects.has(report.projectId))) continue
+      const key=reportKey(station.key,project.repository,report.branch,report.provider)
+      if (reported.has(key)) continue
+      reported.add(key)
+      rows.push({station:station.key,projectId:report.projectId,project:projectNames.get(report.projectId) || project.repository,
+        branch:report.branch,provider:report.provider,claimed:false})
+    }
   }
   rows.sort((a,b)=>Number(b.station==='local')-Number(a.station==='local') ||
     a.station.localeCompare(b.station) || a.project.localeCompare(b.project) || a.branch.localeCompare(b.branch))
@@ -124,10 +144,12 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
   return <Stack gap="xs">
     {branches.slice(start,start+branchesPerPage).map((members,i)=>{
       const row=members[0]
-      const unmanaged=new Map<string,number>()
+      const unmanaged=new Map<string,Map<string,number>>()
       for (const member of members) if (!member.task) {
+        const providers=unmanaged.get(member.station) ?? new Map<string,number>()
         const name=providerName(member.provider) || 'Unknown agent'
-        unmanaged.set(name,(unmanaged.get(name) ?? 0)+1)
+        providers.set(name,(providers.get(name) ?? 0)+1)
+        unmanaged.set(member.station,providers)
       }
       return <Box key={JSON.stringify([row.station,row.projectId,row.branch])} gap="xs" minWidth={0}>
       {projectId===undefined && (i===0 || branches[start+i-1][0].station!==row.station) &&
@@ -142,9 +164,9 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
           [member.task.issue,provider,assignmentRoles.get(member.task.state),stationByKey.get(member.station)?.title]
         return <Box key={member.task.id}>{compactEffort(detail.filter(Boolean).join(' · '),member.task,projectId!==undefined)}</Box>
       })}
-      {unmanaged.size>0 && compactEffort([projectId===undefined && row.project,
-        [...unmanaged].map(([name,count])=>count===1?name:name+' ×'+count).join(', '),
-        projectId!==undefined && stationByKey.get('local')?.title].filter(Boolean).join(' · '),undefined,projectId!==undefined)}
+      {[...unmanaged].map(([station,providers])=><Box key={station}>{compactEffort([projectId===undefined && row.project,
+        [...providers].map(([name,count])=>count===1?name:name+' ×'+count).join(', '),
+        projectId!==undefined && stationByKey.get(station)?.title].filter(Boolean).join(' · '),undefined,projectId!==undefined)}</Box>)}
     </Box>})}
     {branches.length===0 && <Text muted size="sm">{projectId===undefined ? 'No active branches reported.' : locallyIdle ?
       'No local agents are working on a branch in '+selectedName+'.' : 'No active branches reported for '+selectedName+'.'}</Text>}

@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import { Buffer } from 'node:buffer'
-import { currentNames, presenceInterval, syncPresence } from './presence'
+import { currentNames, maxPresenceBranches, presenceInterval, syncPresence } from './presence'
 import { localWorkstationName } from './worker-observability'
 
 const id = '11111111-1111-4111-8111-111111111111'
@@ -114,5 +114,120 @@ test('legacy workstation counts remain visible after a team member upgrades',asy
     const rows = await syncPresence(async()=> ++calls === 1 ? reply({node:repo}) :
       reply({node:{legacy:blob(older),object:latest && blob(latest)}}),'repo-id')
     assert.deepEqual(rows,[latest ?? {id,at:older.at,assigned:2}])
+  }
+})
+
+const peerId='22222222-2222-4222-8222-222222222222'
+const branches=[{branch:'feature/exact.case',provider:'Codex'}]
+const asBlob=(value:unknown)=>({__typename:'Blob',byteSize:Buffer.byteLength(JSON.stringify(value)),isTruncated:false,text:JSON.stringify(value)})
+
+function presenceRepo() {
+  const files=new Map<string,unknown>()
+  let oid=head
+  let commits=0
+  let exists=false
+  async function gh(args:string[]) {
+    const field=(name:string)=>args.find(a=>a.startsWith(name+'='))?.slice(name.length+1)
+    const source=field('query')!
+    const file=(path:string)=>files.has(path) ? asBlob(files.get(path)) : null
+    if (source.includes('viewerPermission')) return reply({viewer:{id:'account'},node:{...repo,ref:exists ? {...repo.ref,target:{oid}} : null}})
+    if (source.includes('createRef')) {
+      assert.equal(exists,false)
+      exists=true
+      return reply({createRef:{ref:repo.ref}})
+    }
+    if (source.includes('createCommitOnBranch')) {
+      if (field('oid')!==oid) throw new Error('Expected head mismatch')
+      assert.equal(field('ref'),repo.ref.id)
+      assert.ok(source.includes('expectedHeadOid:$oid'))
+      for (const [path,content] of [['path','content'],['namesPath','names'],['branchesPath','branches']]) {
+        if (field(path)) files.set(field(path)!,JSON.parse(Buffer.from(field(content)!,'base64').toString()))
+      }
+      oid=(++commits).toString(16).padStart(40,'0')
+      return reply({createCommitOnBranch:{commit:{oid}}})
+    }
+    if (field('expr')) {
+      const atHead=(key:string)=>{
+        assert.ok(field(key)!.startsWith(oid+':'))
+        return file(field(key)!.slice(41))
+      }
+      return reply({node:{object:atHead('expr'),legacy:atHead('legacy'),names:atHead('names')}})
+    }
+    const results:Record<string,unknown>={}
+    for (const match of source.matchAll(/(b\d+):object\(expression:"([a-f\d]{40}):([^"]+)"\)/g)) {
+      assert.equal(match[2],oid)
+      results[match[1]]=file(match[3])
+    }
+    return reply({node:results})
+  }
+  return {gh,files,get commits(){return commits}}
+}
+
+test('explicit consent enriches a name-only heartbeat immediately and at most once per interval, even for an empty observation',async()=>{
+  const now=Date.now()
+  const own={id,assigned:0,name:'Studio',at:now-2000}
+  for (const initial of [[],branches]) {
+    const remote=presenceRepo()
+    await syncPresence(remote.gh,repo.id,own)
+    const enriched={...own,at:now-1000,branches:initial}
+    assert.deepEqual(await syncPresence(remote.gh,repo.id,enriched),[enriched])
+    for (let i=0;i<3;i++) assert.deepEqual(await syncPresence(remote.gh,repo.id,{...own,at:now,branches}),[enriched])
+    assert.deepEqual(await syncPresence(remote.gh,repo.id),[enriched])
+    assert.equal(remote.commits,2)
+    assert.deepEqual(remote.files.get('.orca-autopilot-presence-v2.json'),[{id,assigned:0,at:enriched.at}])
+    assert.deepEqual(remote.files.get('.orca-autopilot-workstation-names-v1.json'),{repositoryId:repo.id,reports:[{id,name:'Studio',at:enriched.at}]})
+  }
+})
+
+test('branch visibility requires current named v2 evidence and valid bounded exact branch reports',async()=>{
+  const remote=presenceRepo()
+  const own={id,assigned:0,name:'Build',at:Date.now(),branches}
+  const nameOnly={id,assigned:0,name:'Build',at:own.at}
+  await syncPresence(remote.gh,repo.id,own)
+  const path='.orca-autopilot-branches-v1/'+id+'.json'
+  const report={repositoryId:repo.id,id,at:own.at,branches}
+  for (const invalid of [{...report,repositoryId:'other'},{...report,id:peerId},{...report,at:own.at-1},
+    ...[[...branches,...branches],Array.from({length:maxPresenceBranches+1},(_,i)=>({branch:'b'+i,provider:'Codex'})),
+      [{branch:'x'.repeat(181),provider:'Codex'}],[{branch:'refs/heads/main',provider:'Codex'}],[{branch:'feature/../main',provider:'Codex'}],
+      [{branch:'feature/hidden\u202e',provider:'Codex'}],[{branch:'main',provider:'ghp_private'}],[{branch:'main',provider:'C:/private'}],
+      [{...branches[0],terminal:'private'}]].map(branches=>({...report,branches}))]) {
+    remote.files.set(path,invalid)
+    assert.deepEqual(await syncPresence(remote.gh,repo.id),[nameOnly])
+  }
+  remote.files.set(path,report)
+  const {name, ...anonymous}=nameOnly
+  remote.files.delete('.orca-autopilot-presence-v2.json')
+  remote.files.set('.orca-autopilot-presence-v1.json',[{...anonymous,capacity:1}])
+  assert.deepEqual(await syncPresence(remote.gh,repo.id),[nameOnly])
+  remote.files.set('.orca-autopilot-presence-v2.json',[anonymous])
+  remote.files.delete('.orca-autopilot-workstation-names-v1.json')
+  assert.deepEqual(await syncPresence(remote.gh,repo.id),[anonymous])
+  assert.deepEqual(currentNames([own],own.at+3*presenceInterval),[anonymous])
+  assert.deepEqual(currentNames([{...anonymous,branches}]),[anonymous])
+  await assert.rejects(syncPresence(remote.gh,repo.id,{...anonymous,branches}))
+  await assert.rejects(syncPresence(remote.gh,repo.id,own,'different-account'))
+  assert.equal(remote.commits,1)
+})
+
+test('a concurrent join rereads the winning head and an applied commit with a lost reply is observed once',async()=>{
+  const own={id,assigned:0,name:'Build',at:Date.now(),branches}
+  const peer={...own,id:peerId,name:'Desktop',branches:[]}
+  for (const collision of ['createRef','createCommitOnBranch','lost commit']) {
+    const remote=presenceRepo()
+    let intercept=true
+    const rows=await syncPresence(async args=>{
+      const source=args.find(a=>a.startsWith('query='))!
+      if (intercept && source.includes(collision==='lost commit' ? 'createCommitOnBranch' : collision)) {
+        intercept=false
+        if (collision==='lost commit') await remote.gh(args)
+        else await syncPresence(remote.gh,repo.id,peer)
+        throw new Error('Concurrent write or lost response')
+      }
+      return remote.gh(args)
+    },repo.id,own,'account')
+    assert.equal(intercept,false)
+    assert.deepEqual(rows,collision==='lost commit' ? [own] : [peer,own])
+    assert.deepEqual(await syncPresence(remote.gh,repo.id),rows)
+    assert.equal(remote.commits,rows.length)
   }
 })

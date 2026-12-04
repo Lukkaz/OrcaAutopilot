@@ -32,7 +32,7 @@ test('overview observes consented repositories once, retains partial sources and
     }
   })
   assert.deepEqual(scanned,['team/a','team/b'])
-  assert.deepEqual(stationScans,scanned)
+  assert.deepEqual(stationScans.sort(),[...scanned,'team/new','different/origin'].sort())
   assert.deepEqual(overview.projects[0].stations.map(s=>s.name),['Studio 2',undefined])
   assert.deepEqual(overview.projects[1].stations,overview.projects[0].stations)
   assert.deepEqual([...activityScans].sort(),[...scanned,'team/new','different/origin'].sort())
@@ -54,7 +54,46 @@ test('overview observes consented repositories once, retains partial sources and
   assert.equal(overview.projects[0].localInstallation,'self')
   assert.equal(overview.projects[0].policy?.branchProtection,'disabled')
   assert.deepEqual(overview.projects[2].sources,{tasks:'current',claims:'current',stations:'unavailable'})
-  assert.deepEqual(overview.projects[3].sources,{tasks:'unavailable',claims:'unavailable',stations:'unavailable'})
+  assert.deepEqual(overview.projects[3].sources,{tasks:'unavailable',claims:'unavailable',stations:'current'})
+})
+
+test('a first-time reader sees a named peer and its claim-bound remaining work without scheduler setup',async()=>{
+  const now=Date.now()
+  const station={id:'other-install',name:'Peer',assigned:0,at:now-10_000}
+  const owner={issue:8,installation:station.id,execution:'exec',developer:'bob',heartbeatAt:now,expiresAt:now+60000,branch:'task/8'}
+  const task:DashboardTask={id:'report',issue:'#8',title:'Develop',stage:'active',state:'IMPLEMENTING',role:'author',agent:'codex',
+    execution:'exec',dependencies:[],validation:'',activity:[],actions:[],retries:0,effort:{completedUnits:6,remainingUnits:4,observedAt:now,percentRemaining:40}}
+  const project={id:'checkout',path:'checkout',hostId:'local',kind:'git'}
+  const forbidden=async()=>{throw new Error('unexpected workflow access')}
+  const [row]=(await readOverview([],{projects:[project],truncated:false},{
+    origin:async()=>'team/repo',activity:async()=>({repository:'team/repo',base:'main',observedAt:now,partial:false,pulls:[],issues:[]}),
+    installation:async()=>'this-install',ready:forbidden,tracked:forbidden,claims:forbidden,
+    progress:async()=>({tasks:[task],partial:false,ledger:{claims:[owner],partial:false}}),stations:async()=>[station]
+  })).projects
+  assert.equal(row.observationOnly,true)
+  assert.equal(row.localInstallation,'this-install')
+  assert.deepEqual(row.stations,[station])
+  assert.equal(row.claims[0].branch,'task/8')
+  assert.equal(row.tasks[0].effort?.percentRemaining,40)
+  assert.deepEqual(row.tasks[0].actions,[])
+})
+
+test('budgeted workstation reads keep both names and share branch space across peers',async()=>{
+  const projects=Array.from({length:12},(_,i)=>({id:'p'+i,path:'p'+i,kind:'git',hostId:'local'}))
+  const forbidden=async()=>{throw new Error('Unexpected workflow read')}
+  const branches=Array.from({length:16},(_,i)=>({branch:'a'.repeat(148)+i,provider:'codex'}))
+  const result=await readOverview([],{projects,truncated:false},{
+    origin:async p=>'team/'+p,ready:forbidden,tracked:forbidden,claims:forbidden,installation:async()=>undefined,
+    stations:async()=>[{id:'one',name:'First',assigned:0,at:Date.now(),branches},
+      {id:'two',name:'Second',assigned:0,at:Date.now(),branches:[{branch:'main',provider:'claude'}]}]
+  })
+  assert.equal(result.partial,true)
+  for (const row of result.projects) {
+    assert.deepEqual(row.stations.map(s=>s.name),['First','Second'])
+    assert.equal(row.stations[1].branches?.[0].branch,'main')
+    assert.equal(row.sources.stations,'partial')
+  }
+  assert.ok(Buffer.byteLength(JSON.stringify(result))<=175*1024)
 })
 
 test('handoff uses the ledger that supplied the stage even without a local installation ID',async()=>{
@@ -143,7 +182,7 @@ test('passive coverage shares clone reads, retains late repositories and bounds 
   const forbidden=async()=>{ managedReads++; throw new Error('Unexpected workflow read') }
   const overview=await readOverview([],{truncated:false,projects},{
     origin:async path=>{assert.ok(path!=='private'); return 'org/'+(path==='clone' ? 'p0' : path)},
-    installation:forbidden,tracked:forbidden,ready:forbidden,progress:forbidden,claims:forbidden,stations:forbidden,
+    installation:forbidden,tracked:forbidden,ready:forbidden,progress:forbidden,claims:forbidden,stations:async()=>[],
     activity:async repo=>{
       reads.push(repo)
       maximum=Math.max(maximum,++flight)
