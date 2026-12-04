@@ -30,6 +30,15 @@ test('focused workspace resolves its native project ID independently of labels a
   assert.equal(await readWorkspaceProject(host),null)
 })
 
+test('a focused workspace missing from a truncated list is retried',async()=>{
+  let truncated=true
+  const host=mock(async()=>({truncated,workspaces:truncated ? [] : [{id:'active',projectId:'studio'}]}))
+  await assert.rejects(()=>readWorkspaceProject(host,'active'),/incomplete/)
+  truncated=false
+  assert.equal(await readWorkspaceProject(host,'active'),'studio')
+  assert.equal(await readWorkspaceProject(host,'removed'),null)
+})
+
 test('counts all native agents by exact project across folders, hosts and hidden projects', async () => {
   let active = 0
   let peak = 0

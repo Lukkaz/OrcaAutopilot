@@ -2,17 +2,7 @@ import { Buffer } from 'node:buffer'
 import { display, displayBranch } from './worker-observability'
 import type { OrcaWorkerApi } from 'orca/worker'
 
-export type NativeSession = {
-  projectId: string
-  workspaceId: string
-  workspaceName: string
-  branch?: string
-  title: string | null
-  local: boolean | null
-  provider: string
-  state: 'working' | 'waiting' | 'blocked' | 'done'
-  terminalId: string | null
-}
+import type { NativeSession, ProjectInventory } from './protocol'
 
 const sessionLimit = 160
 const priority = {working: 0, blocked: 1, waiting: 2, done: 3}
@@ -23,32 +13,14 @@ function label(value: string | null | undefined, width: number) {
   return /(?:[a-z]:[\\/]|\\\\|(?:^|[\s"'=(])(?:~?\/|\\))/i.test(clean) ? '' : clean.slice(0, width)
 }
 
-export type ProjectInventory = {
-  localStation?: {name:string; at:number}
-  projects: {
-    id: string
-    name: string
-    kind: 'git' | 'folder'
-    local: boolean
-    hidden: boolean
-    workspaces: number | null
-    working: number | null
-    waiting: number | null
-    partial: boolean
-  }[]
-  partial: boolean
-  nativeSessions?: NativeSession[]
-  nativeSessionsPartial?: boolean
-  directoryPartial?: boolean
-}
-
 // Only the worker can list workspaces. Some panel events omit a path-based
 // workspace ID, so resolve those using the worker's current context.
 export async function readWorkspaceProject(orca:OrcaWorkerApi, workspaceId?:string):Promise<string|null> {
   const id=workspaceId ?? (await orca.host.call('workspace.readContext'))?.workspaceId
   if (!id) return null
-  const {workspaces}=await orca.host.call('workspace.list')
+  const {workspaces,truncated}=await orca.host.call('workspace.list')
   const matches=workspaces.filter(workspace=>workspace.id===id)
+  if (!matches.length && truncated) throw new Error('Active workspace lookup is incomplete.')
   return matches.length===1 ? matches[0].projectId ?? null : null
 }
 

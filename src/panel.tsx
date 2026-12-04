@@ -99,6 +99,7 @@ let readingOverview = false
 let panelVersion = 0
 let returnVersion = 0
 let syncFocusedProject: (()=>void) | undefined
+let pendingProfile:string|null=null
 let lastOverviewRequest = 0
 const idleRefreshMs = 5 * 60_000
 function overviewRefreshDue(now:number) {
@@ -433,6 +434,7 @@ function receive(next: DashboardSnapshot) {
     }
   }
   reconcileOperatorSelection()
+  void alignSelectedProfile()
 }
 
 function repositoryOrigin(data:DashboardSnapshot) {
@@ -454,9 +456,13 @@ async function request(action?: Extract<DashboardAction,{type:'emergencyStop'|'s
     const answer = action ? await plugin.request('dashboard.action', action) : await plugin.request('dashboard.get')
     if (version===panelVersion) receive(answer)
   } catch (cause) {
-    if (version===panelVersion) set(error, cause instanceof Error ? cause.message : String(cause))
+    if (version===panelVersion && (action?.type!=='selectRepository' || action.repositoryId===read(selectedProject)))
+      set(error, cause instanceof Error ? cause.message : String(cause))
   } finally {
-    if (action && version===panelVersion) set(pending, false)
+    if (action && version===panelVersion) {
+      set(pending, false)
+      void alignSelectedProfile()
+    }
   }
 }
 
@@ -478,6 +484,8 @@ function followWorkspace(ctx:PanelContext, initialVersion:number) {
     if (selectionAtRead===returnVersion && read(selectedProject)!==id) {
       displayProject(id)
       void refreshRepository(id)
+      pendingProfile=id
+      void alignSelectedProfile()
     }
   }
   async function observe(workspaceId:string|null|undefined) {
@@ -530,6 +538,7 @@ export function setup(ctx: PanelContext) {
   set(busy,false)
   set(stopping,false)
   set(selectedProject,null)
+  pendingProfile=null
   repositoryVersion++
   repositoryStore.replace(null)
   resetRepositoryView()
@@ -574,6 +583,7 @@ export function setup(ctx: PanelContext) {
   return ()=>{
     if (operatorPanel!==ctx) return
     syncFocusedProject=undefined
+    pendingProfile=null
     const prior=binding
     operatorPanel=null
     binding=null
@@ -831,7 +841,19 @@ type Project = ProjectInventory['projects'][number]
 function canSelect(p: Project, coordinator: DashboardSnapshot | null) {
   return p.local && !p.hidden && p.kind === 'git' && !!coordinator && !['Running','Paused','Blocked'].includes(coordinator.status)
 }
+// Browsing updates immediately. Switch the local command target only once an
+// idle profile and the visible project are known, coalescing rapid selections.
+async function alignSelectedProfile() {
+  const id=pendingProfile
+  if (!id || id!==read(selectedProject) || read(busy) || read(stopping)) return
+  const coordinator=read(snapshot)
+  const project=read(inventory)?.projects.find(p=>p.id===id)
+  if (!coordinator || !project || !canSelect(project,coordinator)) return
+  pendingProfile=null
+  if (coordinator.repositoryId!==id) await request({type:'selectRepository',repositoryId:id})
+}
 function displayProject(id:string|null) {
+  pendingProfile=null
   set(projectMenu,null)
   set(selectedProject,id)
   resetOperatorSelection()
@@ -847,14 +869,13 @@ async function selectProject(id: string | null) {
   displayProject(id)
   void refreshRepository(id)
   if (!id) return
-  const project = read(inventory)?.projects.find(p=>p.id===id)
   const coordinator = read(snapshot)
   if (coordinator?.repositoryId===id && newerRepository(coordinator,read(overview))) {
     await request()
     return
   }
-  if (project && coordinator?.repositoryId !== id && canSelect(project,coordinator))
-    await request({type:'selectRepository',repositoryId:id})
+  pendingProfile=id
+  await alignSelectedProfile()
 }
 type IssueRow = {key:string; detail:string; state:string; tone:Tone; owner?:string; priority?:number; task:DashboardTask; projectId:string; repository:string}
 function pageControls(page:number, pages:number, change:(page:number)=>void, group:string) {

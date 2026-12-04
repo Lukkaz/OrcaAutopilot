@@ -1,5 +1,6 @@
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
-import { itemUrl, registerTasksNavigation, type TasksReturn } from './tasks-navigation'
+import { registerTasksNavigation } from './worker-tasks-navigation'
+import { itemUrl, type TasksReturn } from './tasks-navigation'
 import type { RepositoryActivity } from './repository-activity'
 
 test('only an explicit request runs the fixed native Tasks action', async () => {
@@ -22,7 +23,11 @@ test('Tasks return is single-use, expires, and requires the same workspace, orig
   const target:TasksReturn={projectId:'p',repository:'team/app',group:'merged',number:4,head,page:1}
   const activity:RepositoryActivity={repository:'team/app',base:'main',observedAt:1,partial:false,issues:[],
     pulls:[{number:4,title:'Build',url:'',author:'dev',head,base:'main',draft:false,merged:true,review:'',checks:'',issues:[]}]}
-  const worker=await mountWorker({default:orca=>registerTasksNavigation(orca,async()=>activity)},{host})
+  let moveDuringRead=false
+  const worker=await mountWorker({default:orca=>registerTasksNavigation(orca,async()=>{
+    if (moveDuringRead) workspaceId='changed while GitHub was responding'
+    return activity
+  })},{host})
   const now=Date.now
   try {
     await worker.request('dashboard.openTasks',target)
@@ -31,6 +36,10 @@ test('Tasks return is single-use, expires, and requires the same workspace, orig
     await worker.request('dashboard.openTasks',target)
     workspaceId='other desk'
     assert.equal(await worker.request('dashboard.takeTasksReturn'),null)
+    await worker.request('dashboard.openTasks',target)
+    moveDuringRead=true
+    assert.equal(await worker.request('dashboard.takeTasksReturn'),null)
+    moveDuringRead=false
     for (const mismatch of [{repository:'team/other'},{head:'b'.repeat(40)},{group:'open' as const},{number:5}]) {
       await worker.request('dashboard.openTasks',{...target,...mismatch})
       assert.equal(await worker.request('dashboard.takeTasksReturn'),null)

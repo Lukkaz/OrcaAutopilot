@@ -21,6 +21,18 @@ const repo = {nameWithOwner: 'Team/Repo', defaultBranchRef: {name: 'main'}, issu
 const read = (fields: Record<string, unknown>) => readRepositoryActivity('team/repo', async () =>
   JSON.stringify({data: {repository: {...repo, ...fields}}}))
 
+test('a null top-level feed marks only its category unavailable and preserves sibling observations', async () => {
+  const activity = await readRepositoryActivity('team/repo', async () => JSON.stringify({
+    data: {repository: {...repo, issues: null}},
+    errors: [{path:['repository','issues'],message:'Issue records unavailable'}]
+  }))
+  assert.deepEqual(activity.unavailableGroups,['issues'])
+  assert.equal(activity.partial,true)
+  assert.deepEqual(activity.pulls.map(p=>p.number),[12])
+  const knownEmpty=await read({issues:page([])})
+  assert.deepEqual(knownEmpty.unavailableGroups ?? [],[])
+})
+
 test('uses one host-pinned read with independent PR feeds and literal observational GitHub rows', async () => {
   let calls = 0
   const activity = await readRepositoryActivity('TEAM/Repo', async args => {

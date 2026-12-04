@@ -74,3 +74,84 @@ test('unchanged observations preserve one binding and fresh identity changes rev
   assert.deepEqual(view.errors,[])
   await view.unmount()
 })
+
+const studio:TaskRepository={projectId:'studio',fullName:'example/studio',nodeId:'node-studio'}
+const docs:TaskRepository={projectId:'docs',fullName:'example/docs',nodeId:'node-docs'}
+
+function focusedProjects(initial:TaskRepository,initialSnapshot:()=>Promise<DashboardSnapshot>|DashboardSnapshot,
+  select:(repository:TaskRepository)=>Promise<DashboardSnapshot>|DashboardSnapshot) {
+  const targets=[studio,repo,docs]
+  const registrations:{binding:string;repository:TaskRepository|null}[]=[]
+  const accepted:OperatorIntent[]=[]
+  const actions:string[]=[]
+  const selected:string[]=[]
+  const testingHost=mockHost({requests:{
+    'dashboard.workspaceProject':({workspaceId})=>workspaceId ?? initial.projectId,
+    'dashboard.inventory':()=>({partial:false,projects:targets.map(target=>({...inventory.projects[0],id:target.projectId,name:target.projectId}))}),
+    'dashboard.get':initialSnapshot,'dashboard.overview':()=>({observedAt:1,partial:false,projects:[]}),
+    'dashboard.repositoryActivity':({projectId})=>({repository:targets.find(t=>t.projectId===projectId)!.fullName,
+      base:'main',observedAt:1,pulls:[],issues:[],partial:false}),
+    'dashboard.action':action=>{
+      actions.push(action.type)
+      if (action.type!=='selectRepository') throw new Error('Unexpected coordinator operation')
+      selected.push(action.repositoryId)
+      return select(targets.find(t=>t.projectId===action.repositoryId)!)
+    },
+    'operator.selection':input=>{registrations.push(input);return null},
+    'operator.accept':intent=>{accepted.push(intent);return true}
+  }})
+  return {testingHost,registrations,accepted,actions,selected}
+}
+
+function idleSnapshot(target:TaskRepository,revision:number):DashboardSnapshot {
+  return {...data,revision,repositoryId:target.projectId,issueRepository:target,observedRepository:target.fullName}
+}
+
+test('a followed local project binds its own palette commands after a delayed idle snapshot',async()=>{
+  let release!:(snapshot:DashboardSnapshot)=>void
+  const idle=new Promise<DashboardSnapshot>(resolve=>{release=resolve})
+  const fixture=focusedProjects(repo,()=>idle,target=>idleSnapshot(target,2))
+  const mounting=mount(panel,{host:fixture.testingHost})
+  await new Promise<void>(resolve=>setImmediate(resolve))
+  release(idleSnapshot(studio,1))
+  const view=await mounting
+  assert.equal(view.valueOf(picker),'project:tools')
+  const bound=fixture.registrations.flatMap(r=>r.repository?[r]:[])
+  assert.ok(bound.length)
+  assert.ok(bound.every(r=>r.repository?.nodeId===repo.nodeId))
+  const intent=command(bound.at(-1)!.binding)
+  await view.post('operator.open',intent)
+  assert.deepEqual(fixture.accepted,[intent])
+  assert.ok(view.find({label:'Automation mode'}))
+  assert.ok(fixture.actions.every(action=>action==='selectRepository'))
+  await view.unmount()
+})
+
+test('a delayed selection cannot bind commands to an intermediate workspace after focus moves on',async()=>{
+  let release!:(snapshot:DashboardSnapshot)=>void
+  const pending=new Promise<DashboardSnapshot>(resolve=>{release=resolve})
+  const fixture=focusedProjects(studio,()=>idleSnapshot(studio,1),
+    target=>target.projectId===repo.projectId ? pending : idleSnapshot(target,3))
+  const view=await mount(panel,{host:fixture.testingHost})
+  const before=fixture.registrations.length
+  const focus=(target:TaskRepository)=>view.emit('workspace.changed',{context:{
+    workspaceId:target.projectId,branch:'main',displayName:'Same checkout name',terminals:[]
+  }})
+  const middle=focus(repo)
+  await new Promise<void>(resolve=>setImmediate(resolve))
+  const pendingSelection=fixture.selected.at(-1)
+  const last=focus(docs)
+  await new Promise<void>(resolve=>setImmediate(resolve))
+  release(idleSnapshot(repo,2))
+  await Promise.all([middle,last])
+  assert.equal(pendingSelection,repo.projectId)
+  assert.equal(view.valueOf(picker),'project:docs')
+  const bound=fixture.registrations.slice(before).filter(r=>r.repository)
+  assert.ok(bound.length)
+  assert.ok(bound.every(r=>r.repository?.nodeId===docs.nodeId))
+  const intent={...command(bound.at(-1)!.binding),repository:docs}
+  await view.post('operator.open',intent)
+  assert.deepEqual(fixture.accepted,[intent])
+  assert.ok(view.find({label:'Automation mode'}))
+  await view.unmount()
+})

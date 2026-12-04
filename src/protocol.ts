@@ -66,7 +66,36 @@ export interface OverviewProject {
   sources: Record<'tasks' | 'claims' | 'stations', SourceStatus>
 }
 export interface Overview { observedAt: number; partial: boolean; projects: OverviewProject[] }
-export type { ProjectInventory } from './project-inventory'
+export type NativeSession = {
+  projectId: string
+  workspaceId: string
+  workspaceName: string
+  branch?: string
+  title: string | null
+  local: boolean | null
+  provider: string
+  state: 'working' | 'waiting' | 'blocked' | 'done'
+  terminalId: string | null
+}
+
+export type ProjectInventory = {
+  localStation?: {name:string; at:number}
+  projects: {
+    id: string
+    name: string
+    kind: 'git' | 'folder'
+    local: boolean
+    hidden: boolean
+    workspaces: number | null
+    working: number | null
+    waiting: number | null
+    partial: boolean
+  }[]
+  partial: boolean
+  nativeSessions?: NativeSession[]
+  nativeSessionsPartial?: boolean
+  directoryPartial?: boolean
+}
 
 export interface DashboardSnapshot {
   observedRepository?: string
@@ -110,7 +139,7 @@ declare module 'orca' {
     'dashboard.repositoryActivity': { input: {projectId:string}; output: RepositoryActivity }
     'dashboard.overview': { output: Overview }
     'dashboard.workspaceProject': { input:{workspaceId?:string}; output:string|null }
-    'dashboard.inventory': { output: import('./project-inventory').ProjectInventory }
+    'dashboard.inventory': { output: ProjectInventory }
     'dashboard.studioReadiness': { input: TaskRepository; output: import('./studio').StudioReport }
     'dashboard.get': { output: DashboardSnapshot }
     'dashboard.previewIssue': { input: IssueSelection; output: IssuePreview }
@@ -122,7 +151,7 @@ declare module 'orca' {
   }
   interface PluginPanelEvents {
     'operator.open': OperatorIntent
-    'dashboard.inventoryChanged': import('./project-inventory').ProjectInventory
+    'dashboard.inventoryChanged': ProjectInventory
     'dashboard.changed': DashboardSnapshot
   }
 }

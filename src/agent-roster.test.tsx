@@ -2,7 +2,7 @@ import {Stack} from 'orca'
 import {assert,mount,test} from 'orca/testing'
 import {compactTeamRoster,projectActiveBranches,type RosterStation} from './agent-roster'
 import type {DashboardTask,OverviewProject,Ownership,ProjectInventory} from './protocol'
-import type {NativeSession} from './project-inventory'
+import type {NativeSession} from './protocol'
 
 const station: RosterStation={key:'local',title:'Studio-Mac',state:'Connected',tone:'success',detail:''}
 function project(projectId:string, tasks:DashboardTask[], claims:Ownership[], overrides:Partial<OverviewProject>={}):OverviewProject {

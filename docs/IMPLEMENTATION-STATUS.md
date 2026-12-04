@@ -1,5 +1,9 @@
 # Implementation status
 
+## 0.1.14 release checks
+
+On Windows with Orca Desktop 1.4.287, `npm ci` and `npm run verify` passed for the 0.1.14 release candidate with 332 plugin tests, 18 script tests, five render scenarios and TypeScript. Regression cases cover project selection during asynchronous requests, truncated workspace lists, returning from Tasks after a workspace switch, and tab selection when a background read adds PRs or omits an issue connection.
+
 ## Project pipeline tabs
 
 Revision `a3db415` passed `npm run verify` on Windows with Orca Desktop 1.4.287 (326 plugin tests, 18 script tests, five render scenarios and TypeScript). On a project with zero open PRs, zero open issues and 12 recent merges, selecting each native tab showed its matching empty state or merge list. All three tabs remained visible in each 360-pixel `orca plugin shot` capture.

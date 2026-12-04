@@ -52,6 +52,43 @@ test('all three tabs remain available while loading or unavailable without imply
   await view.unmount()
 })
 
+test('refresh keeps the inspected merge or merge page when the first open PR arrives',async()=>{
+  for (const action of ['expand','page']) {
+    const app=activity('team/app')
+    app.issues=[]
+    app.pulls=Array.from({length:8},(_,i)=>({...pull,number:i+1,merged:true}))
+    const view=await mount(()=>repositoryWork(collectRepositoryWork([{activity:app,tasks:[]}])))
+    assert.equal(view.valueOf(filter),'merged')
+    const item={type:'ListItem' as const,text:/^#3 /}
+    if (action==='expand') await view.press(item)
+    else await view.press({text:'Next items'})
+    app.pulls.push({...pull,number:9,merged:false})
+    await view.rerender()
+    assert.equal(view.valueOf(filter),'merged')
+    if (action==='expand') {
+      assert.ok(view.find(item)?.props.current)
+      assert.ok(view.find({type:'Button',text:'Open Orca Tasks'}))
+    } else assert.ok(view.find({text:'Merged, results 6 to 8 of 8'}))
+    await view.unmount()
+  }
+})
+
+test('an unavailable issues feed keeps its tab selectable while PR feeds stay usable',async()=>{
+  const app=activity('team/app')
+  app.issues=[]
+  app.unavailableGroups=['issues']
+  const view=await mount(()=>repositoryWork(collectRepositoryWork([{activity:app,tasks:[]}])))
+  assert.deepEqual(view.findAll({type:'Tab'}).map(t=>t.label),['Open PRs 1','Issues','Merged 1'])
+  await view.select(filter,'issues')
+  assert.ok(view.find({text:'Open issues unavailable.'}))
+  assert.equal(view.find({text:'No open issues to show.'}),null)
+  await view.select(filter,'merged')
+  assert.ok(view.find({type:'ListItem',text:/^#3 Fix startup/}))
+  await view.select(filter,'open')
+  assert.ok(view.find({type:'ListItem',text:/^#14 /}))
+  await view.unmount()
+})
+
 test('all three disclosures show only two adjacent buttons and open the matching item on GitHub',async()=>{
   const app=activity('team/app'), docs=activity('team/docs')
   let opened=0
