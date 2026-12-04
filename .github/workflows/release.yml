@@ -27,7 +27,7 @@ jobs:
       - name: Check release version
         id: version
         env:
-          BEFORE: ${{ github.event.before }}
+          BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           node --input-type=module <<'JS'
           import { execFileSync } from 'node:child_process'
@@ -35,16 +35,13 @@ jobs:
           const current = JSON.parse(readFileSync('orca-plugin.json')).version
           const stable = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
           if (!stable.test(current)) throw Error('Expected a stable version')
-          let publish = false
-          if (process.env.GITHUB_EVENT_NAME === 'push') {
-            const previous = JSON.parse(execFileSync('git', ['show', process.env.BEFORE + ':orca-plugin.json'])).version
-            if (!stable.test(previous)) throw Error('Invalid previous stable version')
-            const before = previous.split('.').map(BigInt)
-            const after = current.split('.').map(BigInt)
-            const index = after.findIndex((part, i) => part !== before[i])
-            if (index >= 0 && after[index] < before[index]) throw Error('Release version decreased')
-            publish = index >= 0
-          }
+          const previous = JSON.parse(execFileSync('git', ['show', process.env.BEFORE + ':orca-plugin.json'])).version
+          if (!stable.test(previous)) throw Error('Invalid previous stable version')
+          const before = previous.split('.').map(BigInt)
+          const after = current.split('.').map(BigInt)
+          const index = after.findIndex((part, i) => part !== before[i])
+          if (index >= 0 && after[index] < before[index]) throw Error('Release version decreased')
+          const publish = process.env.GITHUB_EVENT_NAME === 'push' && index >= 0
           appendFileSync(process.env.GITHUB_OUTPUT, 'version=' + current + '\npublish=' + publish + '\n')
           JS
       - name: Install pinned native verification runtime
