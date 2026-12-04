@@ -4,6 +4,8 @@ Run `orca plugin inspect .` to inspect the execution level, declarations, contri
 
 The host transpiles TypeScript and native panel components on load. A contributed status item keeps the trusted worker running while enabled. The adapters target local Git worktrees.
 
+The picker follows Orca’s `workspace.changed` event. The worker resolves the focused workspace against `workspace.list` by ID. A standalone folder without a registered project opens **All**. Switching left-sidebar projects changes the dashboard view and preserves any running coordinator’s repository.
+
 ## Current manifest inspection
 
 Orca 1.4.287 recognized the Autopilot sidebar and scheduler status item. The working manifest requests the following grants.

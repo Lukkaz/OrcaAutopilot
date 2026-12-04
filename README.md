@@ -10,7 +10,7 @@ Run this on the computer running Orca Desktop **1.4.287 or later**. Review the a
 orca plugin install Lukkaz/OrcaAutopilot
 ```
 
-Open **Autopilot** in Orca’s right sidebar and select a local project whose `origin` points to GitHub.com. Sign in to GitHub CLI (`gh`) with an account that can read that repository. You can see existing issues and PRs before you start a scheduler or connect an AI agent.
+Open **Autopilot** in Orca’s right sidebar. Its project picker follows the active workspace in Orca’s left sidebar. You can still choose **All** or browse another project manually. That choice stays in place until you switch to a different project on the left. For GitHub activity, the project needs a GitHub.com `origin` and a GitHub CLI (`gh`) login with read access.
 
 To update an existing installation, run `orca plugin update lukkaz.autopilot`. On Linux outside an Orca terminal, use `orca-ide` for Orca commands. You can also install from the ZIP attached to each release. [Latest release](https://github.com/Lukkaz/OrcaAutopilot/releases/latest) · [Installation and team setup](docs/TEAM-SETUP.md)
 

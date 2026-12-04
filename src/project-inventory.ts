@@ -42,6 +42,16 @@ export type ProjectInventory = {
   directoryPartial?: boolean
 }
 
+// Only the worker can list workspaces. Some panel events omit a path-based
+// workspace ID, so resolve those using the worker's current context.
+export async function readWorkspaceProject(orca:OrcaWorkerApi, workspaceId?:string):Promise<string|null> {
+  const id=workspaceId ?? (await orca.host.call('workspace.readContext'))?.workspaceId
+  if (!id) return null
+  const {workspaces}=await orca.host.call('workspace.list')
+  const matches=workspaces.filter(workspace=>workspace.id===id)
+  return matches.length===1 ? matches[0].projectId ?? null : null
+}
+
 export async function readProjectInventory(orca: OrcaWorkerApi, readName?:()=>Promise<string|undefined>): Promise<ProjectInventory> {
   const [directory, listing, localStation] = await Promise.all([
     orca.host.call('project.list').catch(() => null),

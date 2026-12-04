@@ -109,6 +109,7 @@ declare module 'orca' {
     'dashboard.takeTasksReturn': { output: import('./tasks-navigation').TasksReturnResult | null }
     'dashboard.repositoryActivity': { input: {projectId:string}; output: RepositoryActivity }
     'dashboard.overview': { output: Overview }
+    'dashboard.workspaceProject': { input:{workspaceId?:string}; output:string|null }
     'dashboard.inventory': { output: import('./project-inventory').ProjectInventory }
     'dashboard.studioReadiness': { input: TaskRepository; output: import('./studio').StudioReport }
     'dashboard.get': { output: DashboardSnapshot }
