@@ -5,7 +5,8 @@ import { readRepositoryActivity } from './repository-activity'
 const head = 'a'.repeat(40)
 const page = (nodes: unknown[], hasNextPage = false) => ({nodes, pageInfo: {hasNextPage}})
 const updatedAt = "2025-10-01T10:11:12Z"
-const issue = {updatedAt, number: 7, title: '<b>[run](bad)</b>', assignees: page([{login: 'alice'}]), labels: page([{name: 'ai:ready'}])}
+const issue = {updatedAt, number: 7, title: '<b>[run](bad)</b>', subIssuesSummary: {completed: 0, total: 0},
+  assignees: page([{login: 'alice'}]), labels: page([{name: 'ai:ready'}])}
 const successful = {__typename: 'CheckRun', status: 'COMPLETED', conclusion: 'SUCCESS'}
 const commit = (oid = head, contexts: unknown[] = [successful], more = false, state = 'SUCCESS') =>
   ({nodes: [{commit: {oid, statusCheckRollup: {state, contexts: {...page(contexts, more), totalCount: contexts.length}}}}]})
@@ -40,6 +41,8 @@ test('uses one host-pinned read with independent PR feeds and literal observatio
     assert.deepEqual(args.slice(0, 5), ['api', '--hostname', 'github.com', 'graphql', '-f'])
     assert.deepEqual(args.slice(6), ['-f', 'owner=team', '-f', 'name=repo'])
     assert.ok(args[5].startsWith('query=query '))
+    assert.equal(args[5].match(/subIssuesSummary\s*\{ completed total \}/g)?.length, 2)
+    assert.equal(args[5].match(/subIssues\(first:12\) \{ nodes \{ id state stateReason closedAt \} pageInfo \{ hasNextPage \} \}/g)?.length, 1)
     assert.ok(args[5].includes('states:[OPEN]') && args[5].includes('states:[MERGED]'))
     assert.ok(!/mutation|headRefName|labels:\s*\[/i.test(args[5]))
     return JSON.stringify({data: {repository: {...repo,
@@ -64,6 +67,82 @@ test('invalid inputs never execute gh and a different returned repository cannot
   assert.equal(calls, 0)
   await assert.rejects(read({nameWithOwner: 'other/repo'}), /identity/)
   await assert.rejects(readRepositoryActivity('team/repo', async () => '🦦'.repeat(530000)), /read limit/)
+})
+
+test('validated sub-issue counts survive partial sibling reads in open and recent closed feeds', async () => {
+  const completed = {...issue, updatedAt: new Date().toISOString(), subIssuesSummary:{completed:3,total:3}}
+  const activity = await readRepositoryActivity('team/repo', async () => JSON.stringify({
+    data:{repository:{...repo, issues:page([
+      {...issue, subIssuesSummary:{completed:0,total:4}},
+      {...issue, number:8, subIssuesSummary:null}
+    ]), closedIssues:page([completed])}},
+    errors:[{path:['repository','issues','nodes',1,'subIssuesSummary']}]
+  }))
+  assert.equal(activity.partial,true)
+  assert.deepEqual(activity.issues.map(i=>i.subIssues),[{completed:0,total:4},undefined])
+  assert.deepEqual(activity.closedIssues?.[0].subIssues,{completed:3,total:3})
+})
+
+test('an empty checklist has no progress and a malformed checklist has no measurable signal', async () => {
+  assert.equal((await read({})).issues[0].subIssues, undefined)
+  for (const summary of [null, {}, {completed:1,total:0}, {completed:-1,total:1}, {completed:2.5,total:3},
+    {completed:2,total:1.5}, {completed:1,total:'4'}, {completed:0,total:2**53}]) {
+    const activity = await read({issues:page([{...issue,subIssuesSummary:summary}])})
+    assert.equal(activity.partial, true)
+    assert.equal(activity.issues[0].subIssues, undefined)
+  }
+})
+
+function checklist(anchor: number, minutes = [32, 23, 11, 1], remaining = 2) {
+  const closed = minutes.map((ago, i) => ({id:'c'+i,state:'CLOSED',stateReason:'COMPLETED',
+    closedAt:new Date(anchor - ago * 60_000).toISOString()}))
+  const open = Array.from({length:remaining},(_,i) => ({id:'o'+i,state:'OPEN',stateReason:null,closedAt:null}))
+  return {...issue, stateReason:null, subIssuesSummary:{completed:closed.length,total:closed.length+remaining},
+    subIssues:{nodes:[...open,...closed.reverse()],pageInfo:{hasNextPage:false}}}
+}
+
+test('the task ETA uses the median measured completion interval anchored to the last closure', async () => {
+  const now = Date.now()
+  const sample = checklist(now)
+  const eta = now - 60_000 + 2 * 10 * 60_000
+  const activity = await read({issues:page([sample]),closedIssues:page([{...sample,updatedAt:new Date(now).toISOString()}])})
+  assert.deepEqual(activity.issues[0].subIssues,{completed:4,total:6,eta})
+  assert.deepEqual(activity.closedIssues?.[0].subIssues,{completed:4,total:6})
+  assert.ok(!JSON.stringify(activity).includes('closedAt'))
+  const minimum = checklist(now,[21,9,1],1)
+  assert.deepEqual((await read({issues:page([minimum])})).issues[0].subIssues,{completed:3,total:4,eta:now+9*60_000})
+})
+
+test('partial or contradictory evidence withholds the task ETA and preserves the reported bar', async () => {
+  const now = Date.now(), sample = checklist(now)
+  const nodes = sample.subIssues.nodes
+  const first = nodes[0]
+  for (const candidate of [ {...sample,stateReason:'REOPENED'}, {...sample,subIssues:null},
+    {...sample,subIssues:page(nodes,true)}, {...sample,subIssues:page(nodes.slice(1))},
+    {...sample,subIssues:page([nodes[1],...nodes.slice(1)])},
+    {...sample,subIssues:page([{...first,stateReason:'REOPENED'},...nodes.slice(1)])},
+    {...sample,subIssues:page([{...first,closedAt:new Date(now).toISOString()},...nodes.slice(1)])},
+    {...sample,subIssues:page([...nodes.slice(0,-1),{...nodes.at(-1),closedAt:'yesterday'}])},
+    {...sample,subIssues:page([...nodes.slice(0,-1),{id:'other',state:'CLOSED',stateReason:'NOT_PLANNED',closedAt:new Date(now).toISOString()}])},
+    {...sample,subIssuesSummary:{completed:3,total:6}},
+    {...sample,subIssuesSummary:{completed:4,total:13},subIssues:page([...nodes,...Array(7).fill(first)])}
+  ]) {
+    assert.deepEqual((await read({issues:page([candidate])})).issues[0].subIssues,candidate.subIssuesSummary)
+  }
+  const partial = await readRepositoryActivity('team/repo',async () => JSON.stringify({
+    data:{repository:{...repo,issues:page([sample])}},errors:[{path:['repository','issues','nodes',0,'subIssues']}]
+  }))
+  assert.deepEqual(partial.issues[0].subIssues,sample.subIssuesSummary)
+})
+
+test('sparse, inconsistent, batch, future, overdue, stalled and finished checklists have no ETA', async () => {
+  const now = Date.now()
+  for (const candidate of [checklist(now,[12,1]), checklist(now,[30,29,1]), checklist(now,[3,3,1]),
+    checklist(now,[0.6,0.4,0.1]), checklist(now,[19,9,-1]), checklist(now,[41,31,21]),
+    checklist(now,[31,21,11],1), checklist(now,[31,21,11],0), checklist(now,[8*1440,7*1440+1,1]),
+    checklist(now,[5*1440,3*1440,1440+1]), checklist(now,[3*1440,1.5*1440,1],6)]) {
+    assert.deepEqual((await read({issues:page([candidate])})).issues[0].subIssues,candidate.subIssuesSummary)
+  }
 })
 
 test('missing checks and other commits never report successful head checks', async () => {

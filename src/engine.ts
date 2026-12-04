@@ -1,6 +1,7 @@
 import { latestTime, sourceTime } from './activity-time'
-import { stageDue, stageSample, taskEffort, type StageAttempt, type StageSample } from './shared-stage'
+import { stageDue, stageSample, taskProgress, type StageAttempt, type StageSample } from './shared-stage'
 import { checkPublication, readPublishedHead } from './publication'
+import { inspectMergedRef, mergedCleanupQueue, publicationCreated } from './merged-cleanup'
 import { readAuthority, validateAuthority, type AuthorityPin } from './authority'
 import { workflowState } from './workflow'
 import { ciEvidence, pollWithCI } from './ci'
@@ -93,6 +94,12 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
   const runGh = (args:string[]) => { checkpoint(); return command('gh', args) }
   const gh = new GitHub(repository, runGh)
   const execution = createExecution(orca,undefined,undefined,checkpoint)
+  const branchCleanup=mergedCleanupQueue({get,set},repository,runGh,issue=>gh.readClaim(issue),async()=>{
+    const list=await orca.host.call('project.list')
+    const project=list.projects.find(p=>p.id===projectId && p.kind==='git' && p.hostId==='local')
+    if (!project) throw new Error('Owned cleanup project unavailable')
+    return project.path
+  },checkpoint,message=>orca.log(message))
   async function context(config: PipelineConfig) {
     const ctx = await get<Context>('context')
     if (!ctx || ctx.runId !== config.id || ctx.policy?.branchPrefix !== config.branchPrefix) throw new Error('Run metadata requires recovery')
@@ -248,7 +255,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
     return [t.workspace,...(t.reviewWorkspaces ?? []).map(r => r.workspace)].every(id => id && t.cleanupJournal?.[id]?.confirmed)
   }
   async function cleanup(c:PipelineConfig,t:PipelineTask) {
-    await authorized(c,undefined,true)
+    const pin=await authorized(c,undefined,true)
     const claim = await cleanupClaim(c,t)
     const status = await gh.findPr(claim.branch,(await context(c)).base)
     if (!status || status.number !== t.pr || status.state !== 'MERGED' || status.headRefOid !== t.approvedHead || t.head !== t.approvedHead)
@@ -260,7 +267,17 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
       const latest = await cleanupClaim(c,t)
       if (latest.state === 'released' && !fullyRemoved(t)) throw new Error('Claim released before verified cleanup')
       await set(key,t.cleanupJournal)
-    },async () => { await gh.verify(claim) })
+    },async () => {
+      await gh.verify(claim)
+      if (t.workspace && t.createdBranches?.[t.workspace]) {
+        if (!t.pr || !t.approvedHead || !pin.repositoryId || !pin.viewerId) throw new Error('Missing merged branch identity')
+        const current=await inspectMergedRef({repository,repositoryId:pin.repositoryId,viewerId:pin.viewerId,pr:t.pr,
+          head:t.approvedHead,base:pin.base,branch:claim.branch},claim.branch,runGh)
+        if (current!==null && current!==t.approvedHead) throw new Error('Published branch advanced after merge')
+      }
+    })
+    await branchCleanup.enqueue(c,t,claim,pin)
+    await branchCleanup.retry()
   }
   async function release(c:PipelineConfig,t:PipelineTask) {
     await authorized(c,undefined,true)
@@ -308,7 +325,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
         await verifyDesignation(repository,t.number,t,ctx)
         const claim = await owned(t,ctx)
         await checkPublication(claim,t.baseSha ?? '',t.pr ? t.head : undefined,t.authoredHead ?? '',() => gh.verify(claim),runGh,
-          {id:ctx.runId,title:t.title,branchPrefix:ctx.policy.branchPrefix})
+          {id:ctx.runId,title:t.title,branchPrefix:ctx.policy.branchPrefix},()=>publicationCreated({get,set},claim,ctx))
       })
     },
     cleanup
@@ -373,6 +390,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
     }
   },undefined,checkpoint)
   return {
+    retryMergedCleanup:branchCleanup.retry,
     async start(options: {autonomous?: boolean; supervised?: boolean} = {}) {
       const previous = await controller.get()
       const live = await readAuthority(repository)
@@ -480,6 +498,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
     },
     async tick() {
       const run = await controller.get()
+      if (run?.status==='running') await branchCleanup.retry()
       if (run && run.status !== 'paused') {
         const stored = await context(run.config)
         if ((!stored.repositoryId || !stored.viewerId) && run.tasks.some(t => !['cleanup','complete','cancelled'].includes(t.phase) && t.pending !== 'cleanup')) {
@@ -609,7 +628,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
             ? get<StageAttempt & {hold?:string}>('progress.' + t.number) : null
         ])
         const hold = progress?.execution === run!.config.id+'-'+t.number ? progress.hold : undefined
-        const effort = run?.status==='running' ? taskEffort(t) : undefined
+        const effort = run?.status==='running' || run?.status==='paused' ? taskProgress(t,Date.now(),run.status==='paused') : {}
         const assignment=['working','reviewing'].includes(t.phase) ? t.assignment : undefined
         const launches=assignment && t.nativeLaunches?.filter(l=>!l.closed && l.assignment===assignment.id &&
           l.workspace===assignment.workspace && t.terminals.includes(l.terminal))
@@ -617,7 +636,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
         const activityAt = latestTime(t.activityAt,sourceTime(t.history?.at(-1)?.at))
         return {activityAt,id:String(t.number),issue:'#' + t.number,title:t.title,stage:stages[t.phase],execution:run!.config.id+'-'+t.number,
         ...(native ? {nativeSession:{workspace:native.workspace,terminal:native.terminal}} : {}),
-        ...(effort ? {effort} : {}),
+        ...effort,
         ...(assignment ? {role:assignment.role} : {}),
         state:t.paused ? 'Paused / ' + workflowState(t) : workflowState(t),agent:provider(run!.config,t,['review','reviewing'].includes(t.phase) ? 'review' : t.attempts ? 'remediation' : 'implementation'),...(t.workspace ? {workspace:t.workspace} : {}),...(t.pr && t.url ? {pr:t.url} : {}),dependencies:t.dependsOn.map(n => '#' + n),
         validation:[t.reason,hold && !t.reason?.includes(hold) ? hold : null,ci && ci.head === t.head ? ci.detail : null,t.approvedHead ? 'Review recorded for ' + t.approvedHead : null].filter(Boolean).join(' | ') || 'Awaiting evidence',

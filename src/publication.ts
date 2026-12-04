@@ -8,7 +8,8 @@ type Ref = { data: { repository: { defaultBranchRef: {name:string}; ref: {target
 /** Establish a branch at the verified base before asking whether this exact ref is protected. */
 export async function checkPublication(
   claim: Claim, base: string, previous: string | undefined, head: string,
-  verify: () => Promise<unknown>, run: GhRunner, naming?:Pick<PipelineConfig,'id'|'branchPrefix'> & {title:string}
+  verify: () => Promise<unknown>, run: GhRunner, naming?:Pick<PipelineConfig,'id'|'branchPrefix'> & {title:string},
+  recordCreation?:()=>Promise<void>
 ) {
   const sha = /^[0-9a-f]{40}$/
   const legacy = /^autopilot-[0-9]+-[a-f0-9-]+$/.test(claim.branch)
@@ -28,7 +29,13 @@ export async function checkPublication(
     if (previous) throw new Error('Previously published branch was removed')
     await verify()
     // A lost response is reconciled by the authenticated read below.
-    try { await run([...api,repo + '/git/refs','-X','POST','-f','ref=' + ref,'-f','sha=' + base]) } catch {}
+    let created = false
+    try {
+      const receipt=JSON.parse(await run([...api,repo + '/git/refs','-X','POST','-f','ref=' + ref,'-f','sha=' + base]))
+      created=receipt.ref===ref && receipt.object?.type==='commit' && receipt.object.sha===base &&
+        receipt.url?.toLowerCase()==='https://api.github.com/repos/'+claim.repository.toLowerCase()+'/git/'+ref.toLowerCase()
+    } catch {}
+    if (created) await recordCreation?.()
   }
   const branch = JSON.parse(await run([...api,repo + '/branches/' + encodeURIComponent(claim.branch)]))
   if (branch.name !== claim.branch || branch.protected !== false ||

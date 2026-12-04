@@ -59,7 +59,7 @@ test('both workstations see each other’s native branches and verified peer est
         }
         assert.equal(view.find({text:'Previous local name'}),null)
         assert.equal(view.find({type:'Progress',label:'#8 estimated implementation effort remaining, 4 of 10 planned units'})?.props.value,40)
-        assert.equal(view.findAll({type:'Text',text:/^Estimating/}).length,2)
+        assert.equal(view.findAll({type:'Text',text:'No turn estimate reported'}).length,2)
         assert.equal(!!view.find(share),selected)
       }
       assert.deepEqual(actions,[])

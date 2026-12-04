@@ -1,9 +1,31 @@
 import {assert, test} from 'orca/testing'
-import {parseEffortEstimate, parseEffortReport, parseReportedEffort} from './effort'
+import {advanceEffort, forecastEffort, parseEffortEstimate, parseEffortReport, parseReportedEffort, type EffortHistory} from './effort'
 
 const assignment = 'ef4ec838-d1d9-43cd-9173-43c10c9323fe'
 const report = {version:1, assignment, completedUnits:3, remainingUnits:1}
 const observedAt = 12345
+
+test('relative-unit forecasts bound their samples and expire on time, turn changes, gaps or completion',()=>{
+  let history:EffortHistory|undefined
+  function advance(at:number, completed:number, activeSince=observedAt) {
+    const estimate=parseEffortReport({...report,completedUnits:completed,remainingUnits:40-completed},assignment,at)!
+    history=advanceEffort(history,estimate,activeSince,at)
+    return estimate
+  }
+  for (let i=0;i<=20;i++) advance(observedAt+i*3000,i)
+  const at=observedAt+60_000
+  const e=advance(at,20)
+  assert.ok(history!.samples.length<=8)
+  assert.equal(forecastEffort(history,e,at),at+60_000)
+  assert.equal(forecastEffort(history,e,at+60_000),undefined)
+  const gap=advance(at+6*60_000,21)
+  assert.equal(forecastEffort(history,gap,gap.observedAt),undefined)
+  const slower=advance(gap.observedAt+60_000,22)
+  assert.equal(forecastEffort(history,slower,slower.observedAt),slower.observedAt+18*60_000)
+  assert.equal(forecastEffort(history,slower,slower.observedAt+5*60_000),undefined)
+  const turn=advance(slower.observedAt+60_000,23,slower.observedAt+1)
+  assert.equal(forecastEffort(history,turn,turn.observedAt),undefined)
+})
 
 test('effort uses the current scoped workload and reserves endpoints for real zeros', () => {
   function remaining(completedUnits:number, remainingUnits:number) {

@@ -1,6 +1,7 @@
 import { observe, workflowState, type WorkflowState } from './workflow'
+import type { CreatedBranchProof, RemovedBranchProof } from './merged-cleanup'
 import { metadata, taskOrder, type RoleAgents, type IssueMetadata, type Provider } from './metadata'
-import { parseEffortEstimate, type EffortEstimate } from './effort'
+import { advanceEffort, currentEffort, effortFreshMs, parseEffortEstimate, type EffortEstimate, type EffortHistory } from './effort'
 
 export interface PipelineConfig {
   branchPrefix?: 'story/'
@@ -45,6 +46,9 @@ export type Phase = 'queued' | 'implement' | 'working' | 'pull' | 'review' | 're
 export interface PipelineTask extends PipelineIssue {
   activityAt?: number
   effort?: EffortEstimate
+  effortHistory?: EffortHistory
+  effortLastKnown?: true
+  effortNotBefore?: number
   phase: Phase
   failure?: boolean
   history?: {state: WorkflowState; at: string}[]
@@ -55,7 +59,8 @@ export interface PipelineTask extends PipelineIssue {
   localBranch?: string
   reviewIntent?: {id:string;head:string;workspace?:string;launching?:boolean}
   initialPanes?: Record<string,{id:string; incarnation:string; outputAt:number}[]>
-  cleanupJournal?: Record<string,{path:string;common:string;branch:string;head:string;confirmed:boolean}>
+  createdBranches?: Record<string,CreatedBranchProof>
+  cleanupJournal?: Record<string,{path:string;common:string;branch:string;head:string;confirmed:boolean;removedBranch?:RemovedBranchProof}>
   reviewWorkspaces?: {workspace: string; branch: string; head: string; terminal?: string}[]
   assignment?: {id: string; startHead: string; startedAt?: number; deadline: number; workspace: string; role: 'author' | 'reviewer'}
   nativeLaunches?: {workspace:string;assignment:string;terminal:string;paneKey:string;operation:string;closed?:boolean}[]
@@ -94,7 +99,7 @@ export interface PipelineExecution {
   stopTerminal?(task:PipelineTask,workspace:string,terminal:string):Promise<void>
   recoverReview?(config:PipelineConfig,task:PipelineTask):Promise<void>
   poll(task: PipelineTask, role: 'author' | 'reviewer'): Promise<{
-    state: 'waiting' | 'done' | 'failed'; head?: string; approved?: boolean; detail?: string; findings?: ReviewFinding[]
+    state: 'waiting' | 'done' | 'failed'; activeSince?:number; head?: string; approved?: boolean; detail?: string; findings?: ReviewFinding[]
   }>
   cleanup(config: PipelineConfig, task: PipelineTask, checkpoint?: () => Promise<void>, beforeRemove?: () => Promise<void>): Promise<void>
   publish?(config: PipelineConfig, task: PipelineTask, beforePush?:()=>Promise<void>): Promise<string>
@@ -153,8 +158,19 @@ function validate(config: PipelineConfig, issues: PipelineIssue[]) {
   for (const issue of issues) visit(issue.number)
 }
 
+function interruptEffort(t:PipelineTask, now:number) {
+  delete t.effortHistory
+  if (t.assignment) t.effortNotBefore=now
+  if (t.effort) t.effortLastKnown=true
+}
+
 function transition(t: PipelineTask, phase: Phase, reason?: string) {
-  if (t.phase !== phase || !['working','reviewing'].includes(phase)) delete t.effort
+  if (t.phase !== phase || !['working','reviewing'].includes(phase)) {
+    delete t.effort
+    delete t.effortHistory
+    delete t.effortLastKnown
+    delete t.effortNotBefore
+  }
   t.activityAt=Date.now()
   t.phase = phase
   t.reason = reason
@@ -192,6 +208,7 @@ export class PipelineController {
     const base = Math.min(300_000, 15_000 * 2 ** Math.min(5,attempt - 1))
     const delay = Math.min(300_000, Math.round(base * (0.8 + 0.4 * this.clock.random())))
     t.retryWait = { attempt:Math.min(attempt,7), next:this.clock.now() + delay, operation:error.operation }
+    interruptEffort(t,this.clock.now())
     transition(t,t.phase,error.operation + ': ' + error.message + '. Recheck at ' + new Date(t.retryWait.next).toISOString())
     return true
   }
@@ -235,7 +252,12 @@ export class PipelineController {
     })
   }
   pause() { return this.edit(run => { if (run.status !== 'complete') run.status = 'paused' }) }
-  resume() { return this.edit(run => { if (run.status === 'paused') run.status = 'running' }) }
+  resume() { return this.edit(run => {
+    if (run.status === 'paused') {
+      for (const t of run.tasks) interruptEffort(t,this.clock.now())
+      run.status = 'running'
+    }
+  }) }
   action(number: number, action: 'pause' | 'resume' | 'cancel' | 'approve' | 'retry') {
     return this.edit(run => {
       const t = run.tasks.find(t => t.number === number)
@@ -246,6 +268,7 @@ export class PipelineController {
         t.paused=true
       } else if (action === 'resume' && t.paused) {
         t.activityAt=this.clock.now()
+        interruptEffort(t,this.clock.now())
         t.paused=false
       } else if (action === 'cancel' && t.phase === 'queued' && !t.workspace) transition(t, 'cancelled')
       else if (action === 'retry' && t.phase === 'blocked' && t.retryPhase) {
@@ -266,6 +289,7 @@ export class PipelineController {
           transition(t, 'blocked', 'Reconcile interrupted ' + t.pending + ' operation before continuing')
           continue
         }
+        if (t.retryWait) interruptEffort(t,this.clock.now())
         if (t.phase === 'queued') {
           if (!t.dependsOn.every(n => run.tasks.some(d => d.number === n && d.phase === 'complete'))) continue
         }
@@ -290,7 +314,7 @@ export class PipelineController {
           continue
         }
         this.checkpoint()
-        if (heartbeatOnly) continue
+        if (heartbeatOnly) { interruptEffort(t,this.clock.now()); continue }
         if (mutation) {
           if (phase === 'queued') observe(t,'CLAIMED')
           t.pending = phase
@@ -341,14 +365,34 @@ export class PipelineController {
         const report = await this.execution.poll(t, review ? 'reviewer' : 'author')
         if (report.state === 'waiting') {
           // Agent effort is advisory. Only the completion receipt and actual host state drive transitions.
-          const assignment = t.assignment?.id
+          const assignment = t.assignment
+          const now=this.clock.now()
+          const activeTurn=report.activeSince
+          if (!assignment?.startedAt || activeTurn===undefined || !Number.isSafeInteger(activeTurn) ||
+              activeTurn<=0 || activeTurn>now || now>=assignment.deadline) {
+            if (!currentEffort(t,now)) delete t.effort
+            interruptEffort(t,now)
+            return
+          }
+          const prior=parseEffortEstimate(t.effort,assignment.id)
           let next: EffortEstimate | undefined
-          if (assignment && this.execution.readEffort) {
-            try { next = parseEffortEstimate(await this.execution.readEffort(c,t),assignment) }
+          if (this.execution.readEffort) {
+            try { next = parseEffortEstimate(await this.execution.readEffort(c,t),assignment.id) }
             catch { /* An absent, unreadable or partially written checkpoint supplies no estimate. */ }
           }
-          if (next) t.effort = next
-          else delete t.effort
+          const readAt=this.clock.now()
+          if (!next || next.observedAt<assignment.startedAt-1000 || next.observedAt>readAt+1000 ||
+              readAt-next.observedAt>=effortFreshMs || (prior && next.observedAt<prior.observedAt)) {
+            // The live poll verified the terminal and workspace. Preserve only a fresh reading for this nonce.
+            if (!currentEffort(t,readAt)) delete t.effort
+            interruptEffort(t,readAt)
+            return
+          }
+          t.effort=next
+          const activeSince=Math.max(assignment.startedAt,activeTurn,t.effortNotBefore ?? 0)
+          if (next.observedAt<activeSince) t.effortLastKnown=true
+          else delete t.effortLastKnown
+          t.effortHistory=advanceEffort(t.effortHistory,next,activeSince,readAt)
           return
         }
         if (report.state === 'failed') return transition(t, 'blocked', report.detail || 'Agent failed')

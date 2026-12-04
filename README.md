@@ -14,9 +14,11 @@ Open **Autopilot** in Orca’s right sidebar. Its project picker follows the act
 
 To update an existing installation, run `orca plugin update lukkaz.autopilot`. On Linux outside an Orca terminal, use `orca-ide` for Orca commands. You can also install from the ZIP attached to each release. [Latest release](https://github.com/Lukkaz/OrcaAutopilot/releases/latest) · [Installation and team setup](docs/TEAM-SETUP.md)
 
+Installing or updating also starts periodic cleanup for eligible merged branches in visible local GitHub projects. Each checkout starts with a prospective baseline. The collector verifies GitHub and local Git state before deleting a ref, and keeps checked-out or changed branches. [Branch cleanup and eligibility](docs/BRANCH-CLEANUP.md)
+
 ## What the team sees
 
-Choose **All** to see which branches your team is working on. A workstation appears when its agent is active on a known branch. A fresh agent report supplies the remaining-work bar. Until then, the branch shows **Estimating…**.
+Choose **All** for currently active branches or select a project for individual assignments. Autopilot calculates remaining effort from the agent’s reported work units and forecasts its finish from recent progress. A directly launched agent can show the fraction of sub-issues closed on its linked GitHub issue. **Issue ETA** uses the pace of recent closures when they are consistent. **Turn ETA** uses earlier turns to estimate when the current agent turn will end. A waiting agent keeps its recent measurement on the project page with its ETA paused.
 
 To see both developers, open the same project on each computer and choose **Share workstation** in **Connected development team**. Each person confirms their own workstation. GitHub activity and shared workstation reports are readable before scheduler setup. [Team setup](docs/TEAM-SETUP.md)
 
@@ -27,9 +29,9 @@ The pipeline below combines issues and PRs from visible local GitHub projects, n
 | **Connected development team** | See which workstation is implementing or reviewing each issue, the agent doing the work, and its latest estimate. Teammates can opt in to share workstation activity. |
 | **Live task pipeline** | See the current head’s checks and human reviews, including skipped jobs. A PR can pass its checks and still conflict with the target branch. |
 | **Shared files** | Follow links between open PRs touching the same files on the same base branch. This includes PRs created outside Orca. |
-| **Agent progress** | An assigned agent can report the share of its planned effort remaining. The estimate shows its age and can change when the agent discovers more work. |
+| **Agent progress** | See the reported work remaining, completed sub-issues, or a labeled native-turn forecast. An ETA pauses when the agent needs input. |
 
-<img src="docs/images/studio-sidebar.png" alt="Two active development branches. One shows 38% remaining and one shows Estimating…. A single task timeline combines the Build tools and Studio web projects." width="360">
+<img src="docs/images/studio-sidebar.png" alt="Two active branches. The assigned agent has 38% of its planned work remaining. The other agent has an estimated 25% of its current turn remaining. Both show a forecast finish time." width="360">
 
 *The native All view with two fictional projects.*
 

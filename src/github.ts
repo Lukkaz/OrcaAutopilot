@@ -221,13 +221,13 @@ export class GitHub {
       if (!stage) throw new Error('Unsupported task stage report')
       // Older clients accept only the original stage keys. Binding the estimate to this Git blob
       // prevents reuse after a legacy writer replaces it, even within the same heartbeat second.
-      const {effort,...legacyStage}=stage
+      const {effort,eta,effortState,...legacyStage}=stage
       const stageText=JSON.stringify(legacyStage,null,2)+'\n'
       const stageOid=createHash('sha1').update('blob '+Buffer.byteLength(stageText)+'\0'+stageText).digest('hex')
       additions.stagePath = 'progress/'+claim.issue+'.json'
       additions.stageContent = encode(stageText)
       additions.effortPath = 'progress/'+claim.issue+'.effort.json'
-      additions.effortContent = encode(JSON.stringify(effort ? {version:1,stageOid,effort} : null))
+      additions.effortContent = encode(JSON.stringify(effort ? {version:1,stageOid,effort,eta,effortState} : null))
     }
     const response = JSON.parse(await this.graphql(sample ? writeStage : write, {...additions,repo:this.repository, branch:coordinationBranch, oid, path:ledgerPath(claim.issue),
       content: encode(record), message: `Autopilot claim #${claim.issue} generation ${claim.generation}`}))

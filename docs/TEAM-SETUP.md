@@ -35,7 +35,9 @@ Each developer signs in with their own GitHub.com account on their own Orca mach
 
 Open the same GitHub repository on both computers. Each person chooses **Share workstation** under **Connected development team** and confirms their Orca name and repository. Publishing a heartbeat requires write access. Reading shared reports requires read access. The scheduler can stay off on both machines.
 
-In the project view, **Connected development team** shows fresh named workstations. Active branches identify the workstation and agent. For Autopilot assignments that report completed and remaining work, both developers can see the remaining percentage. Ordinary Orca sessions expose activity and branch identity. They show **Estimating…** until an assignment supplies a real estimate. **All** shows the active branches across projects.
+In the project view, **Connected development team** shows fresh named workstations. For Autopilot assignments, both developers see reported work remaining and, once units advance, an estimated finish. Linked GitHub sub-issues provide measurable progress for ordinary Orca sessions. When the checklist is complete enough to measure a recent closure rate, **Issue ETA** forecasts its finish. **Turn ETA** is a forecast of one agent turn based on comparable durations observed on its workstation. **All** shows actively working branches across projects. A project can also show waiting work with its last measurement and a paused ETA.
+
+Merged-branch cleanup runs on each installed machine using its own Git checkout and GitHub account. It enrolls eligible repositories automatically. [Cleanup rules](BRANCH-CLEANUP.md)
 
 The dedicated `autopilot/presence` branch contains the opted-in workstation name, installation ID, heartbeat, agent count and agreed branch and agent names. Stopping sharing stops future heartbeats. An existing report expires in 30 minutes. Prior commits remain in Git history.
 

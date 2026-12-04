@@ -80,7 +80,10 @@ test('peer role and progress require the same live generation, heartbeat and PR 
   const sample={version:1,issue:3,generation:2,execution:'run2',at:heartbeatAt,head:oid,state:'REVIEWING',attempts:1,role:'reviewer',provider:'claude'}
   const effort={observedAt:heartbeatAt,completedUnits:1,remainingUnits:3,percentRemaining:75}
   const gitBlobId=(value:string)=>createHash('sha1').update('blob '+Buffer.byteLength(value)+'\0'+value).digest('hex')
-  async function observeStage(delta:object,pr:typeof pull | null=pull,prNumber:number|undefined=8,legacy=false,reported=effort) {
+  async function observeStage(delta:object,options:{
+    pr?:typeof pull|null; prNumber?:number; legacy?:boolean; absent?:boolean; reported?:typeof effort; eta?:unknown; effortState?:unknown
+  }={}) {
+    const {pr=pull,prNumber=8,legacy,absent,reported=effort,eta=heartbeatAt+60_000,effortState}=options
     const frame={...sample,...delta}
     const current=JSON.stringify(frame,null,2)+'\n'
     const stageText=legacy ? JSON.stringify(frame) : current
@@ -89,7 +92,7 @@ test('peer role and progress require the same live generation, heartbeat and PR 
       {object:{__typename:'Tree',entries:[{name:'3.json',type:'blob',oid}]}},
       {c0:{oid,isTruncated:false,byteSize:400,text:JSON.stringify({...record,pr:prNumber || undefined})}},
       {i0:issue,p0:pr,s0:{oid:gitBlobId(stageText),isTruncated:false,byteSize:300,text:stageText},
-        e0:{isTruncated:false,byteSize:300,text:JSON.stringify({version:1,stageOid:gitBlobId(current),effort:reported})}}
+        e0:absent ? null : {isTruncated:false,byteSize:300,text:JSON.stringify({version:1,stageOid:gitBlobId(current),effort:reported,eta,effortState})}}
     ]
     return (await readTeamProgress('Team/Repo',async args=>{
       const query=args.find(a=>a.startsWith('query='))!
@@ -101,28 +104,45 @@ test('peer role and progress require the same live generation, heartbeat and PR 
   assert.equal(ok.state,'REVIEWING')
   assert.equal(ok.role,'reviewer')
   assert.deepEqual(ok.effort,effort)
+  assert.equal(ok.eta,heartbeatAt+60_000)
+  for(const eta of ['tomorrow',heartbeatAt-1000,heartbeatAt+10*86400_000]) {
+    const row=await observeStage({},{eta})
+    assert.deepEqual(row.effort,effort)
+    assert.equal(row.eta,undefined)
+  }
+  for (const effortState of ['last-known','paused']) {
+    const retained=await observeStage({},{effortState})
+    assert.deepEqual(retained.effort,effort)
+    assert.equal(retained.effortState,effortState)
+    assert.equal(retained.eta,undefined)
+  }
+  const absent=await observeStage({},{absent:true})
+  assert.equal(absent.effort,undefined)
+  assert.equal(absent.eta,undefined)
   // The legacy writer omits the effort sibling and rewrites its v1 stage in the same second.
-  const replaced = await observeStage({},pull,8,true)
+  const replaced = await observeStage({},{legacy:true})
   assert.equal(replaced.effort,undefined)
+  assert.equal(replaced.eta,undefined)
   assert.equal(replaced.state,'REVIEWING')
-  const corrupt = await observeStage({},pull,8,false,{...effort,percentRemaining:0})
+  const corrupt = await observeStage({},{reported:{...effort,percentRemaining:0}})
   assert.equal(corrupt.effort,undefined)
   assert.equal(corrupt.state,'REVIEWING')
   assert.equal(ok.agent,'claude')
   assert.equal(ok.retries,1)
   assert.ok(ok.validation.includes('Checks pending'))
-  const merged=await observeStage({},{...pull,state:'MERGED'})
+  const merged=await observeStage({},{pr:{...pull,state:'MERGED'}})
   assert.equal(merged.state,'MERGED')
   assert.equal(merged.agent,undefined)
   assert.equal(merged.role,undefined)
   assert.equal(merged.effort,undefined)
   assert.equal((await observeStage({state:'MERGING'})).state,'CI pending')
-  assert.equal((await observeStage({},null,0)).state,'Claimed')
+  assert.equal((await observeStage({},{pr:null,prNumber:0})).state,'Claimed')
   for(const delta of [{generation:1},{execution:'old'},{at:heartbeatAt-1},{head:'d'.repeat(40)},{state:'MERGED'}]) {
     const row=await observeStage(delta)
     assert.equal(row.state,'CI pending')
     assert.equal(row.stage,'ci')
     assert.equal(row.effort,undefined)
+    assert.equal(row.eta,undefined)
   }
 })
 

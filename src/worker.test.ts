@@ -87,6 +87,7 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
       }),
       verify: async () => { calls.push('verify') },
       engine: () => ({
+        retryMergedCleanup:async()=>{},
         start: async options => { assert.deepEqual(options, { autonomous: mode === 'automatic', supervised: mode === 'assisted' && guardedQueue }); calls.push('start') }, tick: async () => { calls.push('tick') },
         pause: async () => { calls.push('pause') }, stop: async () => { calls.push('stop') },
         action: async (number, action, head) => { if (action === 'approve') assert.equal(head, 'b'.repeat(40)); calls.push(action + number) },

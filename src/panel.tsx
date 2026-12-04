@@ -4,9 +4,11 @@ import {
 } from 'orca'
 import type { Overview, OverviewProject, ProjectInventory, IssuePreview, TaskRepository, AutomationMode, DashboardAction, DashboardSnapshot, DashboardTask, OperatorConfirmation, OperatorIntent } from './protocol'
 
+import type { Station } from './protocol'
 import type { RepositoryActivity } from './repository-activity'
 import { projectActivity } from './project-activity'
 import { assignmentRoles } from './assignment-effort'
+import {branchFreshFor} from './forecast-display'
 import { projectActiveBranches, compactTeamRoster, type RosterStation } from './agent-roster'
 import { inspectTimelineAgent, resetTimelineActions, timelineList, timelineRows } from './all-timeline'
 import { contributors } from './contributors'
@@ -159,17 +161,22 @@ let inventoryVersion = 0
 let lastInventoryAt = 0
 function freshnessChanged(from:number, now:number) {
   const crossed=(at:number)=>from<at && at<=now
-  const tasksChanged=(tasks:DashboardTask[])=>tasks.some(({effort})=>effort &&
-    (crossed(effort.observedAt) || crossed(effort.observedAt+15*60_000)))
+  const tasksChanged=(tasks:DashboardTask[])=>tasks.some(({effort,eta})=>effort &&
+    (crossed(effort.observedAt) || crossed(effort.observedAt+15*60_000) ||
+      (eta && (crossed(eta) || crossed(effort.observedAt+5*60_000)))))
   const claimsChanged=(claims:OverviewProject['claims'])=>claims.some(claim=>crossed(claim.expiresAt) ||
     crossed(claim.heartbeatAt) || crossed(claim.heartbeatAt+15*60_000))
-  const stationsChanged=(stations:OverviewProject['stations'])=>stations.some(station=>crossed(station.at+30*60_000))
+  const issueTimesChanged=(activity?:RepositoryActivity)=>activity?.issues.some(issue=>issue.subIssues?.eta && crossed(issue.subIssues.eta))
+  const stationsChanged=(stations:OverviewProject['stations'])=>stations.some(station=>crossed(station.at+30*60_000) ||
+    (station.branches?.length && (crossed(station.at+branchFreshFor) || station.branches.some(b=>b.forecast &&
+      (crossed(b.forecast.finishAt) || crossed(b.forecast.observedAt+branchFreshFor))))))
   const selected=read(selectedProject)
   const data=read(snapshot)
+  if (selected && read(repositoryRead)?.projectId===selected && issueTimesChanged(read(repositoryRead)?.activity)) return true
   if (data && (!selected || data.repositoryId===selected) && (tasksChanged(data.tasks) ||
       claimsChanged(data.ledger?.claims ?? []) || stationsChanged(data.presence?.rows ?? []))) return true
   return read(overview)?.projects.some(p=>(!selected || p.projectId===selected) &&
-    (tasksChanged(p.tasks) || claimsChanged(p.claims) || stationsChanged(p.stations)))
+    (tasksChanged(p.tasks) || claimsChanged(p.claims) || stationsChanged(p.stations) || issueTimesChanged(p.repositoryActivity)))
 }
 function inventoryUpdate(value: ProjectInventory) {
   inventoryVersion++
@@ -684,7 +691,7 @@ const stageTones:Record<DashboardTask['stage'],Tone> = {
   queue:'neutral',active:'accent',review:'warning',ci:'accent',merge:'accent',complete:'success',blocked:'danger'
 }
 
-type TeamProject=Pick<OverviewProject,'projectId'|'repository'|'claims'|'tasks'|'sources'|'localInstallation'|'stations'>
+type TeamProject=Pick<OverviewProject,'projectId'|'repository'|'claims'|'tasks'|'sources'|'localInstallation'|'stations'|'repositoryActivity'>
 
 function connectedWorkstations(inventory:ProjectInventory|null, projects:TeamProject[]) {
   const now=Date.now()
@@ -695,8 +702,17 @@ function connectedWorkstations(inventory:ProjectInventory|null, projects:TeamPro
   const localIds=new Set(projects.map(project=>project.localInstallation))
   localIds.add(read(snapshot)?.localInstallation)
   const peers=new Map<string,RosterStation>()
+  // A newer report with zero branches supersedes an older report from another checkout of this repository.
+  const reports=new Map<string,{project:TeamProject;station:Station}>()
   for (const project of projects) {
     for (const station of project.stations) {
+      const key=JSON.stringify([project.repository.toLowerCase(),station.id])
+      const prior=reports.get(key)
+      if (!prior || station.at>prior.station.at || (station.at===prior.station.at && station.branches && !prior.station.branches))
+        reports.set(key,{project,station})
+    }
+  }
+  for (const {project,station} of reports.values()) {
       if (localIds.has(station.id) || !station.name || !fresh(station.at)) continue
       const peer=peers.get(station.id) ?? {key:station.id,title:station.name,state:'Connected',tone:'success',detail:''}
       if (station.at>=(peer.observedAt ?? 0)) {
@@ -704,12 +720,13 @@ function connectedWorkstations(inventory:ProjectInventory|null, projects:TeamPro
         peer.observedAt=station.at
         peer.assigned=station.assigned
       }
-      if (station.branches?.length) {
-        const branches=station.branches.map(report=>({...report,projectId:project.projectId}))
+      peer.counts ??=new Map()
+      peer.counts.set(project.repository.toLowerCase(),{assigned:station.assigned,at:station.at,empty:station.branches?.length===0})
+      if (station.branches?.length && now-station.at<branchFreshFor) {
+        const branches=station.branches.map(report=>({...report,projectId:project.projectId,at:station.at}))
         peer.branchReports=[...peer.branchReports ?? [],...branches]
       }
       peers.set(station.id,peer)
-    }
   }
   rows.push(...peers.values())
   return rows.sort((a,b)=>Number(b.key==='local')-Number(a.key==='local') || a.title.localeCompare(b.title) || a.key.localeCompare(b.key))
@@ -883,6 +900,7 @@ function rosterProject(data:DashboardSnapshot,report:Overview|null):TeamProject 
   const at=report?.observedAt ?? 0
   const {stations,ledger}=observedTeam(data,shared,at,current ? presence.rows : [])
   return {projectId,repository:origin ?? '',stations,localInstallation:data.localInstallation ?? shared?.localInstallation,
+    repositoryActivity:activityOrigin && activityOrigin===origin ? activity?.activity ?? undefined : shared?.repositoryActivity,
     claims:ledger?.claims ?? [],tasks:projectTasks(data,shared,at),
     sources:{claims:ledger?.status==='current'?'current':'unavailable',
       stations:shared?.sources.stations ?? (current && presence.status==='reported'?'current':'unavailable'),

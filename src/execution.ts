@@ -11,6 +11,7 @@ import { orcaExecutable } from './local-orca'
 import { basename, join, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { devNull } from 'node:os'
+import { existingBranchNames, recordCleanBranch, recordCreatedBranch } from './merged-cleanup'
 
 function branchName(value: string | null) { return value?.replace(/^refs\/heads\//, '') }
 function authorBranch(task:PipelineTask) {
@@ -90,7 +91,7 @@ async function head(path: string, branch: string | undefined) {
 
 async function removeOwned(id: string) {
   const cli = orcaExecutable()
-  await run(cli, ['worktree', 'rm', '--environment', 'local', '--worktree', workspaceSelector(id), '--delete-branch', '--json'])
+  await run(cli, ['worktree', 'rm', '--environment', 'local', '--worktree', workspaceSelector(id), '--json'])
 }
 function workspaceSelector(id:string) {
   if (id.startsWith('identity:wt2:local:')) return id
@@ -273,6 +274,7 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
       if (!/^[0-9a-f]{40}$/.test(oid)) throw new Error('Default branch has no verifiable remote head')
       checkStop()
       await run('git', ['fetch', '--no-tags', origin, oid], project.path)
+      const existing = await existingBranchNames(project.path,name)
       checkStop()
       const result = await host.call('workspace.create', {
         projectId: c.projectId, hostId: project.hostId, name, baseBranch: oid, setup: 'skip', open: false
@@ -280,6 +282,8 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
       const w = await lookup(result.workspaceId)
       const localBranch = createdBranch(w.branch,name)
       if (w.projectId !== c.projectId || await head(w.path, localBranch) !== oid) throw new Error('New worktree base differs from the remote base')
+      const proof = await recordCreatedBranch(project.path,w.path,c.repository,localBranch,oid,existing).catch(()=>undefined)
+      if (proof) (t.createdBranches ??= {})[w.id]=proof
       await capturePanes(t,w.id)
       return {workspace: w.id, branch: t.branch, localBranch, baseSha: oid}
     },
@@ -304,6 +308,7 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
         t.reviewIntent ??= {id,head:t.head}
         await checkpoint()
         const name = worktreeName(c.id,t.number) + '-review-' + id
+        const priorBranches = existing ? undefined : await existingBranchNames(w.path,name)
         checkStop()
         const result = existing ? {workspaceId:(await recoverReview(c,t)).id} :
           await host.call('workspace.create', {projectId:c.projectId, hostId:'local', name, baseBranch:t.head, setup:'skip', open:false})
@@ -315,6 +320,10 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
         localBranch = createdBranch(review.branch, name)
         if (review.projectId !== c.projectId || review.path === w.path || await head(review.path,localBranch) !== t.head)
           throw new Error('Review worktree differs from the assigned project and head')
+        if (priorBranches) {
+          const proof=await recordCreatedBranch(w.path,review.path,c.repository,localBranch,t.head,priorBranches).catch(()=>undefined)
+          if (proof) (t.createdBranches ??= {})[review.id]=proof
+        }
         w = review
         if (!existing) await capturePanes(t,w.id)
         t.reviewWorkspaces ??= []
@@ -427,7 +436,7 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
       if (!agent && starting) return {state:'waiting'}
       if (!agent) throw new Error('Assigned agent is unavailable. Inspect existing session ' + terminal +
         ' in workspace ' + a.workspace + '. Retry to poll this same session after checking its status.')
-      if (agent.state === 'working') return {state: 'waiting'}
+      if (agent.state === 'working') return {state: 'waiting',activeSince:agent.stateStartedAt}
       if (agent.state !== 'done' && agent.state !== 'waiting') throw new Error('Assigned agent needs attention')
       const file = await receipt(w.path,a.id)
       const info = await lstat(file).catch(error => {
@@ -522,8 +531,14 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
         await verify(target)
         if (!await absent(target.workspace)) {
           await beforeRemove?.()
+          await verify(target)
+          const entry=journal[target.workspace]
+          const created=t.createdBranches?.[target.workspace]
+          const removed=created && await recordCleanBranch(created,entry.path,c.repository,entry.branch,entry.head)
           checkStop()
           await removeWorkspace(target.workspace)
+          if (!await absent(target.workspace)) throw new Error('Orca still lists removed worktree')
+          if (removed) entry.removedBranch=removed
         }
         if (!await absent(target.workspace)) throw new Error('Orca still lists removed worktree')
         journal[target.workspace].confirmed = true

@@ -1,5 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
+import type { JsonValue } from 'orca/worker'
 import { readProjectInventory, readWorkspaceProject } from './project-inventory'
 
 function mock(call: (method: string, input?: {workspaceId: string}) => Promise<unknown>) {
@@ -156,4 +157,98 @@ test('native session rows expose only display metadata and deduplicate workspace
   assert.equal(inventory.nativeSessionsPartial,false)
   assert.equal(inventory.projects[0].working,1)
   assert.equal(inventory.projects[0].workspaces,1)
+})
+
+test('overlapping inventory reads share one scan and restarted inventory forecasts only unambiguous working sessions', async () => {
+  let listings = 0
+  let saved: JsonValue = null
+  const storage = {get: async () => saved, set: async (_key: string, value: JsonValue) => { saved = value }}
+  const agent = (id: string, state: string, stateStartedAt: number, terminalId: string | null = 'terminal-' + id) => ({
+    terminalId, sessionId: 'private-' + id, agent: 'codex', state, stateStartedAt,
+    task: {title: 'Sensitive task label'}
+  })
+  const ids = ['1', '2', '3']
+  const historical = (state: string, at: number) => ids.map(id => agent(id, state, at, null))
+  let agents = historical('working', Date.now() - 30_000)
+  const api = () => Object.assign(mock(async method => {
+    if (method === 'project.list') return {projects: [projects[0]], truncated: false}
+    if (method === 'workspace.list') return {workspaces: [{...workspaces[0], kind: 'worktree', hostId: 'local'}], truncated: false}
+    listings++
+    return {agents}
+  }), {storage})
+  const host = api()
+  const [one, two] = await Promise.all([readProjectInventory(host), readProjectInventory(host)])
+  assert.equal(listings, 1)
+  assert.deepEqual(one, two)
+  assert.ok(one.nativeSessions?.every(row => row.forecastUnavailable === 'insufficient-history'))
+  agents = historical('done', Date.now())
+  await readProjectInventory(host)
+  assert.ok(Array.isArray(saved))
+  assert.ok(!JSON.stringify(saved).includes('private') && !JSON.stringify(saved).includes('Sensitive'))
+  agents = [agent('4', 'working', Date.now() - 1000), agent('5', 'waiting', Date.now()),
+    agent('6', 'blocked', Date.now()), agent('7', 'working', Date.now()), agent('7', 'done', Date.now()),
+    {...agent('8', 'working', Date.now()), sessionId: ''}]
+  const inventory = await readProjectInventory(api())
+  const estimated = inventory.nativeSessions?.filter(session => session.forecast)
+  assert.deepEqual(estimated?.map(row => [row.terminalId, row.forecast?.samples]), [['terminal-4', 3]])
+})
+
+test('only a sole active session in a complete workspace inherits its verified worktree issue', async () => {
+  const workspace = {...workspaces[0], kind: 'worktree', hostId: 'local'}
+  const issue = {repository: 'studio/tools', number: 23}
+  const links = async () => (row: {id: string}) => row === workspace ? issue : undefined
+  const inspect = (states: string[], truncated = false) => readProjectInventory(mock(async method => {
+    if (method === 'project.list') return {projects: [projects[0]], truncated: false}
+    if (method === 'workspace.list') return {workspaces: [workspace], truncated: false}
+    return {agents: states.map((state, i) => ({state, terminalId: 't' + i})), truncated}
+  }), undefined, links)
+  for (const state of ['working', 'waiting', 'blocked']) {
+    const rows = (await inspect(['done', state])).nativeSessions!
+    assert.deepEqual(rows.filter(row => row.linkedIssue).map(row => [row.state, row.linkedIssue]), [[state, issue]])
+  }
+  for (const rows of [await inspect(['working', 'waiting']), await inspect(['working'], true), await inspect(['done'])]) {
+    assert.ok(rows.nativeSessions?.every(row => !row.linkedIssue))
+  }
+})
+
+test('three completed turns in each excluded scope cannot warm an eligible local provider', async () => {
+  const localProject = {...projects[0], id: 'local'}
+  const localWorkspace = {...workspaces[0], id: 'local-w', projectId: 'local', kind: 'worktree', hostId: 'local'}
+  const cases = [
+    {project: {hostId: 'runtime:paired'}, workspace: {hostId: 'runtime:paired'}},
+    {project: {hostId: 'ssh:remote'}, workspace: {}},
+    {project: {}, workspace: {hostId: 'runtime:paired'}},
+    {project: {}, workspace: {hostId: null}},
+    {project: {hidden: true}, workspace: {}},
+    {project: {kind: 'folder'}, workspace: {}},
+    {project: {}, workspace: {kind: 'folder'}}
+  ]
+  for (const excluded of cases) {
+    const excludedProject = {...localProject, id: 'excluded', ...excluded.project}
+    const excludedWorkspace = {...localWorkspace, id: 'excluded-w', projectId: 'excluded', ...excluded.workspace}
+    let state = 'working'
+    let started = Date.now() - 60_000
+    const localStarted = Date.now() - 1000
+    let readKey = ''
+    let writes = 0
+    const host = Object.assign(mock(async (method, input) => {
+      if (method === 'project.list') return {projects: [localProject, excludedProject], truncated: false}
+      if (method === 'workspace.list') return {workspaces: [localWorkspace, excludedWorkspace], truncated: false}
+      if (input?.workspaceId === excludedWorkspace.id) return {agents: [1, 2, 3].map(i =>
+        ({agent: 'codex', state, stateStartedAt: started, sessionId: 'excluded-' + i, terminalId: null}))}
+      return {agents: [{agent: 'codex', state: 'working', stateStartedAt: localStarted,
+        sessionId: 'local-session', terminalId: null}]}
+    }), {storage: {get: async (key: string) => { readKey = key; return null }, set: async () => { writes++ }}})
+    const first = await readProjectInventory(host)
+    assert.ok(first.nativeSessions?.filter(s => s.projectId === 'excluded').every(s => !s.forecastUnavailable && !s.forecast))
+    state = 'done'
+    started = Date.now()
+    const result = await readProjectInventory(host)
+    assert.equal(result.nativeSessions?.filter(s => s.projectId === 'excluded' && s.state === 'done').length, 3)
+    const local = result.nativeSessions?.find(s => s.projectId === 'local')
+    assert.equal(local?.forecastUnavailable, 'insufficient-history')
+    assert.equal(local?.forecast, undefined)
+    assert.equal(writes, 0)
+    assert.ok(readKey && readKey !== 'native.turn-durations.v1')
+  }
 })

@@ -1,4 +1,5 @@
 import { latestTime, sourceTime } from './activity-time'
+import { reportedProgress } from './effort'
 import type { GhRunner } from './github'
 import type { DashboardTask, TaskStage } from './protocol'
 import { display, readLedger, type ProgressClaim } from './worker-observability'
@@ -32,7 +33,7 @@ function withOwnerReport(task:DashboardTask,claim:ProgressClaim,report?:SharedSt
   if (!task.pr && ['review','ci','merge'].includes(stage)) return task
   if (stage==='merge' && ['CI pending','Review required'].includes(task.state)) return task
   if (report.role) task.role=report.role
-  if (report.effort && Date.now()-report.effort.observedAt<=15*60_000) task.effort=report.effort
+  Object.assign(task,reportedProgress(report,Date.now()))
   if (report.provider) task.agent=report.provider
   task.retries=report.attempts
   task.activity.unshift(claim.developer+' reported '+report.state.toLowerCase().replace(/_/g,' ')+' at '+new Date(report.at).toISOString())
@@ -113,12 +114,13 @@ export async function readTeamProgress(repository:string, gh:GhRunner) {
             const identity={...claim,generation:claim.generation,execution:claim.execution}
             const stage=JSON.parse(blob.text)
             // The sibling file is the sole public source of effort. The v1 stage contains no estimate.
-            if (!('effort' in stage)) report=parseSharedStage(stage,identity)
+            if (!('effort' in stage) && !('eta' in stage) && !('effortState' in stage)) report=parseSharedStage(stage,identity)
             const sibling=repo['e'+n]
             if (report && sibling?.isTruncated===false && sibling.byteSize<=1024 && typeof sibling.text==='string' &&
                 typeof blob.oid==='string' && /^[a-f0-9]{40}$/.test(blob.oid)) {
               const extra=JSON.parse(sibling.text)
-              if (extra?.version===1 && extra.stageOid===blob.oid) report=parseSharedStage({...report,effort:extra.effort},identity)
+              if (extra?.version===1 && extra.stageOid===blob.oid) report=parseSharedStage({...report,
+                effort:extra.effort,eta:extra.eta,effortState:extra.effortState},identity)
             }
           } catch { /* Malformed reports cannot supply a stage. */ }
         }
