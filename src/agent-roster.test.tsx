@@ -26,6 +26,14 @@ function render(projects:OverviewProject[], stations:RosterStation[]=[station], 
   const inventory:ProjectInventory={partial:false,projects:[],nativeSessions:sessions}
   return mount(()=> <Stack>{agentRoster(stations,projects,inventory,selected,paused)}</Stack>)
 }
+test('two working chats with the same provider and no terminal or title both remain visible',async()=>{
+  const chat=session('atlas','checkout',{terminalId:null,title:null})
+  const v=await render([],[],[chat,{...chat}],'atlas')
+  assert.equal(v.findAll({type:'Text',text:'Worktree'}).length,2)
+  assert.equal(v.findAll({type:'Progress'}).length,0)
+  assert.deepEqual(v.errors,[])
+  await v.unmount()
+})
 test('workstations show scoped claims with live role estimates, including zero remaining',async()=>{
   const p=project('atlas',[task(5,'Rebuild index',{journal:true}),task(6,'Check index',{state:'REVIEWING',role:'reviewer',
     agent:'Claude',effort:{completedUnits:10,remainingUnits:0,percentRemaining:0,observedAt:Date.now()}})],

@@ -8,7 +8,6 @@ type Assignment = {key:string; title:string; detail:string; repository?:string; 
 type Group = {station:RosterStation; items:Assignment[]}
 const navigation = atom({scope:'', page:0, station:'', offset:0})
 const unlocated = 'unlocated:activity'
-const workspaceKey = (project:string,workspace:string) => JSON.stringify([project,workspace])
 
 function stageName(state:string) {
   const words=state.toLowerCase().replaceAll('_',' ')
@@ -42,8 +41,7 @@ function rosterGroups(stations:readonly RosterStation[],projects:readonly Projec
   const sessions=(inventory?.nativeSessions ?? []).filter(s=>s.state!=='done' && (!selected || s.projectId===selected))
   const projectNames=new Map(inventory?.projects.map(p=>[p.id,p.name]))
   const linked=new Set<string>()
-  const sessionKey=(s:(typeof sessions)[number])=>JSON.stringify([workspaceKey(s.projectId,s.workspaceId),
-    s.terminalId ?? [s.provider,s.title,s.state]])
+  const terminalKey=(project:string,workspace:string,terminal:string)=>JSON.stringify([project,workspace,terminal])
   const verifiedStations=new Set<string>()
   // Checkouts can point at the same remote. Prefer a fresh ledger read and its matching task projection.
   type Observation={project:Project; task?:DashboardTask; claim?:Ownership}
@@ -85,15 +83,17 @@ function rosterGroups(stations:readonly RosterStation[],projects:readonly Projec
     if (localOwner && currentTask?.journal && native) {
       const match=sessions.find(s=>s.local===true && s.projectId===project.projectId &&
         s.workspaceId===native.workspace && s.terminalId===native.terminal)
-      if (match) linked.add(sessionKey(match))
+      if (match) linked.add(terminalKey(match.projectId,match.workspaceId,native.terminal))
     }
     const detail=[providerName(currentTask?.agent),role && !replaced ? stageName(state) : owner?'Claimed':undefined].filter(Boolean).join(' · ')
     destination.items.push({key,title:issue+' '+(task?.title || 'Claimed issue'),detail,
       repository:project.repository,task:currentTask,paused:project.projectId===pausedProject && !!currentTask?.journal,uncertain})
   }
   const seen=new Set<string>()
-  for (const session of sessions) {
-    const key=sessionKey(session)
+  for (const [index,session] of sessions.entries()) {
+    // The inventory already deduplicated chat session IDs before removing them from the panel payload.
+    const key=session.terminalId ? terminalKey(session.projectId,session.workspaceId,session.terminalId)
+      : JSON.stringify([session.projectId,session.workspaceId,null,index])
     if (seen.has(key) || linked.has(key)) continue
     seen.add(key)
     const destination=session.local===true ? local() : locationUnknown()
