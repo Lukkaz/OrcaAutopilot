@@ -200,7 +200,8 @@ function fillTimeline(row:OverviewProject, tasks:DashboardTask[], activity:Repos
   for (const task of tasks) offer(task.activityAt,task,row.tasks,'task',()=>{row.sources.tasks='partial'})
   if (activity && activity.repository.toLowerCase()===row.repository) {
     const result:RepositoryActivity={repository:row.repository,observedAt:activity.observedAt,base:activity.base,
-      partial:activity.partial,issues:[],pulls:[],closedIssues:[],closedPulls:[]}
+      partial:activity.partial,issues:[],pulls:[],closedIssues:[],closedPulls:[],
+      ...(activity.openIssueTotal!==undefined && {openIssueTotal:activity.openIssueTotal})}
     if (size(result)+32<=budget) {
       row.repositoryActivity=result
       budget-=size(result)+32

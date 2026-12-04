@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer'
 import { assert, test } from 'orca/testing'
-import { readRepositoryActivity } from './repository-activity'
+import { readRepositoryActivity, readRepositoryIssuePage } from './repository-activity'
 
 const head = 'a'.repeat(40)
 const page = (nodes: unknown[], hasNextPage = false) => ({nodes, pageInfo: {hasNextPage}})
@@ -267,4 +267,52 @@ test('recent closed activity keeps source timestamps and is separate from open w
   assert.equal(activity.issues[0].updatedAt,undefined)
   assert.equal(Object.hasOwn(activity.issues[0],'updatedAt'),false)
   assert.deepEqual(activity.pulls.map(p=>p.number),[12])
+})
+
+test('open issue browsing reports the repository total and traverses all 94 issues with bounded reads',async()=>{
+  const requests:string[]=[]
+  function server(args:string[]) {
+    const after=args.find(arg=>arg.startsWith('after='))?.slice(6)
+    const start=Number(after?.replace('row-','') ?? 0)
+    requests.push(after ?? 'first')
+    const nodes=Array.from({length:Math.min(40,94-start)},(_,i)=>({...issue,number:start+i+1}))
+    return Promise.resolve(JSON.stringify({data:{viewer:{id:'V1'},repository:{...repo,id:'R1',
+      issues:{...page(nodes,start+nodes.length<94),edges:nodes.map(row=>({cursor:'row-'+row.number})),totalCount:94}}}}))
+  }
+  const first=await readRepositoryActivity('team/repo',server)
+  let info=first.issuePage!
+  const all=first.issues.map(row=>row.number)
+  assert.equal(first.openIssueTotal,94)
+  assert.equal(info.total,94)
+  while (info.after && requests.length<5) {
+    const next=await readRepositoryIssuePage({projectId:'p',repository:'team/repo',...info,after:info.after},server)
+    all.push(...next.issues.map(row=>row.number))
+    info=next.issuePage
+  }
+  assert.deepEqual(requests,['first','row-40','row-80'])
+  assert.deepEqual(all,Array.from({length:94},(_,i)=>i+1))
+  assert.equal(info.after,null)
+})
+
+test('issue cursors resume after the last projected row and never cross an unverifiable page or identity',async()=>{
+  const text='界'.repeat(256)
+  const nodes=Array.from({length:40},(_,i)=>({...issue,number:i+1,title:text,
+    labels:page(Array(10).fill({name:text})),assignees:page(Array(10).fill({login:text}))}))
+  const connection={...page(nodes,true),totalCount:94,edges:nodes.map(row=>({cursor:'c'+row.number}))}
+  const source=(fields:unknown,viewer='V1')=>async()=>JSON.stringify({data:{viewer:{id:viewer},
+    repository:{...repo,id:'R1',issues:fields}}})
+  const first=await readRepositoryActivity('team/repo',source(connection))
+  assert.ok(first.issues.length>0 && first.issues.length<40)
+  assert.equal(first.issuePage?.after,'c'+first.issues.at(-1)!.number)
+  for (const fields of [{edges:[]},{nodes:[null,...nodes.slice(1)]},{nodes:[nodes[1],...nodes.slice(1)]},
+      {pageInfo:{hasNextPage:false}}]) {
+    const invalid=await readRepositoryActivity('team/repo',source({...connection,...fields}))
+    assert.equal(invalid.issuePageUnavailable,true)
+    assert.equal(invalid.issuePage,undefined)
+    assert.equal(invalid.openIssueTotal,94)
+  }
+  const request={projectId:'p',repository:'team/repo',repositoryId:'R1',viewerId:'V1',after:'c40'}
+  for (const amend of [{viewerId:'V2'},{repositoryId:'R2'},{after:'bad\n'}])
+    await assert.rejects(readRepositoryIssuePage({...request,...amend},source(connection)))
+  await assert.rejects(readRepositoryIssuePage({...request,after:first.issuePage!.after!},source(connection)),/verify the next issue page/)
 })

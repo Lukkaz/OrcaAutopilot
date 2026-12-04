@@ -9,7 +9,7 @@ import { readProjectInventory, readWorkspaceProject } from './project-inventory'
 import {readLinkedIssueBinder} from './linked-issue-progress'
 import {createCollectionScheduler} from './collection-scheduler'
 import {freshForecast} from './forecast-display'
-import { readRepositoryActivity, type RepositoryActivity } from './repository-activity'
+import { readRepositoryActivity, readRepositoryIssuePage, type IssuePageRequest, type RepositoryActivity } from './repository-activity'
 import { checkoutOrigin, observeOrigin, type ObservedOrigin } from './project-origin'
 export { githubOrigin } from './project-origin'
 import { currentNames, maxPresenceBranches, presenceInterval, syncPresence, validPresenceBranch } from './presence'
@@ -89,6 +89,7 @@ type Adapters = {
   readLinks?:typeof readLinkedIssueBinder
   collector?:typeof createCollectionScheduler
   repositoryActivity?: (repo:string)=>Promise<RepositoryActivity>
+  issuePage?: typeof readRepositoryIssuePage
   sharedProgress?: (repo:string) => Promise<TeamProgress>
   checkPresenceCheckout?: (path:string)=>Promise<void>
   presenceIdentity?: (repository:string)=>Promise<PresenceIdentity>
@@ -127,6 +128,7 @@ const defaults: Adapters = {
   readLinks:readLinkedIssueBinder, collector:createCollectionScheduler,
   localName: localWorkstationName,
   repositoryActivity: repo => readRepositoryActivity(repo),
+  issuePage: readRepositoryIssuePage,
   sharedProgress: repo => readTeamProgress(repo,args=>command('gh',args)),
   origin: checkoutOrigin,
   observationOrigin: project=>observeOrigin(project),
@@ -744,7 +746,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
   async function observation(project:{id:string;path:string}):Promise<ObservedOrigin> {
     return adapters.observationOrigin ? adapters.observationOrigin(project) : {repository:await adapters.origin(project.path),source:'checkout'}
   }
-  async function readProjectActivity(projectId:string, expectedRepository?:string, fresh=false) {
+  async function withObservation<T>(projectId:string, expectedRepository:string|undefined, read:(repo:string)=>Promise<T>) {
     const lookup = async () => {
       const project = (await projects(orca)).find(item=>item.id===projectId)
       if (!project) throw new Error('Repository activity requires a visible local Git project.')
@@ -753,13 +755,26 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     const initial = await lookup()
     const repo = initial.origin.repository
     if (expectedRepository && expectedRepository!==repo) throw new Error('Project origin changed.')
-    const activity = await repositoryActivity(repo,!!expectedRepository || fresh)
+    const result = await read(repo)
     const current=await lookup()
     if (current.origin.repository!==repo || current.project.path!==initial.project.path) throw new Error('Project origin changed. Refresh to read its current activity.')
-    return current.origin.source==='registration' ? {...activity,registeredOrigin:true as const} : activity
+    return {result,origin:current.origin}
+  }
+  async function readProjectActivity(projectId:string, expectedRepository?:string, fresh=false) {
+    const {result,origin}=await withObservation(projectId,expectedRepository,repo=>repositoryActivity(repo,!!expectedRepository || fresh))
+    return origin.source==='registration' ? {...result,registeredOrigin:true as const} : result
+  }
+  async function readIssuePage(input:IssuePageRequest) {
+    if (!input || typeof input.repository!=='string' || !input.repository || !adapters.issuePage)
+      throw new Error('Project issue page unavailable.')
+    const {result}=await withObservation(input.projectId,input.repository,()=>adapters.issuePage!(input))
+    if (result.repository!==input.repository || result.issuePage.repositoryId!==input.repositoryId ||
+        result.issuePage.viewerId!==input.viewerId) throw new Error('GitHub account or repository changed. Refresh the project.')
+    return result
   }
   orca.panels.handle('dashboard.repositoryActivity',({projectId,refresh})=>readProjectActivity(projectId,undefined,refresh===true))
-  const openTasks=registerTasksNavigation(orca,target=>readProjectActivity(target.projectId,target.repository))
+  orca.panels.handle('dashboard.issuePage',readIssuePage)
+  const openTasks=registerTasksNavigation(orca,target=>readProjectActivity(target.projectId,target.repository),readIssuePage)
   registerTimelineNavigation(orca,{
     async project(item) {
       const project=(await projects(orca)).find(p=>p.id===item.projectId)

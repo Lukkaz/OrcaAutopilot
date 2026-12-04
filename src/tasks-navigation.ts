@@ -1,4 +1,4 @@
-import type { RepositoryActivity } from './repository-activity'
+import type { IssuePageResult, RepositoryActivity } from './repository-activity'
 
 export type TasksReturn = {
   projectId: string
@@ -8,10 +8,18 @@ export type TasksReturn = {
   head?: string
   page: number
   surface?: 'all'
+  issueWindow?: {after:string; offset:number; repositoryId:string; viewerId:string}
 }
-export type TasksReturnResult = {target: TasksReturn; activity: RepositoryActivity; expiresAt: number}
-export function matchesTasksReturn(activity: RepositoryActivity, target: TasksReturn) {
+export type TasksReturnResult = {target: TasksReturn; activity: RepositoryActivity; expiresAt: number; issueContinuation?:IssuePageResult}
+export function matchesTasksReturn(activity: RepositoryActivity, target: TasksReturn, continuation?:IssuePageResult) {
   if (activity.repository!==target.repository) return false
+  if (target.issueWindow) {
+    const {repositoryId,viewerId}=target.issueWindow
+    return target.group==='issues' && target.surface!=='all' && activity.issuePage?.repositoryId===repositoryId &&
+      activity.issuePage.viewerId===viewerId && continuation?.repository===target.repository &&
+      continuation.issuePage.repositoryId===repositoryId && continuation.issuePage.viewerId===viewerId &&
+      continuation.issues.some(issue=>issue.number===target.number)
+  }
   if (target.surface==='all') return target.group==='issues'
     ? [...activity.issues,...(activity.closedIssues ?? [])].some(i=>i.number===target.number)
     : [...activity.pulls,...(activity.closedPulls ?? [])].some(p=>p.number===target.number)
