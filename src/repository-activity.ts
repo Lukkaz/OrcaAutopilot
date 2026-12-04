@@ -8,6 +8,8 @@ export type IssuePageInfo = {total:number; after:string|null; repositoryId:strin
 export type IssuePageRequest = {projectId:string; repository:string; repositoryId:string; viewerId:string; after:string}
 export type IssuePageResult = {repository:string; issues:RepositoryActivity['issues']; issuePage:IssuePageInfo}
 
+export type MergedPageResult = {repository:string; pulls:RepositoryActivity['pulls']; mergedPage:IssuePageInfo}
+
 export type RepositoryActivity = {
   repository: string
   registeredOrigin?: true
@@ -15,6 +17,10 @@ export type RepositoryActivity = {
   observedAt: number
   partial: boolean
   issuePage?: IssuePageInfo
+  mergedPage?: IssuePageInfo
+  mergedPageUnavailable?: true
+  mergedPullTotal?: number
+  openPullTotal?: number
   mergeQueueDepth?: number
   openIssueTotal?: number
   issuePageUnavailable?: true
@@ -56,6 +62,24 @@ const issueQuery = `query ProjectIssuePage($owner:String!, $name:String!, $after
     id nameWithOwner issues(first:${issueLimit}, after:$after, states:[OPEN], orderBy:{field:UPDATED_AT,direction:DESC}) { ${issueFields} }
   }
 }`
+const pullFragment = `fragment activityPull on PullRequest {
+  number title updatedAt author { login } headRefOid baseRefName isDraft mergedAt reviewDecision
+  commits(last:1) { nodes { commit { oid statusCheckRollup { state contexts(first:${checkLimit}) {
+    totalCount pageInfo { hasNextPage } nodes {
+      __typename ... on CheckRun { status conclusion } ... on StatusContext { state }
+    }
+  } } } } }
+  closingIssuesReferences(first:${detailLimit}) { nodes { number repository { nameWithOwner } } pageInfo { hasNextPage } }
+}`
+const mergedPageQuery = `query ProjectMergedPage($owner:String!, $name:String!, $after:String!) {
+  viewer { id } repository(owner:$owner, name:$name) {
+    id nameWithOwner
+    merged:pullRequests(first:${mergedLimit}, after:$after, states:[MERGED], orderBy:{field:UPDATED_AT,direction:DESC}) {
+      totalCount edges { cursor } nodes { ...activityPull } pageInfo { hasNextPage }
+    }
+  }
+}
+${pullFragment}`
 const query = `query RepositoryActivity($owner:String!, $name:String!) {
   viewer { id } repository(owner:$owner, name:$name) {
     id nameWithOwner defaultBranchRef { name }
@@ -72,7 +96,7 @@ const query = `query RepositoryActivity($owner:String!, $name:String!) {
       nodes { ...activityPull } pageInfo { hasNextPage }
     }
     open:pullRequests(first:${openLimit}, states:[OPEN], orderBy:{field:UPDATED_AT,direction:DESC}) {
-      nodes {
+      totalCount nodes {
         ...activityPull
         ${pullGoalFields}
         headRefName headRepository { nameWithOwner }
@@ -83,7 +107,7 @@ const query = `query RepositoryActivity($owner:String!, $name:String!) {
       } pageInfo { hasNextPage }
     }
     merged:pullRequests(first:${mergedLimit}, states:[MERGED], orderBy:{field:UPDATED_AT,direction:DESC}) {
-      nodes { ...activityPull } pageInfo { hasNextPage }
+      totalCount edges { cursor } nodes { ...activityPull } pageInfo { hasNextPage }
     }
     goalHistory:pullRequests(first:${goalHistoryLimit}, states:[MERGED], orderBy:{field:UPDATED_AT,direction:DESC}) {
       nodes { number baseRefName mergedAt ${pullGoalFields} }
@@ -91,15 +115,7 @@ const query = `query RepositoryActivity($owner:String!, $name:String!) {
   }
 }
 fragment submittedReview on PullRequestReview { author { __typename login } state commit { oid } }
-fragment activityPull on PullRequest {
-  number title updatedAt author { login } headRefOid baseRefName isDraft mergedAt reviewDecision
-  commits(last:1) { nodes { commit { oid statusCheckRollup { state contexts(first:${checkLimit}) {
-    totalCount pageInfo { hasNextPage } nodes {
-      __typename ... on CheckRun { status conclusion } ... on StatusContext { state }
-    }
-  } } } } }
-  closingIssuesReferences(first:${detailLimit}) { nodes { number repository { nameWithOwner } } pageInfo { hasNextPage } }
-}`
+${pullFragment}`
 
 type Node = Record<string, unknown>
 function record(value: unknown): Node {
@@ -231,12 +247,23 @@ export async function readRepositoryIssuePage(input:IssuePageRequest, gh:GhRunne
   const reply=await queryRepository(repository,issueQuery,gh,input.after)
   if (reply.data.viewer?.id!==input.viewerId || reply.data.repository.id!==input.repositoryId)
     throw new Error('GitHub account or repository changed. Refresh the project.')
-  const {issues,issuePage}=projectActivity(repository,reply,true)
+  const {issues,issuePage}=projectActivity(repository,reply,'issues')
   if (!issuePage || issuePage.after===input.after) throw new Error('GitHub could not verify the next issue page. Refresh the project.')
   return {repository,issues,issuePage}
 }
 
-function projectActivity(repository:string, reply:Awaited<ReturnType<typeof queryRepository>>, onlyIssues=false):RepositoryActivity {
+export async function readRepositoryMergedPage(input:IssuePageRequest, gh:GhRunner=activityQuery):Promise<MergedPageResult> {
+  const repository=canonicalRepository(input.repository)
+  if (!cursor(input.after) || !nodeId(input.viewerId) || !nodeId(input.repositoryId)) throw new Error('Invalid merged PR page.')
+  const reply=await queryRepository(repository,mergedPageQuery,gh,input.after)
+  if (reply.data.viewer?.id!==input.viewerId || reply.data.repository.id!==input.repositoryId)
+    throw new Error('GitHub account or repository changed. Refresh the project.')
+  const {pulls,mergedPage}=projectActivity(repository,reply,'merged')
+  if (!mergedPage || mergedPage.after===input.after) throw new Error('GitHub could not verify the next merged PR page. Refresh the project.')
+  return {repository,pulls,mergedPage}
+}
+
+function projectActivity(repository:string, reply:Awaited<ReturnType<typeof queryRepository>>, window?:'issues'|'merged'):RepositoryActivity {
   const repo=reply.data.repository
   const errors:{path?:unknown}[]=Array.isArray(reply.errors) ? reply.errors : []
   const queueError=(error:{path?:unknown})=>Array.isArray(error?.path) &&
@@ -246,7 +273,7 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
   const base = repo.defaultBranchRef?.name
   const result: RepositoryActivity = {repository, base: branch(base) ? base : '', observedAt: Date.now(),
     partial: responsePartial || !branch(base), issues: [], pulls: []}
-  if (!onlyIssues && branch(base) && !errors.some(error=>queueError(error) || !Array.isArray(error?.path) || error.path.length<2)) {
+  if (!window && branch(base) && !errors.some(error=>queueError(error) || !Array.isArray(error?.path) || error.path.length<2)) {
     const count=repo.mergeQueue===null ? 0 : repo.mergeQueue?.entries?.totalCount
     if (Number.isSafeInteger(count) && count>=0) result.mergeQueueDepth=count
   }
@@ -375,6 +402,44 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
       ...(completedGoal && {completedGoal:true as const}), ...(valid && total > 0 ? {subIssues: {completed, total}} : {}),
       assignees: labels(node.assignees, 'login'), labels: labels(node.labels, 'name')}
   }
+  function exactPullCount(group:'merged'|'open') {
+    const connection=record(repo[group]), total=connection.totalCount
+    const denied=errors.some(({path})=>!Array.isArray(path) || path[0]==='repository' &&
+      (path.length===1 || path[1]===group && (path.length===2 || path[2]==='totalCount')))
+    if (denied || typeof total!=='number' || !Number.isSafeInteger(total) || total<0) return
+    if (Array.isArray(connection.nodes) && (total<connection.nodes.length ||
+        record(connection.pageInfo).hasNextPage===true && total<=connection.nodes.length)) return
+    return total
+  }
+  function mergedWindow() {
+    const group=record(repo.merged), rows=nodes(group,mergedLimit)
+    const afterPage=record(group.pageInfo).hasNextPage
+    const total=exactPullCount('merged')
+    if (total!==undefined) result.mergedPullTotal=total
+    let bytes=20*1024, consumed=0
+    let valid=true
+    const seen=new Set<number>()
+    for (const node of rows) {
+      const pr=pull(node,true)
+      if (!pr || seen.has(pr.number)) { valid=false; continue }
+      seen.add(pr.number)
+      bytes-=Buffer.byteLength(JSON.stringify(pr))+1
+      if (bytes<0) { result.partial=true; break }
+      result.pulls.push(pr)
+      consumed++
+    }
+    const more=afterPage===true || consumed<rows.length
+    const edges=group.edges
+    const after=more && Array.isArray(edges) ? record(edges[consumed-1]).cursor : null
+    if (valid && nodeId(repo.id) && nodeId(reply.data.viewer?.id) && total!==undefined &&
+        Array.isArray(group.nodes) && rows.length===group.nodes.length && Array.isArray(edges) && edges.length===rows.length &&
+        typeof afterPage==='boolean' && (afterPage ? rows.length>0 : window==='merged' || total===rows.length) &&
+        (!more || cursor(after)) && !errors.some(({path})=>Array.isArray(path) && path[1]==='merged' &&
+          ['edges','pageInfo'].includes(String(path[2])))) {
+      result.mergedPage={total,after:cursor(after)?after:null,repositoryId:repo.id,viewerId:reply.data.viewer.id}
+    } else result.mergedPageUnavailable=true
+  }
+  if (window==='merged') { mergedWindow(); return result }
   const connection=record(repo.issues)
   const openIssues=nodes(connection,issueLimit)
   let bytes=40*1024
@@ -398,11 +463,11 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
   if (nodeId(repo.id) && nodeId(reply.data.viewer?.id) && Array.isArray(connection.nodes) &&
       connection.nodes.length===openIssues.length && unique.size===openIssues.length && openIssues.every(item=>positive(item.number)) &&
       typeof totalCount==='number' && totalCount===result.openIssueTotal && typeof more==='boolean' &&
-      (more ? openIssues.length>0 && totalCount>openIssues.length : onlyIssues || totalCount===openIssues.length) &&
+      (more ? openIssues.length>0 && totalCount>openIssues.length : window==='issues' || totalCount===openIssues.length) &&
       Array.isArray(edges) && edges.length===openIssues.length && (!needsCursor || cursor(after)))
     result.issuePage={total:totalCount,after:cursor(after) ? after : null,repositoryId:repo.id,viewerId:reply.data.viewer.id}
   else if (repo.id!==undefined || totalCount!==undefined || more===true) result.issuePageUnavailable=true
-  if (onlyIssues) return result
+  if (window==='issues') return result
   function pull(node: Node, merged: boolean, closed = false): RepositoryActivity['pulls'][number] | undefined {
     if (!positive(node.number) || typeof node.isDraft !== 'boolean' || !branch(node.baseRefName) ||
         typeof node.headRefOid !== 'string' || !/^[a-f0-9]{40}$/.test(node.headRefOid)) {
@@ -412,7 +477,6 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
     if (merged) {
       const at = typeof node.mergedAt === 'string' ? Date.parse(node.mergedAt) : NaN
       if (!Number.isFinite(at)) { result.partial = true; return }
-      if (at < result.observedAt - recentActivityMs) return
     }
     const closing: number[] = []
     for (const issue of nodes(node.closingIssuesReferences, detailLimit)) {
@@ -449,6 +513,8 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
     paths.set(row.number, names)
     return row
   })
+  const openTotal=exactPullCount('open')
+  if (openTotal!==undefined) result.openPullTotal=openTotal
   const open = record(repo.open)
   const openPartial = record(open.pageInfo).hasNextPage !== false || !Array.isArray(open.nodes) ||
     open.nodes.length !== result.pulls.length
@@ -498,7 +564,7 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
       }
     }
   }
-  collect(result.pulls, repo.merged, mergedLimit, 20 * 1024, node => pull(node, true))
+  mergedWindow()
   // Independent bounded windows preserve open work and include recent closing activity.
   const recent = (node:Node) => (updated(node).updatedAt ?? -Infinity) >= result.observedAt - recentActivityMs
   result.closedIssues = []

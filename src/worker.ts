@@ -10,7 +10,7 @@ import { readProjectInventory, readWorkspaceProject } from './project-inventory'
 import {readLinkedIssueBinder} from './linked-issue-progress'
 import {createCollectionScheduler} from './collection-scheduler'
 import {freshForecast} from './forecast-display'
-import { readRepositoryActivity, readRepositoryIssuePage, type IssuePageRequest, type RepositoryActivity } from './repository-activity'
+import { readRepositoryActivity, readRepositoryIssuePage, readRepositoryMergedPage, type IssuePageRequest, type RepositoryActivity } from './repository-activity'
 import { checkoutOrigin, githubOrigin, observeOrigin, type ObservedOrigin } from './project-origin'
 export { githubOrigin } from './project-origin'
 import { currentNames, maxPresenceBranches, presenceInterval, type PresencePublication, syncPresence, validPresenceBranch } from './presence'
@@ -99,6 +99,7 @@ type Adapters = {
   readLinks?:typeof readLinkedIssueBinder
   collector?:typeof createCollectionScheduler
   repositoryActivity?: (repo:string)=>Promise<RepositoryActivity>
+  mergedPage?: typeof readRepositoryMergedPage
   issuePage?: typeof readRepositoryIssuePage
   sharedProgress?: (repo:string) => Promise<TeamProgress>
   checkPresenceCheckout?: (path:string)=>Promise<string|void>
@@ -145,13 +146,17 @@ export async function readObservationIdentity(repo:string,gh:(args:string[])=>Pr
       coordination:ref(qualifiedName:"refs/heads/autopilot/coordination") { target { oid } }
       stations:ref(qualifiedName:"refs/heads/autopilot/presence") { target { oid } }
       issues(first:1,orderBy:{field:UPDATED_AT,direction:DESC}) { totalCount nodes { updatedAt } }
+      merged:pullRequests(first:1,states:[MERGED],orderBy:{field:UPDATED_AT,direction:DESC}) { totalCount nodes { number mergedAt } }
+      open:pullRequests(first:1,states:[OPEN]) { totalCount }
       pullRequests(first:1,orderBy:{field:UPDATED_AT,direction:DESC}) { totalCount nodes { updatedAt } }
     }
   }`
   const {data,errors}=JSON.parse(await gh(['api','--hostname','github.com','graphql','-f','query='+query,'-f','owner='+owner,'-f','name='+name]))
   const r=data?.repository
   const validId=(id:unknown)=>typeof id==='string' && /^[A-Za-z0-9_=-]{1,256}$/.test(id)
-  if (errors?.length || r?.nameWithOwner?.toLowerCase()!==repo || !validId(r.id) || !validId(data.viewer?.id))
+  const optionalCountError=(error:{path?:unknown})=>Array.isArray(error.path) && error.path[0]==='repository' &&
+    (error.path[1]==='merged' || error.path[1]==='open')
+  if (errors?.some((error:{path?:unknown})=>!optionalCountError(error)) || r?.nameWithOwner?.toLowerCase()!==repo || !validId(r.id) || !validId(data.viewer?.id))
     throw new Error('GitHub account or repository access unavailable.')
   function revision(ref:{target:{oid:string}}|null) {
     if (ref===null) return 'absent'
@@ -159,7 +164,8 @@ export async function readObservationIdentity(repo:string,gh:(args:string[])=>Pr
     return ref.target.oid
   }
   const updated=JSON.stringify([r.updatedAt,r.issues.totalCount,r.issues.nodes[0]?.updatedAt,
-    r.pullRequests.totalCount,r.pullRequests.nodes[0]?.updatedAt])
+    r.pullRequests.totalCount,r.pullRequests.nodes[0]?.updatedAt,r.open?.totalCount,r.merged?.totalCount,
+    r.merged?.nodes[0]?.number,r.merged?.nodes[0]?.mergedAt])
   return {nodeId:r.id,account:data.viewer.id,permission:r.viewerPermission,updated,visibility:r.visibility,
     writable:r.isArchived===false && !!r.defaultBranchRef?.name && ['ADMIN','MAINTAIN','WRITE'].includes(r.viewerPermission),
     base:JSON.stringify([r.defaultBranchRef?.name,revision(r.defaultBranchRef)]),
@@ -171,6 +177,7 @@ const defaults: Adapters = {
   localName: localWorkstationName,
   repositoryActivity: repo => readRepositoryActivity(repo),
   issuePage: readRepositoryIssuePage,
+  mergedPage: readRepositoryMergedPage,
   sharedProgress: repo => readTeamProgress(repo,args=>command('gh',args)),
   origin: checkoutOrigin,
   observationOrigin: project=>observeOrigin(project),
@@ -381,8 +388,8 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     const activity=slot(async ()=>{
       if (!adapters.repositoryActivity) throw new Error('Repository activity is unavailable.')
       const value=await adapters.repositoryActivity(repo)
-      if (value.repository.toLowerCase()!==repo || value.issuePage && (value.issuePage.repositoryId!==identity.nodeId ||
-          value.issuePage.viewerId!==identity.account)) throw new Error('GitHub account or repository changed.')
+      if (value.repository.toLowerCase()!==repo || [value.issuePage,value.mergedPage].some(page=>page && (page.repositoryId!==identity.nodeId ||
+          page.viewerId!==identity.account))) throw new Error('GitHub account or repository changed.')
       return value
     },value=>value.partial || value.pulls.some(p=>!p.merged) ? minute : 5*minute)
     let activityVersion=0
@@ -964,9 +971,24 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         result.issuePage.viewerId!==input.viewerId) throw new Error('GitHub account or repository changed. Refresh the project.')
     return result
   }
+  async function readMergedPage(input:IssuePageRequest) {
+    if (!input || typeof input.repository!=='string' || !input.repository || !adapters.mergedPage)
+      throw new Error('Project merged PR page unavailable.')
+    const {result}=await withObservation(input.projectId,input.repository,async repo=>{
+      const page=await budget.run(()=>adapters.mergedPage!(input))
+      const {identity}=await bindObservation(repo,true)
+      if (identity.nodeId!==input.repositoryId || identity.account!==input.viewerId)
+        throw new Error('GitHub account or repository changed. Refresh the project.')
+      return page
+    })
+    if (result.repository!==input.repository || result.mergedPage.repositoryId!==input.repositoryId ||
+        result.mergedPage.viewerId!==input.viewerId) throw new Error('GitHub account or repository changed. Refresh the project.')
+    return result
+  }
+  orca.panels.handle('dashboard.mergedPage',readMergedPage)
   orca.panels.handle('dashboard.repositoryActivity',({projectId,refresh})=>readProjectActivity(projectId,undefined,refresh===true))
   orca.panels.handle('dashboard.issuePage',readIssuePage)
-  const openTasks=registerTasksNavigation(orca,target=>readProjectActivity(target.projectId,target.repository),readIssuePage)
+  const openTasks=registerTasksNavigation(orca,target=>readProjectActivity(target.projectId,target.repository),readIssuePage,readMergedPage)
   registerTimelineNavigation(orca,{
     async project(item) {
       const project=(await projects(orca)).find(p=>p.id===item.projectId)

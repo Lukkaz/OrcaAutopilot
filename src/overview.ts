@@ -206,6 +206,8 @@ function fillTimeline(row:OverviewProject, tasks:DashboardTask[], activity:Repos
   if (activity && activity.repository.toLowerCase()===row.repository) {
     const result:RepositoryActivity={repository:row.repository,observedAt:activity.observedAt,base:activity.base,
       partial:activity.partial,issues:[],pulls:[],closedIssues:[],closedPulls:[],
+      ...(activity.mergedPullTotal!==undefined && {mergedPullTotal:activity.mergedPullTotal}),
+      ...(activity.openPullTotal!==undefined && {openPullTotal:activity.openPullTotal}),
       ...(activity.mergeQueueDepth!==undefined && {mergeQueueDepth:activity.mergeQueueDepth}),
       ...(activity.openIssueTotal!==undefined && {openIssueTotal:activity.openIssueTotal})}
     if (size(result)+32<=budget) {

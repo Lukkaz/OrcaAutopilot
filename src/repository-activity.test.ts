@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer'
 import { assert, test } from 'orca/testing'
-import { readRepositoryActivity, readRepositoryIssuePage } from './repository-activity'
+import { readRepositoryActivity, readRepositoryMergedPage, readRepositoryIssuePage } from './repository-activity'
 
 const head = 'a'.repeat(40)
 const page = (nodes: unknown[], hasNextPage = false) => ({nodes, pageInfo: {hasNextPage}})
@@ -57,7 +57,8 @@ test('uses one host-pinned read with independent PR feeds and literal observatio
   assert.equal(activity.partial, false)
   assert.equal(activity.base, 'main')
   assert.deepEqual(activity.issues, [{updatedAt:Date.parse(updatedAt), number: 7, title: issue.title, assignees: ['alice'], labels: ['ai:ready'], url: 'https://github.com/team/repo/issues/7'}])
-  assert.equal(activity.pulls.length, 2)
+  assert.equal(activity.pulls.length, 3)
+  assert.equal(activity.pulls[2].number,14)
   assert.deepEqual(activity.pulls[0], {updatedAt:Date.parse(updatedAt), number: 12, title: pull.title, author: 'bob', head, base: 'release', draft: true, merged: false,
     review: 'REVIEW_REQUIRED', checks: 'SUCCESS', issues: [7], url: 'https://github.com/team/repo/pull/12', overlaps: [], pathsPartial: false})
   assert.equal(activity.pulls[1].merged, true)
@@ -439,4 +440,58 @@ test('default-branch merge queue depth is independent of capped history and opti
   }
   const denied=await readQueue({mergeQueue:null,closedIssues:page([])},[{path:['repository','mergeQueue']}])
   assert.equal(denied.partial,false)
+})
+
+test('merged PR totals are independent of incomplete sibling feeds and historical rows load on demand',async()=>{
+  const requests:string[]=[]
+  const rows=Array.from({length:47},(_,i)=>({...pull,number:200-i,mergedAt:'2001-01-01T00:00:00Z'}))
+  const server=async(args:string[])=>{
+    const after=args.find(arg=>arg.startsWith('after='))?.slice(6)
+    const start=after ? Number(after.slice(2)) : 0
+    requests.push(after ?? 'first')
+    if (after) assert.ok(!args[5].includes('subIssuesSummary'))
+    const chunk=rows.slice(start,start+20)
+    const merged={...page(chunk,start+chunk.length<rows.length),totalCount:47,edges:chunk.map((_,i)=>({cursor:'at'+(start+i+1)}))}
+    return JSON.stringify({data:{viewer:{id:'V1'},repository:{...repo,id:'R1',merged,open:{...page([pull],true),totalCount:81},closedIssues:null}},
+      errors:after ? [] : [{path:['repository','closedIssues']}]})
+  }
+  const activity=await readRepositoryActivity('team/repo',server)
+  assert.deepEqual(requests,['first'])
+  assert.equal(activity.openPullTotal,81)
+  assert.equal(activity.mergedPullTotal,47)
+  assert.equal(activity.partial,true)
+  let info=activity.mergedPage!
+  const observed=activity.pulls.filter(pr=>pr.merged).map(pr=>pr.number)
+  while (info.after && requests.length<4) {
+    const result=await readRepositoryMergedPage({projectId:'p',repository:'team/repo',...info,after:info.after},server)
+    observed.push(...result.pulls.map(pr=>pr.number))
+    info=result.mergedPage
+  }
+  assert.deepEqual(requests,['first','at20','at40'])
+  assert.equal(info.after,null)
+  assert.deepEqual(observed,rows.map(pr=>pr.number))
+})
+
+test('unverifiable native totals and merged cursors stay unknown while valid zero survives unrelated errors',async()=>{
+  const request={projectId:'p',repository:'team/repo',repositoryId:'R1',viewerId:'V1',after:'old'}
+  const list={...page([]),totalCount:0,edges:[]}
+  const server=(merged:unknown,errors:unknown[]=[],viewer='V1')=>async()=>JSON.stringify({
+    data:{viewer:{id:viewer},repository:{...repo,id:'R1',open:list,merged}},errors})
+  const zero=await readRepositoryActivity('team/repo',server(list,[{path:['repository','mergeQueue']}]))
+  assert.equal(zero.openPullTotal,0)
+  assert.equal(zero.mergedPullTotal,0)
+  assert.equal(zero.mergedPage?.after,null)
+  for (const candidate of [{...list,totalCount:-1},{...list,totalCount:null},{...list,pageInfo:{hasNextPage:true}}]) {
+    assert.equal((await readRepositoryActivity('team/repo',server(candidate))).mergedPullTotal,undefined)
+  }
+  for (const errors of [[{path:['repository','merged','totalCount']}],[{}]]) {
+    const invalid=await readRepositoryActivity('team/repo',server(list,errors))
+    assert.equal(invalid.mergedPullTotal,undefined)
+    assert.equal(invalid.mergedPage,undefined)
+  }
+  await assert.rejects(readRepositoryMergedPage(request,server(list,[],'new-viewer')),/changed/)
+  await assert.rejects(readRepositoryMergedPage({...request,repositoryId:'new-repo'},server(list)),/changed/)
+  for (const bad of [{...list,edges:null}, {...page([{...pull,mergedAt:updatedAt}],true),totalCount:8,edges:[{cursor:'old'}]}]) {
+    await assert.rejects(readRepositoryMergedPage(request,server(bad)),/verify the next/)
+  }
 })

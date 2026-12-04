@@ -51,6 +51,10 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
         return {repository:repo,base:'main',observedAt:Date.now(),partial:false,issues:[],pulls:[]}
       },
       presenceIdentity:async repo=>({account:'viewer-node',nodeId:'node-'+repo,visibility:'PRIVATE',writable:true}),
+      mergedPage:async input=>{
+        if (redirectDuringRead) origin='wrong/checkout'
+        return {repository:input.repository,mergedPage:{total:39,after:null,viewerId:'viewer-node',repositoryId:'node-'+input.repository},pulls:[]}
+      },
       issuePage:async input=>{
         if (redirectDuringRead) origin='wrong/checkout'
         return {repository:input.repository,issuePage:{total:94,after:null,viewerId:'V1',repositoryId:'R1'},issues:[]}
@@ -140,7 +144,12 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
     await assert.rejects(worker.request('dashboard.issuePage',{...requestedPage,projectId:'other'}),/visible local Git project/)
     await assert.rejects(worker.request('dashboard.issuePage',{...requestedPage,repository:'wrong/repo'}),/origin changed/)
     await assert.rejects(worker.request('dashboard.issuePage',{...requestedPage,viewerId:'prior-viewer'}),/account or repository changed/)
+    const mergedRequest={...requestedPage,viewerId:'viewer-node',repositoryId:'node-'+requestedPage.repository}
+    assert.equal((await worker.request('dashboard.mergedPage',mergedRequest)).mergedPage.total,39)
+    await assert.rejects(worker.request('dashboard.mergedPage',{...mergedRequest,viewerId:'former'}),/account or repository changed/)
     redirectDuringRead=true
+    await assert.rejects(worker.request('dashboard.mergedPage',mergedRequest),/origin changed/)
+    origin='example/repo'
     await assert.rejects(worker.request('dashboard.issuePage',requestedPage),/origin changed/)
     origin='example/repo'
     redirectDuringRead=false

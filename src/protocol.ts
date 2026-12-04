@@ -161,6 +161,7 @@ declare module 'orca' {
     'timeline.openTask': { input: {item:import('./timeline-item').TimelineItem;page:number}; output:{opened:'item'|'module'} }
     'dashboard.takeTasksReturn': { output: import('./tasks-navigation').TasksReturnResult | null }
     'dashboard.repositoryActivity': { input: {projectId:string; refresh?:boolean}; output: RepositoryActivity }
+    'dashboard.mergedPage': {input:import('./repository-activity').IssuePageRequest; output:import('./repository-activity').MergedPageResult}
     'dashboard.issuePage': {input:import('./repository-activity').IssuePageRequest; output:import('./repository-activity').IssuePageResult}
     'dashboard.overview': { input:{projectId?:string; refresh?:boolean}|undefined; output: Overview }
     'dashboard.workspaceProject': { input:{workspaceId?:string}; output:string|null }

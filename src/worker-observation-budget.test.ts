@@ -15,7 +15,7 @@ const empty={nodes:[],pageInfo:{hasNextPage:false}}
 async function desktop(viewer:string) {
   const requests:string[]=[]
   let account=viewer,denied=false,limited=false
-  let stationHead:string|null=null,openPull=false,checkState='PENDING'
+  let stationHead:string|null=null,mergedPull=false,openPull=false,checkState='PENDING'
   let hold:Promise<void>|undefined
   let started:(()=>void)|undefined
   const gh=async (args:string[])=>{
@@ -33,7 +33,8 @@ async function desktop(viewer:string) {
     if (api==='user') return JSON.stringify({login:account})
     if (query) {
       const repository={id,nameWithOwner:repo,visibility:'PRIVATE',isArchived:false,viewerPermission:'WRITE',defaultBranchRef:{name:'main',target:{oid:sha}},
-        updatedAt:'2026-12-01T00:00:00Z',issues:{totalCount:0,nodes:[]},pullRequests:{totalCount:Number(openPull),nodes:[]},
+        updatedAt:'2026-12-01T00:00:00Z',issues:{totalCount:0,nodes:[]},pullRequests:{totalCount:Number(openPull || mergedPull),nodes:[]},
+        open:{totalCount:Number(openPull)},merged:{totalCount:Number(mergedPull),nodes:mergedPull?[{number:12,mergedAt:'2026-12-01T00:00:00Z'}]:[]},
         coordination:null,stations:stationHead ? {target:{oid:stationHead}} : null,ref:null}
       if (query.includes('query RepositoryActivity')) {
         const viewerId=account
@@ -46,7 +47,8 @@ async function desktop(viewer:string) {
           files:empty,closingIssuesReferences:empty,commits:{nodes:[{commit:{oid:sha,statusCheckRollup:{state:checkState,
             contexts:{...empty,totalCount:1,nodes:[{__typename:'StatusContext',state:checkState}]}}}}]}}
         return JSON.stringify({data:{viewer:{id:viewerId},repository:{...repository,
-          issues:{...empty,totalCount:0,edges:[]},closedIssues:empty,closedPulls:empty,open:{...empty,nodes:openPull ? [pull] : []},merged:empty}}})
+          issues:{...empty,totalCount:0,edges:[]},closedIssues:empty,closedPulls:empty,open:{...empty,totalCount:Number(openPull),nodes:openPull ? [pull] : []},
+          merged:{...empty,totalCount:Number(mergedPull),edges:mergedPull?[{cursor:'m12'}]:[],nodes:mergedPull?[{...pull,mergedAt:'2026-12-01T00:00:00Z'}]:[]}}}})
       }
       if (query.includes('node(id:$repo)')) return JSON.stringify({data:{viewer:{id:account},node:{id:args.find(a=>a.startsWith('repo='))!.slice(5),defaultBranchRef:{name:'main'},ref:null}}})
       return JSON.stringify({data:{viewer:{id:account},repository}})
@@ -90,7 +92,7 @@ async function desktop(viewer:string) {
   })},deactivate:()=>runtime.close()},{host})
   return {worker,runtime,requests,account:(id:string)=>{account=id},deny:(value:boolean)=>{denied=value},
     presenceHead:(value:string|null)=>{stationHead=value},activity:(state:string)=>{openPull=true;checkState=state},
-    limit:(value:boolean)=>{limited=value},hold:(value:Promise<void>,onStart:()=>void)=>{hold=value;started=onStart}}
+    merge:()=>{openPull=false;mergedPull=true},limit:(value:boolean)=>{limited=value},hold:(value:Promise<void>,onStart:()=>void)=>{hold=value;started=onStart}}
 }
 
 test('eight managed projects share passive source reads within each developer worker',async()=>{
@@ -207,4 +209,18 @@ test('a caught gh throttle honors the advertised reset without affecting an acti
     now++
     assert.equal(await budget.run(async()=>true),true)
   } finally {Date.now=clock}
+})
+
+test('an open PR merging invalidates the first window with identical all-PR count and latest update',async()=>{
+  const m=await desktop('developer')
+  const read=()=>m.worker.request('dashboard.repositoryActivity',{projectId:'p0'})
+  try {
+    m.activity('SUCCESS')
+    const first=await read()
+    assert.deepEqual([first.openPullTotal,first.mergedPullTotal],[1,0])
+    m.merge()
+    const next=await read()
+    assert.deepEqual([next.openPullTotal,next.mergedPullTotal,next.pulls[0].merged],[0,1,true])
+    assert.equal(m.requests.filter(s=>s==='activity:team/p0').length,2)
+  } finally { await m.worker.deactivate() }
 })
