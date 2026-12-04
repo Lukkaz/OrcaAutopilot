@@ -27,6 +27,8 @@ On Windows with Orca 1.4.287, the SDK-mounted compactTeam fixture based on `9abd
 
 On the same Windows checkout, calling `readRepositoryActivity('Lukkaz/OrcaAutopilot')` through Node and the signed-in GitHub CLI returned two open issues, twelve completed parents and zero eligible forecasts. The GraphQL response was complete. The read used the existing bounded repository request.
 
+On Windows with Orca 1.4.287, a mounted check of both views at `f673137` combined live repository activity with recorded native worktree inventory from a studio project. Three agents lacked native issue links and resolved via the head branches of their PRs. One displayed 1% remaining and **ETA 6 min left**, one displayed its pending checks with insufficient comparable history, and one displayed its dependency on another open branch. A subsequent native inventory contained two of the three agents. Both views traversed three branch pages in both directions, with the expected disabled buttons at the ends.
+
 ## 0.1.18 project activity and issue browsing
 
 On December 4, 2026, an authenticated read of the affected repository returned 94 open issues. The 0.1.17 project tab displayed the size of its first 40-item response. On Windows with Orca 1.4.287, an SDK-mounted project tab used live GitHub responses and traversed all 19 pages. Its 94 distinct issue numbers matched an independent `gh issue list --state open --limit 500 --json number` read. The three responses held 40, 40 and 14 issues, and the last page disabled **Next items**.
