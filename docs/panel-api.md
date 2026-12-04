@@ -1,12 +1,16 @@
 # Panel API
 
-The default All view combines `dashboard.inventory` with `dashboard.overview`. Inventory provides native sessions visible to Orca. Overview reads each connected repository's local journal, validated ready issues, shared task claims, workstation reports and claimed pull requests. It verifies the checkout origin before reading the repository. Rows show observed or partial data and expose links and project navigation. Task mutations still require a project-scoped request.
+The **All** view combines `dashboard.inventory` with `dashboard.overview`. Inventory provides native sessions visible to Orca. Overview reads each connected repository's local journal, validated ready issues, shared task claims, workstation reports and claimed pull requests. It verifies the checkout origin before reading the repository. Rows show observed or partial data and expose links and project navigation. Task mutations still require a project-scoped request.
 
 For an active task, the owner can commit a bounded stage report under `progress/<issue>.json` alongside a claim renewal. Readers match its issue, execution, generation and heartbeat. A PR observation binds its number and source branch to the claim, and its checks to the current head SHA. The overview treats these reports as display evidence. The scheduler verifies its own gates before any action.
 
 The panel calls `dashboard.get` without an argument for read-only discovery. Every field in `DashboardSnapshot` in `src/protocol.ts` is required unless marked optional. Empty collections represent no observed entries. Record unavailable discovery and its cause in readiness.
 
-`dashboard.inventory` lists Orca project IDs and names across Git repositories, folders and hosts. It joins workspaces by project ID and counts native agents reported as working or waiting (including blocked). A missing count is null. The panel opens in All and receives fresh results via `dashboard.inventoryChanged`. Inventory selection works while a coordinator runs. Scheduling and task actions belong to the selected coordinator's project.
+`dashboard.inventory` lists Orca project IDs and names across Git repositories, folders and hosts. It joins workspaces by project ID and counts native agents reported as working or waiting (including blocked). A missing count is null. The panel receives fresh results via `dashboard.inventoryChanged`.
+
+On opening the panel and on `workspace.changed`, the picker uses `dashboard.workspaceProject` to resolve the focused workspace to its exact project ID. A standalone folder with no project opens **All**. A manual choice survives updates within the same active project. Returning from Orca Tasks can restore the previously expanded row. Following workspace focus preserves the running coordinator and its repository.
+
+Each project pipeline renders **Open PRs**, **Issues** and **Merged** as three native tabs. Each tab stays selectable with zero matching rows. Counts describe observed items, and the panel omits them while repository data is unavailable. The **All** view keeps its single chronological timeline.
 
 Activity is read-only. Each native operator command opens a single-purpose form for the current project selection. The panel subscribes to `operator.open` before sending `operator.selection` with its binding and exact project ID, GitHub name and node ID. Clearing or replacing a selection invalidates outstanding confirmations. The CLI reveals the local Autopilot panel. The worker posts a token to the previously bound caller instance and waits for `operator.accept` from the visible form. A fresh panel prompts the operator to select the repository and invoke the command again.
 

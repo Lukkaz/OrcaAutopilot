@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.14
+
+- The project picker follows the active Orca workspace. A manual choice, including **All**, stays in place while you work in the same project.
+- Project pipelines always show **Open PRs**, **Issues** and **Merged**. Browsing a page or expanding a row keeps the current tab selected as new work arrives. A failed GitHub category read displays an unavailable state.
+- Workspace switches update the target of project commands. Returning from Orca Tasks rechecks the active workspace before restoring the previous row.
+
 ## 0.1.13
 
 - Expand an item in **All → Live task pipeline** to open its linked agent, view it on GitHub or open it in Orca Tasks. The agent button is available when Orca can verify the local session. On Windows with Orca 1.4.287, the Tasks button can open the exact issue or PR and return to the expanded timeline row.

@@ -1,10 +1,11 @@
 import { StopInterlock, stopScope } from './interlock'
-import { registerTasksNavigation } from './tasks-navigation'
+import { registerTasksNavigation } from './worker-tasks-navigation'
 import { registerTimelineNavigation } from './timeline-navigation'
 import { readTeamProgress } from './team-progress'
 import { observedTasks, readOverview, teamSources, type TeamProgress } from './overview'
 import { inspectStudio } from './studio'
-import { readProjectInventory, type ProjectInventory } from './project-inventory'
+import type { ProjectInventory } from './protocol'
+import { readProjectInventory, readWorkspaceProject } from './project-inventory'
 import { readRepositoryActivity, type RepositoryActivity } from './repository-activity'
 import { currentNames, presenceInterval, syncPresence } from './presence'
 import { createHash, randomUUID } from 'node:crypto'
@@ -712,6 +713,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     readingInventory ??= readProjectInventory(orca,localName).finally(() => { readingInventory = undefined })
     return readingInventory
   }
+  orca.panels.handle('dashboard.workspaceProject',({workspaceId})=>readWorkspaceProject(orca,workspaceId))
   orca.panels.handle('dashboard.inventory', () => {
     inventoryRequested = true
     return inventory()

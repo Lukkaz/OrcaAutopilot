@@ -51,6 +51,90 @@ function ordinary(repository='studio/tools'):RepositoryActivity {
       {number:24,title:'Backlog',url:'',assignees:[],labels:['ready']}]}
 }
 
+test('project picker follows native focus, preserves manual All within the project and leaves its running coordinator in place',async()=>{
+  const requests:string[]=[]
+  let current='one'
+  const other={...local,id:'two',name:'Other'}
+  const view=await mount(panel,{host:mockHost({requests:{
+    'dashboard.inventory':()=>({projects:[local,other,{...other,id:'private',hidden:true}],partial:false}),
+    'dashboard.get':()=>({...fresh,status:'Running',controls:['emergencyStop']}),
+    'dashboard.overview':()=>({projects:[],observedAt:1,partial:false}),
+    'dashboard.workspaceProject':({workspaceId})=>{requests.push(workspaceId ?? 'current');return current},
+    'dashboard.repositoryActivity':({projectId})=>ordinary('studio/'+projectId)
+  }})})
+  const focus=(workspaceId?:string,branch='main')=>view.emit('workspace.changed',{context:{workspaceId,branch,displayName:'shared name',terminals:[]}})
+  assert.equal(view.valueOf(projectSelect),'project:one')
+  await focus('wa')
+  await view.select(projectSelect,'all')
+  await focus('wa','renamed')
+  await focus('another-worktree-of-one')
+  assert.equal(view.valueOf(projectSelect),'all')
+  assert.deepEqual(requests,['current','wa','another-worktree-of-one'])
+  current='two'
+  await focus('wb')
+  assert.equal(view.valueOf(projectSelect),'project:two')
+  assert.ok(view.find({type:'Button',text:'Emergency stop · Example'}))
+  assert.equal(view.host.callsOf('plugin.request').some(call=>(call as {name:string}).name==='dashboard.action'),false)
+  current='private'
+  await focus()
+  assert.equal(view.valueOf(projectSelect),'all')
+  current='two'
+  await focus()
+  assert.equal(view.valueOf(projectSelect),'project:two')
+  await view.emit('workspace.changed',{context:null})
+  assert.equal(view.valueOf(projectSelect),'all')
+  await view.unmount()
+})
+
+test('an unavailable workspace lookup preserves manual browsing through inventory retry',async()=>{
+  let available=true
+  const projects=[local,{...local,id:'two',name:'Other'}]
+  const view=await mount(panel,{host:mockHost({requests:{
+    'dashboard.inventory':()=>({projects,partial:false}),
+    'dashboard.get':()=>({...fresh,status:'Running'}),
+    'dashboard.overview':()=>({projects:[],observedAt:1,partial:false}),
+    'dashboard.workspaceProject':()=>{if (!available) throw new Error('Disconnected'); return 'one'},
+    'dashboard.repositoryActivity':({projectId})=>ordinary('studio/'+projectId)
+  }})})
+  await view.select(projectSelect,'project:two')
+  available=false
+  await view.emit('workspace.changed',{context:{branch:'main',displayName:'Studio',terminals:[]}})
+  assert.equal(view.valueOf(projectSelect),'project:two')
+  available=true
+  await view.post('dashboard.inventoryChanged',{projects,partial:false})
+  assert.equal(view.valueOf(projectSelect),'project:two')
+  await view.unmount()
+})
+
+test('manual selection supersedes a pending native lookup and an out-of-order lookup cannot switch back',async()=>{
+  const deferred=new Map<string,(id:string)=>void>()
+  const projects=[local,{...local,id:'two',name:'Other'}]
+  const view=await mount(panel,{host:mockHost({requests:{
+    'dashboard.inventory':()=>({projects,partial:false}),
+    'dashboard.get':()=>({...fresh,status:'Running'}),
+    'dashboard.overview':()=>({projects:[],observedAt:1,partial:false}),
+    'dashboard.workspaceProject':({workspaceId})=>!workspaceId ? 'one' : workspaceId==='fast' ? 'two' :
+      new Promise<string>(resolve=>deferred.set(workspaceId,resolve)),
+    'dashboard.repositoryActivity':({projectId})=>ordinary('studio/'+projectId)
+  }})})
+  const focus=(id:string)=>view.emit('workspace.changed',{context:{workspaceId:id,branch:'main',displayName:'Studio',terminals:[]}})
+  const slow=focus('slow')
+  await new Promise(resolve=>setTimeout(resolve,0))
+  const fast=focus('fast')
+  await new Promise(resolve=>setTimeout(resolve,0))
+  deferred.get('slow')!('one')
+  await Promise.all([slow,fast])
+  assert.equal(view.valueOf(projectSelect),'project:two')
+  const later=focus('later')
+  await new Promise(resolve=>setTimeout(resolve,0))
+  const manual=view.select(projectSelect,'all')
+  await new Promise(resolve=>setTimeout(resolve,0))
+  deferred.get('later')!('one')
+  await Promise.all([later,manual])
+  assert.equal(view.valueOf(projectSelect),'all')
+  await view.unmount()
+})
+
 test('All exposes the unified pipeline directly and project selection opens item actions and counts',async()=>{
   const activity=ordinary()
   activity.pulls[0].baseStatus='conflict'
@@ -109,8 +193,8 @@ test('a tracked issue owns its linked pull and partial metrics stay lower bounds
   assert.equal(view.find({type:'Link',text:'GitHub'})?.props.href,'https://github.com/studio/tools')
   assert.equal(view.find({type:'Link',text:'PR #144'}),null)
   assert.ok(view.find({type:'Grid',text:/Queued\s*—\s*Active\s*2\+\s*Review\s*—/}))
-  await view.toggle({type:'Collapsible',label:'Other GitHub activity'})
-  assert.deepEqual(view.findAll({type:'Tab'}).map(option=>option.props.value),['issues'])
+  assert.deepEqual(view.findAll({type:'Tab'}).map(option=>option.label),['Open PRs 1','Issues 3','Merged 0'])
+  assert.ok(view.find({type:'ListItem',text:/^#144 Restore Windows cache/}))
   assert.equal(view.find({text:'Partial repository activity'}),null)
   await view.unmount()
 })
@@ -250,7 +334,6 @@ test('a newer overview identity failure hides stale coordinator titles and repos
   }})})
   assert.ok(view.find({text:'Private task'}))
   await chooseProject(view,'Example')
-  await view.toggle({type:'Collapsible',label:'Other GitHub activity'})
   assert.ok(view.find({text:/Restore Windows cache/}))
   project={projectId:local.id,repository:'',tasks:[],stations:[],claims:[],sources:{tasks:'unavailable',claims:'unavailable',stations:'unavailable'}}
   await view.press({label:'Refresh'})
@@ -358,7 +441,6 @@ test('live scans keep expanded PR details while progress, ownership and expirati
     }})})
     await chooseProject(view,'Example')
     await view.press({label:'Inspect #8'})
-    await view.toggle({type:'Collapsible',label:'Other GitHub activity'})
     await view.select(workFilter,'open')
     await view.press({type:'ListItem',text:/^#144 Restore Windows cache/})
     const evidence={type:'Button' as const,text:'View on GitHub'}

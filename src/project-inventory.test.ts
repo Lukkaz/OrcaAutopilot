@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { readProjectInventory } from './project-inventory'
+import { readProjectInventory, readWorkspaceProject } from './project-inventory'
 
 function mock(call: (method: string, input?: {workspaceId: string}) => Promise<unknown>) {
   return {host: {call}} as unknown as OrcaWorkerApi
@@ -12,6 +12,32 @@ const projects = Array.from({length: 75}, (_, i) => ({
 const workspaces = Array.from({length: 76}, (_, i) => ({
   id: 'w' + i, projectId: 'p' + Math.min(i,74), project: 'Studio', path: '/private/worktree'
 }))
+
+test('focused workspace resolves its native project ID independently of labels and host',async()=>{
+  let focus:string|null='legacy focused id'
+  const calls:string[]=[]
+  const host=mock(async method=>{
+    calls.push(method)
+    if (method==='workspace.readContext') return focus && {workspaceId:focus}
+    return {workspaces:[{id:focus,projectId:'remote',project:'Studio'},{id:'other',projectId:'local',project:'Studio'},
+      {id:'standalone',projectId:null},{id:'duplicate',projectId:'x'},{id:'duplicate',projectId:'y'}]}
+  })
+  assert.equal(await readWorkspaceProject(host,'other'),'local')
+  assert.deepEqual(calls,['workspace.list'])
+  assert.equal(await readWorkspaceProject(host),'remote')
+  for (const id of ['standalone','duplicate','removed']) assert.equal(await readWorkspaceProject(host,id),null)
+  focus=null
+  assert.equal(await readWorkspaceProject(host),null)
+})
+
+test('a focused workspace missing from a truncated list is retried',async()=>{
+  let truncated=true
+  const host=mock(async()=>({truncated,workspaces:truncated ? [] : [{id:'active',projectId:'studio'}]}))
+  await assert.rejects(()=>readWorkspaceProject(host,'active'),/incomplete/)
+  truncated=false
+  assert.equal(await readWorkspaceProject(host,'active'),'studio')
+  assert.equal(await readWorkspaceProject(host,'removed'),null)
+})
 
 test('counts all native agents by exact project across folders, hosts and hidden projects', async () => {
   let active = 0

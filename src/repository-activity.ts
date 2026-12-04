@@ -8,6 +8,7 @@ export type RepositoryActivity = {
   base: string
   observedAt: number
   partial: boolean
+  unavailableGroups?: ('issues'|'open'|'merged')[]
   closedIssues?: RepositoryActivity['issues']
   closedPulls?: RepositoryActivity['pulls']
   issues: {updatedAt?: number; number: number; title: string; url: string; assignees: string[]; labels: string[]}[]
@@ -120,6 +121,9 @@ export async function readRepositoryActivity(repository: string, gh: GhRunner = 
   const base = repo.defaultBranchRef?.name
   const result: RepositoryActivity = {repository, base: branch(base) ? base : '', observedAt: Date.now(),
     partial: responsePartial || !branch(base), issues: [], pulls: []}
+  for (const group of ['issues','open','merged'] as const) {
+    if (!Array.isArray(record(repo[group]).nodes)) (result.unavailableGroups ??= []).push(group)
+  }
 
   function summarizeChecks(node: Node) {
     const commits = record(node.commits).nodes

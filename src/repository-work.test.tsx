@@ -15,12 +15,86 @@ function activity(repository:string):RepositoryActivity {
     issues:[{number:9,title:'Windows cache layout',url:'',labels:['working','infrastructure'],assignees:['mira','jules']}]}
 }
 
+test('a merges-only project keeps three selectable tabs and preserves an empty selection on refresh',async()=>{
+  const app=activity('team/app')
+  app.issues=[]
+  app.pulls=Array.from({length:12},(_,i)=>({...pull,number:i+1,merged:true}))
+  const view=await mount(()=>repositoryWork(collectRepositoryWork([{activity:app,tasks:[]}])))
+  assert.deepEqual(view.findAll({type:'Tab'}).map(t=>t.label),['Open PRs 0','Issues 0','Merged 12'])
+  assert.equal(view.valueOf(filter),'merged')
+  await view.select(filter,'open')
+  assert.ok(view.find({text:'No open pull requests to show.'}))
+  await view.select(filter,'issues')
+  app.pulls.pop()
+  await view.rerender()
+  assert.equal(view.valueOf(filter),'issues')
+  assert.ok(view.find({text:'No open issues to show.'}))
+  app.pulls=[]
+  await view.rerender()
+  await view.select(filter,'merged')
+  assert.ok(view.find({text:'No merged pull requests to show.'}))
+  assert.deepEqual(view.findAll({type:'Tab'}).map(t=>t.label),['Open PRs 0','Issues 0','Merged 0'])
+  assert.equal(view.find({text:'Next items'}),null)
+  await view.unmount()
+})
+
+test('all three tabs remain available while loading or unavailable without implying zero results',async()=>{
+  let work=collectRepositoryWork([],undefined,true)
+  const view=await mount(()=>repositoryWork(work))
+  assert.deepEqual(view.findAll({type:'Tab'}).map(t=>t.label),['Open PRs','Issues','Merged'])
+  await view.select(filter,'issues')
+  assert.ok(view.find({text:'Reading repository work…'}))
+  work=collectRepositoryWork([],'Repository read failed.')
+  await view.rerender()
+  assert.equal(view.valueOf(filter),'issues')
+  assert.ok(view.find({text:'Repository read failed.'}))
+  assert.equal(view.find({text:'No open issues to show.'}),null)
+  await view.unmount()
+})
+
+test('refresh keeps the inspected merge or merge page when the first open PR arrives',async()=>{
+  for (const action of ['expand','page']) {
+    const app=activity('team/app')
+    app.issues=[]
+    app.pulls=Array.from({length:8},(_,i)=>({...pull,number:i+1,merged:true}))
+    const view=await mount(()=>repositoryWork(collectRepositoryWork([{activity:app,tasks:[]}])))
+    assert.equal(view.valueOf(filter),'merged')
+    const item={type:'ListItem' as const,text:/^#3 /}
+    if (action==='expand') await view.press(item)
+    else await view.press({text:'Next items'})
+    app.pulls.push({...pull,number:9,merged:false})
+    await view.rerender()
+    assert.equal(view.valueOf(filter),'merged')
+    if (action==='expand') {
+      assert.ok(view.find(item)?.props.current)
+      assert.ok(view.find({type:'Button',text:'Open Orca Tasks'}))
+    } else assert.ok(view.find({text:'Merged, results 6 to 8 of 8'}))
+    await view.unmount()
+  }
+})
+
+test('an unavailable issues feed keeps its tab selectable while PR feeds stay usable',async()=>{
+  const app=activity('team/app')
+  app.issues=[]
+  app.unavailableGroups=['issues']
+  const view=await mount(()=>repositoryWork(collectRepositoryWork([{activity:app,tasks:[]}])))
+  assert.deepEqual(view.findAll({type:'Tab'}).map(t=>t.label),['Open PRs 1','Issues','Merged 1'])
+  await view.select(filter,'issues')
+  assert.ok(view.find({text:'Open issues unavailable.'}))
+  assert.equal(view.find({text:'No open issues to show.'}),null)
+  await view.select(filter,'merged')
+  assert.ok(view.find({type:'ListItem',text:/^#3 Fix startup/}))
+  await view.select(filter,'open')
+  assert.ok(view.find({type:'ListItem',text:/^#14 /}))
+  await view.unmount()
+})
+
 test('all three disclosures show only two adjacent buttons and open the matching item on GitHub',async()=>{
   const app=activity('team/app'), docs=activity('team/docs')
   let opened=0
   const host=mockHost({results:{'shell.openExternal':{opened:true}},
     requests:{'dashboard.openTasks':()=>{opened++; return {ran:true as const}}}})
-  const view=await mount(()=>repositoryWork(collectRepositoryWork([app,docs].map(activity=>({activity,tasks:[]}))),false)!,{host})
+  const view=await mount(()=>repositoryWork(collectRepositoryWork([app,docs].map(activity=>({activity,tasks:[]})))),{host})
   assert.deepEqual(view.findAll({type:'Tab'}).map(tab=>tab.label),['Open PRs 2','Issues 2','Merged 2'])
   const strip=view.findAll({type:'Row'}).find(row=>row.props.justify==='center')
   assert.ok(strip)
@@ -95,7 +169,7 @@ test('a new head, repository or page closes the old item actions',async()=>{
   const app=activity('team/app')
   app.pulls=Array.from({length:6},(_,i)=>({...pull,number:14+i}))
   const host=mockHost({results:{'shell.openExternal':{opened:true}}})
-  const view=await mount(()=>repositoryWork(collectRepositoryWork([{activity:app,tasks:[]}]),false)!,{host})
+  const view=await mount(()=>repositoryWork(collectRepositoryWork([{activity:app,tasks:[]}])),{host})
   const action={type:'Button' as const,text:'View on GitHub'}
   assert.equal(view.find({type:'RelativeTime'}),null)
   assert.equal(view.find({text:'team/app · main'}),null)
@@ -128,7 +202,7 @@ test('all three tabs page through dated then undated results in fives',async()=>
   app.issues=stamps.map((updatedAt,i)=>({...app.issues[0],number:i+1,updatedAt}))
   app.pulls=stamps.flatMap((updatedAt,i)=>[
     {...pull,number:101+i,updatedAt},{...pull,number:201+i,merged:true,updatedAt}])
-  const view=await mount(()=>repositoryWork(collectRepositoryWork([{activity:app,tasks:[]}]),false)!)
+  const view=await mount(()=>repositoryWork(collectRepositoryWork([{activity:app,tasks:[]}])))
   for (const [tab,label,offset] of [['open','Open PRs',100],['issues','Issues',0],['merged','Merged',200]] as const) {
     await view.select(filter,tab)
     assert.ok(view.find({text:label+', results 1 to 5 of 7'}))
@@ -143,7 +217,7 @@ test('all three tabs page through dated then undated results in fives',async()=>
 
 test('an unavailable Tasks command can be retried and the GitHub button remains available',async()=>{
   const app=activity('team/app')
-  const view=await mount(()=>repositoryWork(collectRepositoryWork([{activity:app,tasks:[]}]),false)!,{
+  const view=await mount(()=>repositoryWork(collectRepositoryWork([{activity:app,tasks:[]}])),{
     host:mockHost({requests:{'dashboard.openTasks':()=>{throw new Error('Desktop unavailable')}}})})
   await view.select(filter,'issues')
   await view.press({type:'ListItem',text:/^#9 /})

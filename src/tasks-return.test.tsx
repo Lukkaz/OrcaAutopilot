@@ -79,6 +79,7 @@ test('returning from a closed timeline PR restores its expanded All row and reso
     merged:false,review:'',checks:'',issues:[]}]
   const target:TasksReturn={surface:'all',projectId:'p',repository:data.repository,group:'open',number:99,page:0}
   const view=await mount(panel,{host:mockHost({requests:{...requests(data),
+    'dashboard.workspaceProject':()=>'p',
     'dashboard.overview':()=>({observedAt:1,partial:false,projects:[{projectId:'p',repository:data.repository,repositoryActivity:data,
       observationOnly:true as const,stations:[],claims:[],tasks:[],sources:{tasks:'current' as const,stations:'current' as const,claims:'current' as const}}]}),
     'dashboard.takeTasksReturn':()=>({target,activity:data,expiresAt:Date.now()+60_000}),

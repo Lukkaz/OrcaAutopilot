@@ -8,9 +8,11 @@ Autopilot coordinates development from an authorized GitHub issue through implem
 
 ### Dashboard acceptance criteria
 
-The default **All** view has two sections. **Connected development team** shows only workstations with an agent actively working on an identified branch. Show the branch and project, then the agent's fresh estimate of remaining effort or **Estimating…** until a report arrives. **Live task pipeline** combines managed issues with GitHub work across visible local GitHub projects. Order rows by their latest actual item update, including consecutive rows from the same project. Put undated work after dated work. Joining an issue to its PR or seeing a second checkout must not duplicate the task.
+Open the sidebar on the project that owns the active Orca workspace. Show **All** when the workspace has no visible project. A developer can choose **All** or another project manually. Keep that choice through refreshes and activity in the same project, and resume following when the active project changes.
 
-Selecting a project opens its counts, contributors, review evidence, policies and authorized actions. Changing the view must preserve the running coordinator and access to its emergency stop.
+The **All** view has two sections. **Connected development team** shows only workstations with an agent actively working on an identified branch. Show the branch and project, then the agent's fresh estimate of remaining effort or **Estimating…** until a report arrives. **Live task pipeline** combines managed issues with GitHub work across visible local GitHub projects. Order rows by their latest actual item update, including consecutive rows from the same project. Put undated work after dated work. Joining an issue to its PR or seeing a second checkout must not duplicate the task.
+
+Selecting a project opens its counts, contributors, review evidence, policies and authorized actions. Its pipeline keeps **Open PRs**, **Issues** and **Merged** visible and selectable even when a category is empty. Changing the view must preserve the running coordinator and access to its emergency stop.
 
 Keep **All** first in the project picker and list the projects alphabetically. A developer can search by part of a name and confirm a match by pointer or keyboard. Editing the search must preserve the current view and coordinator.
 

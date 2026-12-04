@@ -1,5 +1,5 @@
 import {
-  atom, Badge, Box, Button, Card, Code, Collapsible, derived, env, Grid, Heading, IconButton, Image, Input, Textarea, Link, List, ListItem, plugin, read, Row, Select, Separator, set,
+  atom, Badge, Box, Button, Card, Code, Collapsible, derived, env, Grid, Heading, IconButton, Image, Input, Textarea, Link, List, ListItem, on, plugin, read, Row, Select, Separator, set,
   Spinner, Stack, Text, type PanelContext, type Tone
 } from 'orca'
 import type { Overview, OverviewProject, ProjectInventory, IssuePreview, TaskRepository, AutomationMode, DashboardAction, DashboardSnapshot, DashboardTask, OperatorConfirmation, OperatorIntent } from './protocol'
@@ -10,7 +10,7 @@ import { assignmentRoles } from './assignment-effort'
 import { projectActiveBranches, compactTeamRoster, type RosterStation } from './agent-roster'
 import { inspectTimelineAgent, resetTimelineActions, timelineList, timelineRows } from './all-timeline'
 import { contributors } from './contributors'
-import { collectRepositoryWork, hasExpandedRepositoryItem, linkedPulls, repositoryWork, resetRepositoryView, restoreRepositoryView, type RepositorySource, type RepositoryWork } from './repository-work'
+import { collectRepositoryWork, linkedPulls, repositoryWork, resetRepositoryView, restoreRepositoryView, type RepositorySource, type RepositoryWork } from './repository-work'
 import { matchesTasksReturn } from './tasks-navigation'
 
 type RepositoryRead = {projectId:string; activity?:RepositoryActivity; failure?:string; loading:boolean}
@@ -98,6 +98,8 @@ const overviewLoading = atom(false)
 let readingOverview = false
 let panelVersion = 0
 let returnVersion = 0
+let syncFocusedProject: (()=>void) | undefined
+let pendingProfile:string|null=null
 let lastOverviewRequest = 0
 const idleRefreshMs = 5 * 60_000
 function overviewRefreshDue(now:number) {
@@ -185,6 +187,7 @@ function inventoryUpdate(value: ProjectInventory) {
   if (read(inventoryError)) set(inventoryError,'')
   const after=value.projects.find(p=>p.id===selected)
   if (selected && eligibleRepository(before)!==eligibleRepository(after)) void refreshRepository(selected)
+  syncFocusedProject?.()
   reconcileOperatorSelection()
 }
 async function refreshInventory() {
@@ -431,6 +434,7 @@ function receive(next: DashboardSnapshot) {
     }
   }
   reconcileOperatorSelection()
+  void alignSelectedProfile()
 }
 
 function repositoryOrigin(data:DashboardSnapshot) {
@@ -452,10 +456,71 @@ async function request(action?: Extract<DashboardAction,{type:'emergencyStop'|'s
     const answer = action ? await plugin.request('dashboard.action', action) : await plugin.request('dashboard.get')
     if (version===panelVersion) receive(answer)
   } catch (cause) {
-    if (version===panelVersion) set(error, cause instanceof Error ? cause.message : String(cause))
+    if (version===panelVersion && (action?.type!=='selectRepository' || action.repositoryId===read(selectedProject)))
+      set(error, cause instanceof Error ? cause.message : String(cause))
   } finally {
-    if (action && version===panelVersion) set(pending, false)
+    if (action && version===panelVersion) {
+      set(pending, false)
+      void alignSelectedProfile()
+    }
   }
+}
+
+function followWorkspace(ctx:PanelContext, initialVersion:number) {
+  let sequence=0
+  let lastWorkspace:string|null|undefined
+  let focused:string|null|undefined
+  let shown:string|null|undefined
+  let retryLookup=false
+  let selectionAtRead=initialVersion
+  function sync() {
+    const directory=read(inventory)
+    if (ctx.signal.aborted || !directory || focused===undefined) return
+    const entry=directory.projects.find(p=>p.id===focused)
+    if (focused && !entry && directory.directoryPartial && shown===focused) return
+    const id=entry && !entry.hidden ? entry.id : null
+    if (shown===id) return
+    shown=id
+    if (selectionAtRead===returnVersion && read(selectedProject)!==id) {
+      displayProject(id)
+      void refreshRepository(id)
+      pendingProfile=id
+      void alignSelectedProfile()
+    }
+  }
+  async function observe(workspaceId:string|null|undefined) {
+    // Terminal changes also fire workspace.changed. An opaque ID can be
+    // reused here. An omitted ID needs a fresh lookup inside the worker.
+    if (workspaceId!==undefined && lastWorkspace===workspaceId) return
+    const switched=lastWorkspace!==undefined && workspaceId!==undefined && lastWorkspace!==workspaceId
+    lastWorkspace=workspaceId
+    retryLookup=false
+    const version=switched ? ++returnVersion : returnVersion
+    const ticket=++sequence
+    let project:string|null
+    try {
+      project=workspaceId===null ? null : await plugin.request('dashboard.workspaceProject',workspaceId ? {workspaceId} : {})
+    } catch {
+      if (ticket!==sequence || ctx.signal.aborted) return
+      lastWorkspace=undefined
+      retryLookup=true
+      return
+    }
+    if (ticket!==sequence || ctx.signal.aborted || focused===project) return
+    const first=focused===undefined && !switched
+    selectionAtRead=first ? initialVersion : version
+    if (!first && !switched && version===returnVersion) selectionAtRead=++returnVersion
+    focused=project
+    sync()
+    if (project && read(inventory) && !read(inventory)?.projects.some(p=>p.id===project)) void refreshInventory()
+  }
+  syncFocusedProject=()=>{
+    sync()
+    if (retryLookup) void observe(undefined)
+  }
+  ctx.subscriptions.push(on('workspace.changed',({context})=>{ void observe(context===null ? null : context.workspaceId) }))
+  // Some panel mounts attach to a host that already has a workspace open.
+  if (!sequence) void observe(undefined)
 }
 
 export function setup(ctx: PanelContext) {
@@ -473,6 +538,7 @@ export function setup(ctx: PanelContext) {
   set(busy,false)
   set(stopping,false)
   set(selectedProject,null)
+  pendingProfile=null
   repositoryVersion++
   repositoryStore.replace(null)
   resetRepositoryView()
@@ -492,22 +558,22 @@ export function setup(ctx: PanelContext) {
   void refreshOverview()
   const version=++returnVersion
   const directory=refreshInventory()
+  followWorkspace(ctx,version)
   void Promise.all([plugin.request('dashboard.takeTasksReturn'),directory]).then(([back])=>{
     if (!back || ctx.signal.aborted || version!==returnVersion || Date.now()>=back.expiresAt) return
     const {target,activity}=back
     if (!eligibleRepository(read(inventory)?.projects.find(p=>p.id===target.projectId)) ||
         !matchesTasksReturn(activity,target)) return
+    returnVersion++ // A restored item wins over the initial workspace observation.
     if (target.surface==='all') {
+      if (read(selectedProject)!==null) { displayProject(null); void refreshRepository(null) }
       const kind=target.group==='issues'?'issue':'pr'
       set(taskPage,target.page)
       set(expandedTask,target.repository.toLowerCase()+(kind==='issue'?'/issues/':'/pull/')+target.number)
       void inspectTimelineAgent({projectId:target.projectId,repository:target.repository,number:target.number,kind})
       return
     }
-    // Restore only the read-only view. selectProject can also switch the coordinator.
-    set(selectedProject,target.projectId)
-    set(drawer,null)
-    set(expandedTask,null)
+    displayProject(target.projectId)
     lastRepositoryRead=Date.now()
     repositoryVersion++
     repositoryStore.replace({projectId:target.projectId,activity,loading:false})
@@ -516,6 +582,8 @@ export function setup(ctx: PanelContext) {
   void request()
   return ()=>{
     if (operatorPanel!==ctx) return
+    syncFocusedProject=undefined
+    pendingProfile=null
     const prior=binding
     operatorPanel=null
     binding=null
@@ -729,15 +797,6 @@ function taskHeading(task:DashboardTask, key:string, inspectLabel:string, state:
     </Row>
   </Stack>
 }
-function otherRepositoryWork(work:RepositoryWork, hasTasks:boolean) {
-  const contents=repositoryWork(work,hasTasks,read(selectedProject))
-  if (!contents || !hasTasks || work.unavailable || work.loading) return contents
-  if (!work.open.length && !work.issues.length && !work.merged.length && !work.partial) return null
-  const conflicts=work.open.filter(({pr})=>pr.baseStatus==='conflict').length
-  const summary=[work.open.length ? work.open.length+' open PR'+(work.open.length===1?'':'s') : '',
-    conflicts ? conflicts+' merge conflict'+(conflicts===1?'':'s') : ''].filter(Boolean).join(' · ')
-  return <Collapsible title="Other GitHub activity" description={summary||undefined} defaultOpen={hasExpandedRepositoryItem()}>{contents}</Collapsible>
-}
 function projectPipelineHeading(work:RepositoryWork) {
   const repository=work.sources[0]?.activity.repository
   const safe=repository && /^[a-z0-9-]+\/[a-z0-9_.-]+$/i.test(repository) && !/\/\.{1,2}$/.test(repository)
@@ -755,7 +814,6 @@ function pipeline(data: DashboardSnapshot, pending: boolean, allTasks:DashboardT
     READY_TO_MERGE:'Ready to merge', CLEANUP_PENDING:'Cleanup pending'}
   return <Stack key="project-pipeline" gap="sm">
     {projectPipelineHeading(work)}
-    {!tasks.length && !work.sources.length && !work.loading && !work.unavailable && <Text muted>No tasks reported for this project.</Text>}
     {tasks.map(task => <Stack key={task.id} gap="xs">
       {taskHeading(task,task.id,'Inspect '+task.issue,
         short[task.state] ?? (task.state.includes('_') ? task.state.toLowerCase().replace(/_/g,' ') : task.state),
@@ -769,7 +827,7 @@ function pipeline(data: DashboardSnapshot, pending: boolean, allTasks:DashboardT
       <Button variant="ghost" size="xs" disabled={page + 1 >= pages} onPress={() => set(taskPage,page + 1)}>Next</Button>
     </Row>}
     {!!data.omittedTasks && <Text muted>{data.omittedTasks} additional tasks omitted from this view.</Text>}
-    {otherRepositoryWork(work,!!allTasks.length)}
+    {repositoryWork(work,data.repositoryId)}
   </Stack>
 }
 
@@ -783,8 +841,19 @@ type Project = ProjectInventory['projects'][number]
 function canSelect(p: Project, coordinator: DashboardSnapshot | null) {
   return p.local && !p.hidden && p.kind === 'git' && !!coordinator && !['Running','Paused','Blocked'].includes(coordinator.status)
 }
-async function selectProject(id: string | null) {
-  returnVersion++
+// Browsing updates immediately. Switch the local command target only once an
+// idle profile and the visible project are known, coalescing rapid selections.
+async function alignSelectedProfile() {
+  const id=pendingProfile
+  if (!id || id!==read(selectedProject) || read(busy) || read(stopping)) return
+  const coordinator=read(snapshot)
+  const project=read(inventory)?.projects.find(p=>p.id===id)
+  if (!coordinator || !project || !canSelect(project,coordinator)) return
+  pendingProfile=null
+  if (coordinator.repositoryId!==id) await request({type:'selectRepository',repositoryId:id})
+}
+function displayProject(id:string|null) {
+  pendingProfile=null
   set(projectMenu,null)
   set(selectedProject,id)
   resetOperatorSelection()
@@ -794,16 +863,19 @@ async function selectProject(id: string | null) {
   set(taskPage,0)
   set(error,'')
   resetRepositoryView()
+}
+async function selectProject(id: string | null) {
+  returnVersion++
+  displayProject(id)
   void refreshRepository(id)
   if (!id) return
-  const project = read(inventory)?.projects.find(p=>p.id===id)
   const coordinator = read(snapshot)
   if (coordinator?.repositoryId===id && newerRepository(coordinator,read(overview))) {
     await request()
     return
   }
-  if (project && coordinator?.repositoryId !== id && canSelect(project,coordinator))
-    await request({type:'selectRepository',repositoryId:id})
+  pendingProfile=id
+  await alignSelectedProfile()
 }
 type IssueRow = {key:string; detail:string; state:string; tone:Tone; owner?:string; priority?:number; task:DashboardTask; projectId:string; repository:string}
 function pageControls(page:number, pages:number, change:(page:number)=>void, group:string) {
@@ -984,9 +1056,8 @@ function aggregateDashboard(all:ProjectInventory|null,coordinator:DashboardSnaps
     <Separator/><Stack key="project-pipeline" gap="sm">{projectPipelineHeading(work)}
     {read(overviewLoading) && !rows.length && !work.sources.length && <Spinner label="Loading task activity"/>}
     {read(overviewError) && <Text muted>{'Workflow overview unavailable · '+read(overviewError)}</Text>}
-    {!rows.length && !work.sources.length && !work.unavailable && !work.loading && !read(overviewLoading) && <Text muted>No issue activity reported.</Text>}
     {rows.length>0 && issueRows(rows,work)}
-    {otherRepositoryWork(work,!!rows.length)}
+    {repositoryWork(work,selected)}
     </Stack>
     {aggregatePolicies(projects,!projects.length || !!read(overviewError))}
   </Stack>
