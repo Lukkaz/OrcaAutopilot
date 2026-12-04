@@ -107,6 +107,19 @@ test('dependency cycles are distinct from their downstream consumers and missing
   assert.match(rows.find(r=>r.issue===4)!.detail!,/Depends on issue #88/)
 })
 
+test('a bound task hold stays on its exact PR head and a draft does not reserve overlapping paths',()=>{
+  const a=pull(10,{issues:[1]}),b=pull(11,{issues:[1],overlaps:[12]}),draft=pull(12,{draft:true})
+  const hold=task(1,{pr:a.url,head:a.head,state:'Paused / REVIEWING',stage:'blocked',validation:'Review paused'})
+  const data=input({pulls:[draft,b,a],issues:[issue(1)]},{tasks:[hold]})
+  const rows=projectQueue(data)
+  assert.equal(rows.find(r=>r.pr===10)?.state,'Blocked')
+  assert.equal(rows.find(r=>r.pr===11)?.state,'Ready candidate')
+  assert.equal(rows.find(r=>r.pr===12)?.state,'Draft')
+  assert.match(rows.find(r=>r.pr===12)!.detail!,/paths overlap PR #11/)
+  a.head='b'.repeat(40)
+  assert.equal(projectQueue(data).find(r=>r.pr===10)?.state,'Ready candidate')
+})
+
 test('equally eligible changes sort by creation time then stable PR number, independently of transport order',()=>{
   const pulls=[pull(8,{createdAt:2}),pull(9,{createdAt:1}),pull(7,{createdAt:2}),pull(1,{createdAt:undefined})]
   const rows=projectQueue(input({pulls}))

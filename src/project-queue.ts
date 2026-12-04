@@ -102,12 +102,16 @@ export function projectQueue({activity,tasks,branchIssues,branches=[]}:Inputs):P
     }
   }
   const activeTasks=tasks.filter(ongoing)
+  const taskPull=new Map<DashboardTask,Item>()
   for (const task of activeTasks) {
     const match=task.pr?.match(/^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/([1-9]\d*)\/?$/i)
     const n=issueNumber(task.issue)
     if (match && repository===match[1].toLowerCase() && number(n) && number(Number(match[2])) && !closedPulls.has(Number(match[2]))) {
       const node=pullItem(Number(match[2]),task.title)
-      if (!node.pull?.issues.length || node.pull.issues.includes(n)) node.issues.add(n)
+      if (!node.pull?.issues.length || node.pull.issues.includes(n)) {
+        node.issues.add(n)
+        taskPull.set(task,node)
+      }
       if (!node.pull && !node.admitted) node.notes.add('Open PR details unverified')
     }
   }
@@ -134,16 +138,17 @@ export function projectQueue({activity,tasks,branchIssues,branches=[]}:Inputs):P
     if (!number(n)) return []
     const existing=byIssue.get(n)
     if (existing) return existing
-    if (closedIssues.has(n) || complete.has(n)) return []
+    if (closedIssues.has(n) || complete.has(n) && !issues.has(n)) return []
     const node=item('issue:'+n,{issue:n,title:issues.get(n)?.title || title || 'Issue #'+n,state:'In progress'},rank.working)
     node.issues.add(n)
     byIssue.set(n,[node])
     return [node]
   }
   for (const t of activeTasks) {
-    for (const node of issueItems(issueNumber(t.issue),t.title)) {
+    const bound=taskPull.get(t)
+    for (const node of bound ? [bound] : issueItems(issueNumber(t.issue),t.title)) {
       if (!node.row.pr) node.row.state=t.state
-      if (t.stage==='blocked' || /^Paused\s*\//i.test(t.state)) {
+      if ((!t.head || !node.pull || t.head===node.pull.head) && (t.stage==='blocked' || /^Paused\s*\//i.test(t.state))) {
         node.notes.add(t.validation || t.state)
         if (!node.admitted) {node.row.state='Blocked';node.priority=rank.blocked}
       }
