@@ -6,6 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { assert, test } from 'orca/testing'
 import { createCollectionScheduler } from './collection-scheduler'
+import { collectMergedBranches } from './repository-collector'
 import { command } from './policy'
 import { stopScope } from './interlock'
 
@@ -65,11 +66,13 @@ async function fixture() {
       if (state.unreadablePresence) throw new Error('Private presence read failed')
       return reply({node:{b0:blob({repositoryId:state.repoId,id,at,complete:true,branches:[{branch:state.peerBranch,provider:'Codex'}]})}})
     }
-    state.queries.push(identity ? 'authority' : 'collection')
+    const list = query.includes('query ListMerged')
+    state.queries.push(identity ? (list ? 'combined' : 'authority') : 'collection')
     const repository = {id:state.repoId,nameWithOwner:state.repo,isFork:false,isArchived:false,
       viewerPermission:state.permission,defaultBranchRef:{name:'main',target:{oid:state.head}}}
     const data = {viewer:{id:state.viewer},repository}
-    if (identity) return 'HTTP/2 200 OK\r\nDate: '+new Date(state.server).toUTCString()+'\r\n\r\n'+JSON.stringify({data})
+    const headers = identity ? 'HTTP/2 200 OK\r\nDate: '+new Date(state.server).toUTCString()+'\r\n\r\n' : ''
+    if (identity && !list) return headers+JSON.stringify({data})
     if (state.partial) throw new Error('private GitHub response')
     if (args[3].includes('/rules/branches/')) return '[]'
     if (args[3].includes('/compare/')) return JSON.stringify({status:'identical',merge_base_commit:{sha:state.head}})
@@ -88,7 +91,7 @@ async function fixture() {
         branchProtectionRules:{nodes:[],pageInfo:{hasNextPage:false}}}}})
     }
     assert.ok(args.some(a=>a.includes('query ListMerged')))
-    return JSON.stringify({data:{...data,repository:{...repository,pullRequests:{nodes,pageInfo:{hasNextPage:false}}}}})
+    return headers+JSON.stringify({data:{...data,repository:{...repository,pullRequests:{nodes,pageInfo:{hasNextPage:false}}}}})
   }
   const api = orca as unknown as OrcaWorkerApi
   const options = {now:()=>state.local, gh}
@@ -114,7 +117,7 @@ test('a repository-scoped coordinator stop survives between scans and fences mut
     await collector.poll()
     f.advance()
     await collector.poll()
-    f.advance()
+    f.advance(10*60_000)
     await collector.poll()
     assert.equal(attempts,1)
     assert.equal(collector.lastResults().at(-1)?.status,'stopped')
@@ -142,7 +145,7 @@ test('fresh installation automatically establishes a server-time cutoff then run
     assert.deepEqual(f.state.queries,['authority'])
     const saved = [...f.store.values()][0] as {enabledAt:number}
     assert.equal(saved.enabledAt,serverStart+999)
-    assert.equal(f.store.size,1)
+    assert.equal(f.store.size,2)
     await first.close()
     f.advance()
     const restored = f.start()
@@ -183,7 +186,7 @@ test('account, repository ID, origin and checkout changes each establish a fresh
     f.row.path = nested
     await enroll()
     assert.equal(new Set(cutoffs).size,5)
-    assert.ok(f.state.queries.every(q=>q==='authority'))
+    assert.deepEqual(f.state.queries,['authority','combined','combined','combined','combined'])
     await scheduler.close()
   } finally { await f.clean() }
 })
@@ -207,6 +210,156 @@ test('rotation advances through failed checkouts and empty projects, excluding h
     assert.deepEqual(visited,['b','c'])
     assert.ok(!JSON.stringify(scheduler.lastResults()).includes(nested))
     await scheduler.close()
+  } finally { await f.clean() }
+})
+
+test('twelve enrolled projects share an hourly idle budget across worker restart',async()=>{
+  const f = await fixture()
+  try {
+    const visits = new Map<string,number>()
+    f.state.projects = await Promise.all(Array.from({length:12},async (_,i)=>{
+      const path = join(f.root,'project-'+i)
+      await command('git',['init','-q','-b','main',path])
+      await command('git',['-C',path,'remote','add','origin','https://github.com/example/repo.git'])
+      return {...f.row,id:'project-'+i,path}
+    }))
+    const start = ()=>createCollectionScheduler(f.api,{...f.options,async collect(input,controls) {
+      visits.set(input.projectId,(visits.get(input.projectId) ?? 0)+1)
+      return collectMergedBranches(input,controls)
+    }})
+    let scheduler = start()
+    for (let tick=0;tick<12;tick++) { await scheduler.poll(); f.advance(30_000) }
+    assert.equal(f.state.queries.length,12)
+    f.state.queries.length = 0
+    for (let tick=0;tick<120;tick++) {
+      if (tick===60) { await scheduler.close(); scheduler=start() }
+      await scheduler.poll()
+      f.advance(30_000)
+    }
+    // Before #32 these same 120 ticks issued 120 authority + 120 list calls.
+    assert.deepEqual([...visits.values()],Array(12).fill(3))
+    assert.deepEqual(f.state.queries,Array(36).fill('combined'))
+    await scheduler.close()
+  } finally { await f.clean() }
+})
+
+test('an unchanged protected merge is retried at bounded intervals and collected once protection clears',async()=>{
+  const f = await fixture()
+  try {
+    const git = (...args:string[])=>command('git',['-C',f.root,...args])
+    await git('-c','core.hooksPath='+devNull,'-c','commit.gpgSign=false','-c','user.name=Test',
+      '-c','user.email=test@example.test','commit','--quiet','--allow-empty','-m','fixture')
+    f.state.head = await git('rev-parse','HEAD')
+    await git('branch','topic-2')
+    await git('config','branch.topic-2.remote','origin')
+    await git('config','branch.topic-2.merge','refs/heads/topic-2')
+    let protectedBranch = true, calls = 0
+    const start = ()=>createCollectionScheduler(f.api,{...f.options,async gh(args) {
+      calls++
+      if (protectedBranch && args[3].includes('/rules/branches/')) return '[{"type":"deletion"}]'
+      return f.options.gh(args)
+    }})
+    let scheduler = start()
+    await scheduler.poll()
+    calls=0
+    for (let tick=1;tick<=12;tick++) {
+      f.advance()
+      if (tick===6) { await scheduler.close(); scheduler=start() }
+      await scheduler.poll()
+    }
+    assert.equal(calls,9)
+    assert.equal(await git('rev-parse','topic-2'),f.state.head)
+    protectedBranch = false
+    f.advance(60*60_000)
+    await scheduler.poll()
+    assert.equal(scheduler.lastResults().at(-1)?.localDeleted,1)
+    await scheduler.close()
+  } finally { await f.clean() }
+})
+
+test('a throttled credential cools down across projects and restarts, then rotation recovers',async()=>{
+  const f = await fixture()
+  try {
+    f.state.projects = Array.from({length:12},(_,i)=>({...f.row,id:'project-'+i}))
+    let calls = 0, limited = true
+    const start = ()=>createCollectionScheduler(f.api,{...f.options,async gh(args) {
+      calls++
+      if (limited) throw new Error('gh operation failed (rate limit).')
+      return f.options.gh(args)
+    }})
+    let scheduler = start()
+    for (let tick=0;tick<120;tick++) {
+      if (tick===60) { await scheduler.close(); scheduler=start() }
+      await scheduler.poll()
+      f.advance(30_000)
+    }
+    assert.equal(calls,4)
+    limited=false
+    f.advance(60*60_000)
+    for (let tick=0;tick<12;tick++) { await scheduler.poll(); f.advance(30_000) }
+    assert.equal(scheduler.lastResults().filter(r=>r.status==='enrolled').length,12)
+    await scheduler.close()
+  } finally { await f.clean() }
+})
+
+test('a zero remaining budget waits for server reset despite workstation clock skew and restart',async()=>{
+  const f = await fixture()
+  try {
+    let calls = 0
+    const start = ()=>createCollectionScheduler(f.api,{...f.options,async gh(args) {
+      calls++
+      const response = await f.options.gh(args)
+      if (calls!==1) return response
+      const reset = (f.state.server+45*60_000)/1000
+      return response.replace('Date:', 'X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: '+reset+'\r\nDate:')
+    }})
+    const first = start()
+    await first.poll()
+    assert.equal(first.lastResults().at(-1)?.status,'unavailable')
+    await first.close()
+    f.advance(44*60_000)
+    const second = start()
+    await second.poll()
+    assert.equal(calls,1)
+    f.advance(61_000)
+    await second.poll()
+    assert.equal(second.lastResults().at(-1)?.status,'enrolled')
+    await second.close()
+  } finally { await f.clean() }
+})
+
+test('an enrolled project retains its failed merge-list retry schedule through restart',async()=>{
+  const f = await fixture()
+  try {
+    let scheduler = f.start()
+    await scheduler.poll()
+    f.state.queries.length=0
+    f.state.partial=true
+    for (let tick=1;tick<=120;tick++) {
+      f.advance(30_000)
+      if (tick===60) { await scheduler.close(); scheduler=f.start() }
+      await scheduler.poll()
+    }
+    assert.deepEqual(f.state.queries,Array(4).fill('combined'))
+    f.state.partial=false
+    f.advance(20*60_000)
+    await scheduler.poll()
+    assert.equal(scheduler.lastResults().at(-1)?.status,'complete')
+    await scheduler.close()
+  } finally { await f.clean() }
+})
+
+test('frequent worker restart still limits enrollment to one project per directory interval',async()=>{
+  const f = await fixture()
+  try {
+    f.state.projects = Array.from({length:5},(_,i)=>({...f.row,id:'project-'+i}))
+    for (let tick=0;tick<15;tick++) {
+      const scheduler=f.start()
+      await scheduler.poll()
+      await scheduler.close()
+      f.advance(10_000)
+    }
+    assert.deepEqual(f.state.queries,Array(5).fill('authority'))
   } finally { await f.clean() }
 })
 
@@ -237,20 +390,21 @@ test('permissions, broken storage, partial directory and non-writable identity f
     f.state.unwritable = true
     f.advance()
     await scheduler.poll()
-    assert.equal(f.store.size,0)
+    assert.ok(![...f.store.keys()].some(key=>key.startsWith('collection.baseline.')))
     f.state.unwritable = false
-    f.advance()
+    f.advance(10*60_000)
     await scheduler.poll()
     assert.deepEqual(scheduler.lastResults().map(r=>r.status),['permissionRequired','unavailable','unavailable','unavailable','unavailable','enrolled'])
     const retry = f.start()
     f.state.partial = true
+    f.advance()
     await retry.poll()
-    assert.equal(retry.lastResults().at(-1)?.status,'partial')
+    assert.equal(retry.lastResults().at(-1)?.status,'unavailable')
     assert.ok(!JSON.stringify(retry.lastResults()).includes('private'))
-    f.advance(30_000)
+    f.advance(4*60_000)
     await retry.poll()
     assert.equal(retry.lastResults().length,1)
-    f.advance(30_000)
+    f.advance(60_000)
     await retry.poll()
     assert.equal(retry.lastResults().length,2)
     f.advance(60_000)
@@ -354,16 +508,16 @@ test('remote deletion guard reads exact recent shared branches on demand and a m
     f.advance()
     await scheduler.poll()
     assert.deepEqual(answers,[[true,false,false]])
-    assert.deepEqual(refreshed,[false,true])
-    assert.equal(f.state.presenceQueries.length,6)
+    assert.deepEqual(refreshed,[true,true])
+    assert.equal(f.state.presenceQueries.length,15)
     f.state.presenceBranch = false
-    f.advance()
+    f.advance(10*60_000)
     await scheduler.poll()
     assert.deepEqual(answers[1],[false,false,false])
-    assert.equal(f.state.presenceQueries.length,7)
+    assert.equal(f.state.presenceQueries.length,18)
     f.state.presenceBranch = true
     f.state.peerAt = Date.now()-31*60_000
-    f.advance()
+    f.advance(20*60_000)
     await scheduler.poll()
     assert.deepEqual(answers[2],[false,false,false])
     assert.ok(f.state.presenceQueries.every(q=>q.startsWith('query=query(')))
@@ -391,15 +545,15 @@ test('a failed presence detail read or a viewer mismatch holds remote refs for t
     assert.equal(f.state.presenceQueries.length,3)
     f.state.unreadablePresence = false
     f.state.wrongViewer = true
-    f.advance()
+    f.advance(10*60_000)
     await scheduler.poll()
     assert.equal(held,4)
     assert.equal(f.state.presenceQueries.length,4)
     f.state.wrongViewer = false
-    f.advance()
+    f.advance(20*60_000)
     await scheduler.poll()
     assert.equal(held,4)
-    assert.equal(f.state.presenceQueries.length,7)
+    assert.equal(f.state.presenceQueries.length,10)
     await scheduler.close()
   } finally { await f.clean() }
 })
