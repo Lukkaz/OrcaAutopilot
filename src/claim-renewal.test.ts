@@ -3,6 +3,7 @@ import { test, type TestContext } from 'node:test'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { parseConfig } from './config'
 import { engineFor } from './engine'
+import { taskIdentity } from './worker-observability'
 import { GitHub, type Claim, type PullRequest } from './github'
 import type { PipelineRun, PipelineTask } from './pipeline'
 import type { verifyDesignation } from './policy'
@@ -49,6 +50,27 @@ function fixture(test:TestContext, phase:PipelineTask['phase'], optIn=true) {
   return {engine,claim,pr,logs,issue,renew:renew.mock,designation:designation.mock,
     task:()=> (storage.get(prefix+'run') as PipelineRun).tasks[0], storedClaim:()=>storage.get(prefix+'claim.5')}
 }
+
+test('the dashboard projects the exact current review terminal separately from the author workspace',async t=>{
+  const f=fixture(t,'reviewing')
+  const task=f.task()
+  task.workspace='author-tree'
+  task.assignment={id:'private-receipt',role:'reviewer',workspace:'review-tree',startHead:head,deadline:500}
+  task.terminals=['term-old','term-review']
+  task.nativeLaunches=[
+    {assignment:'old-receipt',workspace:'review-tree',terminal:'term-old',operation:'old-op',paneKey:'old-pane'},
+    {assignment:'private-receipt',workspace:'review-tree',terminal:'term-review',operation:'private-op',paneKey:'private-pane'}
+  ]
+  const [projected]=await f.engine.tasks({readOnly:true})
+  assert.equal(projected.workspace,'author-tree')
+  assert.deepEqual(taskIdentity({...projected,journal:true}),{journal:true,execution:f.claim.execution,
+    nativeSession:{workspace:'review-tree',terminal:'term-review'}})
+  assert.doesNotMatch(JSON.stringify(projected),/private-receipt|private-op|private-pane|old-receipt/)
+  task.nativeLaunches[1].closed=true
+  assert.equal((await f.engine.tasks({readOnly:true}))[0].nativeSession,undefined)
+  delete task.nativeLaunches
+  assert.equal((await f.engine.tasks({readOnly:true}))[0].workspace,'author-tree')
+})
 
 test('heartbeat and stage reporting preserve the existing lease after reassignment',async t=>{
   const f = fixture(t,'working')

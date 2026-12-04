@@ -1,10 +1,12 @@
 import {
   atom, Badge, Box, Button, Card, Code, Collapsible, env, Grid, Heading, IconButton, Image, Input, Textarea, Link, List, ListItem, plugin, read, Row, Select, Separator, set,
-  Progress, RelativeTime, Spinner, Stack, Text, type PanelContext, type Tone
+  RelativeTime, Spinner, Stack, Text, type PanelContext, type Tone
 } from 'orca'
 import type { Overview, OverviewProject, ProjectInventory, IssuePreview, TaskRepository, AutomationMode, DashboardAction, DashboardSnapshot, DashboardTask } from './protocol'
 
 import type { RepositoryActivity } from './repository-activity'
+import { assignmentRoles } from './assignment-effort'
+import { agentRoster } from './agent-roster'
 import { contributors } from './contributors'
 import { collectRepositoryWork, linkedPulls, repositoryWork, resetRepositoryView, type RepositorySource, type RepositoryWork } from './repository-work'
 
@@ -41,8 +43,6 @@ const overviewError = atom('')
 const overviewLoading = atom(false)
 let lastOverviewRequest = 0
 const directoryOpen = atom(false)
-const teamPage = atom(0)
-const assignmentRoles = new Map([['IMPLEMENTING','Implementation'],['REMEDIATING','Remediation'],['REVIEWING','Review']])
 const idleRefreshMs = 5 * 60_000
 function overviewRefreshDue(now:number) {
   const report=read(overview)
@@ -233,7 +233,6 @@ export function setup(ctx: PanelContext) {
   }))
   set(directoryOpen,false)
   set(taskPage,0)
-  set(teamPage,0)
   void refreshOverview()
   void refreshInventory()
   void request()
@@ -270,7 +269,7 @@ function taskCard(project: string | null, task: DashboardTask, pending: boolean,
 }
 
 const expandedTask = atom<string | null>(null)
-const drawer = atom<'settings' | 'issues' | 'activity' | null>(null)
+const drawer = atom<'issues' | 'activity' | null>(null)
 const taskPage = atom(0)
 const studioReport = atom<{key:string; report:import('./studio').StudioReport} | null>(null)
 
@@ -311,37 +310,13 @@ function glyph(src: string, size: number) {
 function metricStrip(tasks:DashboardTask[], work:RepositoryWork, complete:boolean, visible:boolean) {
   const totals=taskTotals(tasks)
   const partial=!complete || work.partial || !!work.unavailable || work.loading
-  return <Grid columns={4} gap="none">{(Object.keys(totals) as (keyof typeof totals)[]).map((name,i)=>{
+  return <Grid columns={4} gap="sm">{(Object.keys(totals) as (keyof typeof totals)[]).map(name=>{
     const count=totals[name]+work.totals[name]
     const value=!visible ? '—' : partial ? count ? count+'+' : '—' : String(count)
-    return <Box key={name} direction="row" align="stretch" gap="sm" minWidth={0}>
-      {i>0 && <Separator orientation="vertical"/>}
-      <Stack gap="none"><Heading>{value}</Heading><Text size="xs" muted>{name}</Text></Stack>
+    return <Box key={name} gap="xs" minWidth={0}>
+      <Text size="xs" muted>{name}</Text><Heading>{value}</Heading>
     </Box>
   })}</Grid>
-}
-
-function assignmentEffort(task:DashboardTask, detailed:boolean, coordinatorPaused=false) {
-  const state=task.state.replace(/^Paused \/ /,'')
-  const role=assignmentRoles.get(state)
-  if (!role) return null
-  const estimate=task.effort
-  const paused=task.state!==state || (coordinatorPaused && task.journal)
-  if (!estimate) return <Text muted size="xs">{paused ? 'Paused · No agent estimate reported' : role+' · Awaiting agent estimate'}</Text>
-  const outdated=Date.now()-estimate.observedAt>=15*60_000
-  const name=role+' effort remaining'
-  return <Box gap="xs">
-    <Row justify="between" align="center" wrap>
-      <Text size="xs" weight="semibold">{role+' effort'}</Text>
-      <Text size="sm" weight="semibold" tone={paused || outdated?'neutral':'accent'}>{estimate.percentRemaining+'% remaining'}</Text>
-    </Row>
-    {!paused && !outdated && <Progress label={task.issue+' estimated '+name.toLowerCase()} labelHidden value={estimate.percentRemaining}/>}
-    <Row gap="xs" align="center" wrap>
-      <Text muted size="xs">{paused ? 'Paused · Last agent estimate' : outdated ? 'Last agent estimate · Stale' : 'Agent estimate'}</Text>
-      <RelativeTime at={estimate.observedAt} format="short"/>
-    </Row>
-    {detailed && <Text muted size="xs">{estimate.remainingUnits+' of '+(estimate.completedUnits+estimate.remainingUnits)+' planned effort units remaining'}</Text>}
-  </Box>
 }
 
 const stageTones:Record<DashboardTask['stage'],Tone> = {
@@ -370,7 +345,19 @@ function workstationRows(data:DashboardSnapshot, stations:OverviewProject['stati
     rows.push({key:id,title:owner || 'Workstation '+id.slice(0,8),state,tone:fresh?'success':'neutral',observedAt:station?.at,
       detail:[station && (fresh?station.assigned+' agents assigned':'Offline or sharing stopped'),active.length?active.length+' claimed':''].filter(Boolean).join(' · ')})
   }
-  return <Stack gap="sm"><Heading level={2}>Connected development team</Heading>{feed(rows,teamPage,'workstations')}</Stack>
+  return rows
+}
+
+type RosterProject=Pick<OverviewProject,'projectId'|'repository'|'claims'|'tasks'|'sources'|'localInstallation'>
+function teamSection(rows:FeedRow[], work:RepositoryWork, projects:RosterProject[], inventory:ProjectInventory|null, selected:string|null, pausedProject?:string) {
+  const people=contributors(work.sources.map(source=>source.activity))
+  const hasAssignments=projects.some(p=>p.tasks.some(t=>assignmentRoles.has(t.state.replace(/^Paused \/ /,'')))) ||
+    inventory?.nativeSessions?.some(session=>(!selected || selected===session.projectId) && session.state!=='done')
+  return <Stack gap="sm">
+    <Heading level={2}>Connected development team</Heading>
+    {agentRoster(rows,projects,inventory,selected,pausedProject)}
+    {people && (hasAssignments ? <Collapsible title="GitHub contributors">{people}</Collapsible> : people)}
+  </Stack>
 }
 
 function presenceSettings(data:DashboardSnapshot) {
@@ -443,14 +430,22 @@ function taskHeading(task:DashboardTask, key:string, inspectLabel:string, state:
   return <Stack gap="xs">
     <Row gap="sm" align="center">
       <Box shrink={false}><Text muted>{task.issue}</Text></Box>
-      <Box grow minWidth={0}><Text weight="semibold">{task.title}</Text>
-        {!assigned && detail && <Text size="xs" muted>{detail}</Text>}</Box>
-      {!assigned && badge}
+      <Box grow minWidth={0}><Text weight="semibold" truncate={read(expandedTask)!==key}>{task.title}</Text>
+        {read(expandedTask)===key && detail && <Text size="xs" muted>{detail}</Text>}</Box>
+      {badge}
       <IconButton icon={read(expandedTask)===key?'collapse':'expand'} label={inspectLabel} tooltip={task.title}
         variant="ghost" size="xs" onPress={()=>set(expandedTask,read(expandedTask)===key?null:key)}/>
     </Row>
-    {assigned && <Row justify="between" gap="sm" align="center"><Box grow minWidth={0}><Text size="xs" muted>{detail}</Text></Box>{badge}</Row>}
   </Stack>
+}
+function otherRepositoryWork(work:RepositoryWork, hasTasks:boolean) {
+  const contents=repositoryWork(work,hasTasks)
+  if (!contents || !hasTasks || work.unavailable || work.loading) return contents
+  if (!work.open.length && !work.issues.length && !work.merged.length && !work.partial) return null
+  const conflicts=work.open.filter(({pr})=>pr.baseStatus==='conflict').length
+  const summary=[work.open.length ? work.open.length+' open PR'+(work.open.length===1?'':'s') : '',
+    conflicts ? conflicts+' merge conflict'+(conflicts===1?'':'s') : '', work.partial ? 'Partial' : ''].filter(Boolean).join(' · ')
+  return <Collapsible title="Other GitHub activity" description={summary||undefined}>{contents}</Collapsible>
 }
 function pipeline(data: DashboardSnapshot, pending: boolean, allTasks:DashboardTask[], claims:OverviewProject['claims'],work:RepositoryWork) {
   const selected = read(expandedTask)
@@ -461,14 +456,12 @@ function pipeline(data: DashboardSnapshot, pending: boolean, allTasks:DashboardT
     READY_TO_MERGE:'Ready to merge', CLEANUP_PENDING:'Cleanup pending'}
   return <Stack gap="sm">
     <Heading level={2}>Live task pipeline</Heading>
-    {work.open.length>0 && repositoryWork(work,!!allTasks.length)}
     {!tasks.length && !work.sources.length && !work.loading && !work.unavailable && <Text muted>No tasks reported for this project.</Text>}
     {tasks.map(task => <Stack key={task.id} gap="xs">
       {taskHeading(task,task.id,'Inspect '+task.issue,
         short[task.state] ?? (task.state.includes('_') ? task.state.toLowerCase().replace(/_/g,' ') : task.state),
         stageTones[task.stage],claims.find(c=>'#'+c.issue===task.issue && c.expiresAt>Date.now())?.developer)}
       {linkedPulls(work,task,selected===task.id)}
-      {assignmentEffort(task,selected===task.id,data.status==='Paused')}
       {selected === task.id && taskCard(data.repositoryId,task,pending,data.issueRepository,data.tasks.some(t=>t.id===task.id && t.workspace===task.workspace) && data.canOpenWorkspace)}
     </Stack>)}
     {pages > 1 && <Row gap="sm" align="center">
@@ -477,7 +470,7 @@ function pipeline(data: DashboardSnapshot, pending: boolean, allTasks:DashboardT
       <Button variant="ghost" size="xs" disabled={page + 1 >= pages} onPress={() => set(taskPage,page + 1)}>Next</Button>
     </Row>}
     {!!data.omittedTasks && <Text muted>{data.omittedTasks} additional tasks omitted from this view.</Text>}
-    {!work.open.length && repositoryWork(work,!!allTasks.length)}
+    {otherRepositoryWork(work,!!allTasks.length)}
   </Stack>
 }
 
@@ -498,7 +491,6 @@ async function selectProject(id: string | null) {
   set(drawer,null)
   set(taskPage,0)
   set(projectPage,0)
-  set(teamPage,0)
   set(sessionPage,0)
   set(error,'')
   resetRepositoryView()
@@ -548,7 +540,7 @@ function inventoryOverview(value: ProjectInventory) {
   </Stack>
 }
 
-type FeedRow = {key:string; title:string; detail:string; state:string; tone:Tone; observedAt?:number; issue?:string; owner?:string; priority?:number; task?:DashboardTask; projectId?:string; repository?:string; coordinatorPaused?:boolean}
+type FeedRow = {key:string; title:string; detail:string; state:string; tone:Tone; observedAt?:number; issue?:string; owner?:string; priority?:number; task?:DashboardTask; projectId?:string; repository?:string}
 function pageControls(page:number, pages:number, change:(page:number)=>void, group:string) {
   return pages > 1 && <Row gap="sm" align="center">
     <Button size="xs" disabled={!page} onPress={()=>change(page-1)}>{'Previous '+group}</Button>
@@ -557,7 +549,7 @@ function pageControls(page:number, pages:number, change:(page:number)=>void, gro
   </Row>
 }
 function feed(rows:FeedRow[],pageAtom:typeof taskPage,group:string,work?:RepositoryWork) {
-  const pageSize=group==='workstations'?2:group==='sessions'?3:4
+  const pageSize=group==='sessions'?3:4
   const pages=Math.max(1,Math.ceil(rows.length/pageSize))
   const page=Math.min(read(pageAtom),pages-1)
   const visible=rows.slice(page*pageSize,(page+1)*pageSize)
@@ -569,7 +561,6 @@ function feed(rows:FeedRow[],pageAtom:typeof taskPage,group:string,work?:Reposit
       {group==='issues' && index>0 && <Separator/>}
       {row.task ? taskHeading(row.task,row.key,'Inspect '+row.detail,row.state,row.tone,row.owner,commonRepository?undefined:row.repository) :
       <Row gap="sm" align="center">
-      {group==='workstations' && glyph('assets/workstation.png',19)}
       {row.issue && <Box shrink={false}><Text muted>{row.issue}</Text></Box>}
       <Box grow minWidth={0}><Text weight="semibold">{row.title}</Text>
         {row.issue ? ((!commonRepository || row.owner) && <Text muted size="xs">{[commonRepository?'':row.repository,row.owner].filter(Boolean).join(' \u00b7 ')}</Text>) :
@@ -577,7 +568,6 @@ function feed(rows:FeedRow[],pageAtom:typeof taskPage,group:string,work?:Reposit
       <Badge tone={row.tone}>{row.state}</Badge>
     </Row>}
     {work && row.task && linkedPulls(work,row.task,read(expandedTask)===row.key)}
-    {row.task && assignmentEffort(row.task,read(expandedTask)===row.key,row.coordinatorPaused)}
     {row.task && read(expandedTask)===row.key && <Stack gap="xs">
       {row.task.agent && <Text>{'Agent · '+row.task.agent}</Text>}
       <Text>{row.task.validation}</Text>
@@ -603,9 +593,9 @@ function sessionRows(all:ProjectInventory|null,selected:string|null, linked=new 
 const sessionPage=atom(0)
 function sessionList(rows:FeedRow[],partial?:boolean) {
   if (!rows.length && !partial) return null
-  return <Stack gap="sm"><Separator/><Heading level={3}>Orca sessions</Heading>
+  return <Collapsible title="Orca sessions" description={rows.length+(partial?'+':'')+' observed'}>
     {partial && <Text muted>Session inventory is incomplete.</Text>}
-    {feed(rows,sessionPage,'sessions')}</Stack>
+    {feed(rows,sessionPage,'sessions')}</Collapsible>
 }
 function nativeProjectSessions(all:ProjectInventory|null,selected:string,tasks:DashboardTask[]) {
   const linked=new Set(tasks.filter(t=>t.workspace).map(t=>JSON.stringify([selected,t.workspace])))
@@ -689,8 +679,7 @@ function aggregateDashboard(all:ProjectInventory|null,coordinator:DashboardSnaps
       pipelineRows.push({key,title:task.title,issue:task.issue,owner,task,projectId:project.projectId,repository:project.repository,
         detail:['Autopilot',project.repository+' '+task.issue,owner].filter(Boolean).join(' \u00b7 '),
         priority:merged?4:task.stage==='blocked' || /fail|blocked/i.test(task.state)?0:task.stage==='review' || /approval/i.test(task.state)?1:2,
-        coordinatorPaused:coordinator?.status==='Paused' && project.projectId===coordinator.repositoryId,
-        state:task.state.charAt(0).toUpperCase()+task.state.slice(1).toLowerCase().replace(/_/g,' '),tone:merged?'success':stageTones[task.stage]})
+        state:merged?'Merged':task.state.charAt(0).toUpperCase()+task.state.slice(1).toLowerCase().replace(/_/g,' '),tone:merged?'success':stageTones[task.stage]})
     }
     for (const claim of project.claims) {
       const key=project.repository.toLowerCase()+'/#'+claim.issue
@@ -750,23 +739,24 @@ function aggregateDashboard(all:ProjectInventory|null,coordinator:DashboardSnaps
     unavailable.length?'Activity unavailable for '+unavailable.map(p=>p.repository).join(', '):undefined)
   return <Stack gap="md">
     {metricStrip(reportedTasks,work,!partial || !!selection && !projects.length,projects.length>0 || !!work.sources.length)}
-    <Separator/><Stack gap="sm"><Heading level={2}>Connected development team</Heading>
-    {feed(team,teamPage,'workstations')}
-    {contributors(work.sources.map(source=>source.activity))}
-    </Stack>
+    <Separator/>{teamSection(team,work,projects,all,selected,coordinator?.status==='Paused' ? coordinator.repositoryId ?? undefined : undefined)}
     <Separator/><Stack gap="sm"><Heading level={2}>Live task pipeline</Heading>
     {read(overviewLoading) && <Spinner label="Loading task activity"/>}
     {read(overviewError) && <Text muted>{'Workflow overview unavailable · '+read(overviewError)}</Text>}
     {partial && report && <Text muted>Workflow activity is incomplete.</Text>}
     {!rows.length && !work.sources.length && !work.unavailable && !work.loading && !read(overviewLoading) && <Text muted>No issue activity reported.</Text>}
-    {work.open.length>0 && repositoryWork(work,!!rows.length)}
     {rows.length>0 && feed(rows,taskPage,'issues',work)}
-    {!work.open.length && repositoryWork(work,!!rows.length)}
-    {!selected && coordinator?.repositoryId && ['Running','Paused','Blocked'].includes(coordinator.status) && all?.projects.some(p=>p.id===coordinator.repositoryId) &&
+    {otherRepositoryWork(work,!!rows.length)}
+    {!selected && coordinator?.repositoryId && ['Paused','Blocked'].includes(coordinator.status) && all?.projects.some(p=>p.id===coordinator.repositoryId) &&
       <Button size="sm" onPress={()=>selectProject(coordinator.repositoryId)}>Open coordinator project</Button>}
     </Stack>
-    <Collapsible title="Workflow policies">{aggregatePolicies(projects,!report || report.partial || !!read(overviewError))}</Collapsible>
-    {sessionList(sessions,all?.nativeSessionsPartial)}
+    {aggregatePolicies(projects,!report || report.partial || !!read(overviewError))}
+    {(!!sessions.length || all?.nativeSessionsPartial || (all && !selected)) && <Collapsible title="Orca activity">
+      {sessionList(sessions,all?.nativeSessionsPartial)}
+      {all && !selected && <Stack gap="xs"><Button size="sm" variant="ghost" onPress={()=>set(directoryOpen,!read(directoryOpen))}>
+        {read(directoryOpen) ? 'Hide project directory' : 'Project directory'}</Button>
+        {read(directoryOpen) && inventoryOverview(all)}</Stack>}
+    </Collapsible>}
   </Stack>
 }
 
@@ -878,13 +868,13 @@ export default function Panel() {
   const work=selectedWork(project,[{repository:data ? repositoryOf(data):undefined,tasks}])
   const measured=!!data && completeRows(data,shared ?? undefined,at)
   const team=data && observedTeam(data,shared ?? undefined,at)
-  return <Box gap="md">
+  return <Box gap="md" padding="md" border radius="lg" background="card">
     <Stack gap="sm">
     <Row justify="between" align="center">
-      <Row gap="sm" align="center">{glyph('assets/autopilot.png',28)}<Heading>Autopilot</Heading></Row>
+      <Row gap="sm" align="center">{glyph('assets/autopilot.png',28)}<Stack gap="none"><Heading>Autopilot</Heading><Text muted size="xs">Team dashboard</Text></Stack></Row>
       <Row gap="xs"><IconButton icon="refresh" label="Refresh" variant="ghost" size="sm" disabled={read(inventoryLoading)}
         onPress={async () => { await Promise.all([refreshInventory(),refreshOverview(),refreshRepository(read(selectedProject)),request()]) }}/>
-      <Badge tone={data?.status === 'Running' ? 'success' : data?.status === 'Blocked' ? 'warning' : 'neutral'}>{data?.status ?? (selected ? 'Project' : 'All projects')}</Badge></Row>
+      {(data || (!selected && current?.status==='Running')) && <Badge tone={(data ?? current)?.status==='Running' ? 'success' : (data ?? current)?.status==='Blocked' ? 'warning' : 'neutral'}>{(data ?? current)?.status}</Badge>}</Row>
     </Row>
     {failure && <Card title="Request failed"><Text>{failure}</Text></Card>}
     {projectPicker(all?.projects ?? [],selected)}
@@ -892,10 +882,7 @@ export default function Panel() {
     {read(inventoryError) && <Card title="Inventory unavailable"><Text>{read(inventoryError)}</Text></Card>}
     {!all && read(inventoryLoading) && <Spinner label="Loading project inventory"/>}
     {!data && aggregateDashboard(all,current,selected,project)}
-    {all && !selected && <Stack gap="xs"><Button size="sm" variant="ghost" onPress={()=>set(directoryOpen,!read(directoryOpen))}>
-      {read(directoryOpen) ? 'Hide project directory' : 'Project directory'}</Button>
-      {read(directoryOpen) && inventoryOverview(all)}</Stack>}
-    {project && !data && projectDetails(project)}
+    {project && !data && <Collapsible key={project.id} title="Project details">{projectDetails(project)}</Collapsible>}
     {selected && !project && all && <Text muted>The current inventory does not include this project.</Text>}
     {project && !data && <Text muted>{canSelect(project,coordinator) ? 'Connecting to project workflow.' : 'Read-only project view.'}</Text>}
     {project && !data && canSelect(project,coordinator) && !pending &&
@@ -906,15 +893,25 @@ export default function Panel() {
     {data && <Stack gap="md">
       {metricStrip(tasks,work,measured || !data.onboarded,true)}
       <Separator/>
-      <Stack gap="sm">{team && workstationRows({...data,ledger:team.ledger},team.stations)}
-        {contributors(work.sources.map(source=>source.activity))}
-      </Stack>
+      {teamSection(team?workstationRows({...data,ledger:team.ledger},team.stations):[], work, [{projectId:project!.id,repository:repositoryOf(data) ?? '',localInstallation:data.localInstallation,tasks,claims:team?.ledger?.claims ?? [],sources:{tasks:measured?'current':'partial',claims:team?.ledger?.status==='current'?'current':'unavailable',stations:shared?.sources.stations ?? 'unavailable'}}], all,project!.id,data.status==='Paused'?project!.id:undefined)}
       <Separator/>
       {pipeline(data,pending,tasks,team?.ledger?.status==='current'?team.ledger.claims:[],work)}
       <Collapsible title="Workflow policies"><Stack gap="xs">
         {policyRow('assets/shield.png','Protected default branch', protectedBranch ? 'Enabled' : stale ? 'Unknown' : protection?.detail === 'Disabled' ? 'Disabled' : 'Unknown', protectedBranch ? 'success' : 'neutral')}
         {policyRow('assets/lock.png','Distributed task ownership',team?.ledger?.status === 'current' ? 'Observed' : team?.ledger?.status === 'stale' ? 'Stale' : team?.ledger?.status === 'partial' ? 'Partial' : data.repositoryId ? 'Unknown' : 'Awaiting project',team?.ledger?.status === 'current' ? 'success' : 'neutral')}
         {policyRow('assets/merge.png','Quality-gated merging',queue && !stale ? 'Automatic' : data.mode === 'automatic' ? 'Unavailable' : modeLabels[data.mode],queue && !stale ? 'success' : 'neutral')}
+      {presenceSettings(data)}
+      {project && <Card title="Project inventory">{projectDetails(project)}</Card>}
+      {data.issueRepository && studioReadiness(data.issueRepository,pending)}
+      <Card title="Readiness and permissions"><Stack gap="xs">
+        {!data.readiness.length && <Text>Readiness has not been reported.</Text>}
+        {data.readiness.map((item, i) => <Text key={i}>{item.label} · {item.ready ? 'Ready' : 'Blocked'} · {item.detail}</Text>)}
+        {!data.permissions.length && <Text>Permissions have not been reported.</Text>}
+        {data.permissions.map((item, i) => <Text key={i}>{item.label} · {item.granted ? 'Granted' : 'Unavailable'} · {item.detail}</Text>)}
+      </Stack></Card>
+      <Select label="Automation mode" value={data.mode} disabled={pending || !data.modes.length}
+        options={(Object.keys(modeLabels) as AutomationMode[]).map(mode => ({ value: mode, label: modeLabels[mode], disabled: !data.modes.includes(mode) }))}
+        onChange={value => { const mode = data.modes.find(item => item === value); if (mode) return request({ type: 'setMode', mode },data.repositoryId) }} />
       </Stack></Collapsible>
       {(data.controls.includes('finishOnboarding') || data.controls.includes('start')) &&
         <Text size="xs" muted>{data.readiness.find(item => item.label === (data.onboarded ? 'Automation' : 'Read-only onboarding'))?.detail}</Text>}
@@ -928,27 +925,12 @@ export default function Panel() {
       })}</Row>}
 
       <Row wrap gap="xs">
-        <Button variant="ghost" size="sm" icon="settings" onPress={() => set(drawer,tab === 'settings' ? null : 'settings')}>Settings</Button>
         {data.issueRepository && <Button variant="ghost" size="sm" icon="add" onPress={() => set(drawer,tab === 'issues' ? null : 'issues')}>Tasks</Button>}
         <Button variant="ghost" size="sm" icon="activity" onPress={() => set(drawer,tab === 'activity' ? null : 'activity')}>Activity</Button>
         {data.status === 'Running' && <Button size="sm" disabled={pending} onPress={() => request('tick',data.repositoryId)}>Sync now</Button>}
 
       </Row>
       {nativeProjectSessions(all,project!.id,tasks)}
-      {tab === 'settings' && <Stack gap="sm">
-      {presenceSettings(data)}
-      {project && <Card title="Project inventory">{projectDetails(project)}</Card>}
-      {data.issueRepository && studioReadiness(data.issueRepository,pending)}
-      <Card title="Readiness and permissions"><Stack gap="xs">
-        {!data.readiness.length && <Text>Readiness has not been reported.</Text>}
-        {data.readiness.map((item, i) => <Text key={i}>{item.label} · {item.ready ? 'Ready' : 'Blocked'} · {item.detail}</Text>)}
-        {!data.permissions.length && <Text>Permissions have not been reported.</Text>}
-        {data.permissions.map((item, i) => <Text key={i}>{item.label} · {item.granted ? 'Granted' : 'Unavailable'} · {item.detail}</Text>)}
-      </Stack></Card>
-      <Select label="Automation mode" value={data.mode} disabled={pending || !data.modes.length}
-        options={(Object.keys(modeLabels) as AutomationMode[]).map(mode => ({ value: mode, label: modeLabels[mode], disabled: !data.modes.includes(mode) }))}
-        onChange={value => { const mode = data.modes.find(item => item === value); if (mode) return request({ type: 'setMode', mode },data.repositoryId) }} />
-      </Stack>}
       {tab === 'issues' && <Stack gap="sm">
       {data.issueRepository && creationForm(data.issueRepository, pending)}
       {data.issueRepository && intakeForm(data.issueRepository, pending)}

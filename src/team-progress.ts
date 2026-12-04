@@ -43,6 +43,7 @@ export function projectIssue(repository:string, claim:ProgressClaim, issue:Issue
   const expired = claim.state === 'active' && claim.expiresAt <= Date.now()
   const task:DashboardTask = {
     id:String(issue.number), issue:'#'+issue.number, title:display(issue.title,140), stage:expired?'blocked':'active',
+    ...(claim.execution ? {execution:claim.execution} : {}),
     state:expired?'Lease expired':'Claimed', dependencies:[], retries:0, actions:[],
     validation:'Execution claimed by '+claim.developer,
     activity:['Last claim heartbeat '+new Date(claim.heartbeatAt).toISOString()]

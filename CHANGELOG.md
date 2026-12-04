@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.11
+
+- The team dashboard puts each workstation’s current agent, issue and remaining-effort estimate above the live task pipeline. Missing, stale and paused estimates have distinct states.
+- Independent reviewers are matched to their own Orca terminal. When an issue changes execution, the new assignment starts with fresh progress.
+- Expand a pipeline item to inspect its exact commit, reviews, checks and overlapping PRs. Workstation sharing and automation mode are under **Workflow policies** in the project view.
+
 ## 0.1.10
 
 - Added the MIT License to the source and release ZIP.

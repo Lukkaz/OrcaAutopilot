@@ -1,7 +1,7 @@
 import { Buffer } from 'node:buffer'
 import { parseReportedEffort } from './effort'
 import type { AutomationMode, DashboardTask, Overview, OverviewProject, Ownership, Station } from './protocol'
-import { display, projectPull } from './worker-observability'
+import { display, projectPull, taskIdentity } from './worker-observability'
 import type { RepositoryActivity } from './repository-activity'
 
 type Directory = { truncated: boolean; projects: { id:string; kind:string; hostId:string|null; hidden?:boolean; path:string }[] }
@@ -33,7 +33,7 @@ async function sharedSources(repo:string, read:Readers) {
 function summary(task:DashboardTask,repository:string): DashboardTask {
   const pr = projectPull(task.pr,repository)
   const effort = parseReportedEffort(task.effort)
-  return { id:display(task.id,128), issue:display(task.issue,28), title:display(task.title,140),
+  return { ...taskIdentity(task), id:display(task.id,128), issue:display(task.issue,28), title:display(task.title,140),
     state:display(task.state,72), stage:task.stage, retries:task.retries, validation:display(task.validation,180),
     ...(pr ? {pr} : {}),
     ...(task.agent ? {agent:display(task.agent,48)} : {}),
@@ -59,18 +59,18 @@ export function observedTasks(tracked:DashboardTask[], ready:DashboardTask[], pr
   }
   const owners = new Map(claims.filter(claim=>claim.expiresAt>now).map(claim=>['#'+claim.issue,claim]))
   for (const [issue,owner] of owners) {
-    if (shared.has(issue)) continue
-    shared.set(issue,{id:'shared-'+owner.issue, issue, title:tasks.get(issue)?.title ?? local.get(issue)?.title ?? 'Issue '+issue,
+    const report=shared.get(issue)
+    if (report?.execution===owner.execution) continue
+    shared.set(issue,{id:'shared-'+owner.issue, issue, execution:owner.execution, title:report?.title ?? tasks.get(issue)?.title ?? 'Issue '+issue,
       stage:'active',state:'Claimed',validation:'Active claim held by '+owner.developer,
       retries:0,dependencies:[],activity:[],actions:[]})
   }
   for (const [issue,task] of shared) {
     const existing = local.get(issue)
     const owner = owners.get(issue)
-    const peer = owner && owner.installation!==localInstallation
     // A local assignment owns its controls, including retries during post-merge cleanup.
-    const ownsClaim = owner && owner.installation===localInstallation
-    const superseded = peer || existing?.stage==='queue' || (task.stage==='complete' && existing?.stage!=='complete' && !ownsClaim)
+    const ownsClaim = owner && owner.installation===localInstallation && owner.execution===existing?.execution
+    const superseded = (owner && !ownsClaim) || existing?.stage==='queue' || (task.stage==='complete' && existing?.stage!=='complete' && !ownsClaim)
     if (existing && !superseded) continue
     tasks.set(issue,{...task,id:'shared-'+issue.slice(1),actions:[]})
   }
@@ -117,7 +117,7 @@ export async function readOverview(profiles:{project:string;consent:string;mode:
     }
     const readyIssues = ready.status === 'fulfilled' ? ready.value.tasks : []
     const activeClaims = claims.status==='fulfilled' ? claims.value.claims.filter(c=>c.expiresAt>Date.now()) : []
-    const tasks = observedTasks(tracked ?? [],readyIssues,sharedProgress?.tasks ?? [],claims.status==='fulfilled' ? claims.value.claims : [],installation)
+    const tasks = observedTasks((tracked ?? []).map(task=>({...task,journal:true})),readyIssues,sharedProgress?.tasks ?? [],claims.status==='fulfilled' ? claims.value.claims : [],installation)
     function append<T>(source:keyof OverviewProject['sources'], rows:T[], items:Iterable<T>) {
       for (const item of items) {
         const size = Buffer.byteLength(JSON.stringify(item)) + 2

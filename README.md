@@ -20,19 +20,19 @@ Choose **All** to follow your connected projects together, or select one project
 
 | In the sidebar | What it tells you |
 | --- | --- |
-| **Connected development team** | See each contributor’s open PRs and assigned work. Teammates can opt in to share workstation activity from their own installations. |
+| **Connected development team** | See which workstation is implementing or reviewing each issue, the agent doing the work, and its latest estimate. Teammates can opt in to share workstation activity. |
 | **Live task pipeline** | See the current head’s checks and human reviews, including skipped jobs. A PR can pass its checks and still conflict with the target branch. |
 | **Shared files** | Follow links between open PRs touching the same files on the same base branch. This includes PRs created outside Orca. |
 | **Agent progress** | An assigned agent can report the share of its planned effort remaining. The estimate shows its age and can change when the agent discovers more work. |
 
-<img src="docs/images/studio-sidebar.png" alt="Two contributors each have an open PR. Both PRs are awaiting review and touch the same files." width="320">
+<img src="docs/images/studio-sidebar.png" alt="Codex is implementing an issue with 38% estimated effort remaining. A teammate is reviewing another issue and has yet to report an estimate." width="360">
 
 *The native sidebar showing a sample two-developer project.*
 
 ## Run an issue together
 
 1. **Connect the repository.** Each developer opens their own checkout in Orca and uses their own GitHub and coding-agent accounts. For scheduling, use a repository with write access, Git, and an authenticated Codex or Claude Code installation.
-2. **Set the team’s rules.** Choose **Finish setup**, then **Settings → Inspect studio readiness**. A maintainer adds the actual required CI check names to `.autopilot/config.json` on the default branch and creates the configured ready label. Teams can require a sole assignee and reserve the **Allowed paths** listed on each designated issue. [Example configuration](examples/config.json) · [Configuration reference](docs/CONFIGURATION.md)
+2. **Set the team’s rules.** Choose **Finish setup**, then **Workflow policies → Inspect studio readiness**. A maintainer adds the actual required CI check names to `.autopilot/config.json` on the default branch and creates the configured ready label. Teams can require a sole assignee and reserve the **Allowed paths** listed on each designated issue. [Example configuration](examples/config.json) · [Configuration reference](docs/CONFIGURATION.md)
 3. **Designate one issue and start in Supervised mode.** Autopilot binds the authorization to the issue’s current content. The shared GitHub claim gives one participating installation ownership. With path reservations enabled, overlapping assignments wait while disjoint issues can run in parallel.
 4. **Review and merge.** The implementation agent works in a separate worktree. An independent agent reviews the proposed commit, and Autopilot monitors the repository’s existing checks. A teammate can merge the reviewed head on GitHub under the team’s rules. Autopilot then verifies the merge and checks the worktree before cleanup.
 

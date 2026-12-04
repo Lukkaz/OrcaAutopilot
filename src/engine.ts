@@ -604,9 +604,14 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
         ])
         const hold = progress?.execution === run!.config.id+'-'+t.number ? progress.hold : undefined
         const effort = run?.status==='running' ? taskEffort(t) : undefined
-        return {id:String(t.number),issue:'#' + t.number,title:t.title,stage:stages[t.phase],
+        const assignment=['working','reviewing'].includes(t.phase) ? t.assignment : undefined
+        const launches=assignment && t.nativeLaunches?.filter(l=>!l.closed && l.assignment===assignment.id &&
+          l.workspace===assignment.workspace && t.terminals.includes(l.terminal))
+        const native=launches?.length===1 ? launches[0] : undefined
+        return {id:String(t.number),issue:'#' + t.number,title:t.title,stage:stages[t.phase],execution:run!.config.id+'-'+t.number,
+        ...(native ? {nativeSession:{workspace:native.workspace,terminal:native.terminal}} : {}),
         ...(effort ? {effort} : {}),
-        ...(['working','reviewing'].includes(t.phase) && t.assignment ? {role:t.assignment.role} : {}),
+        ...(assignment ? {role:assignment.role} : {}),
         state:t.paused ? 'Paused / ' + workflowState(t) : workflowState(t),agent:provider(run!.config,t,['review','reviewing'].includes(t.phase) ? 'review' : t.attempts ? 'remediation' : 'implementation'),...(t.workspace ? {workspace:t.workspace} : {}),...(t.pr && t.url ? {pr:t.url} : {}),dependencies:t.dependsOn.map(n => '#' + n),
         validation:[t.reason,hold && !t.reason?.includes(hold) ? hold : null,ci && ci.head === t.head ? ci.detail : null,t.approvedHead ? 'Review recorded for ' + t.approvedHead : null].filter(Boolean).join(' | ') || 'Awaiting evidence',
         retries:t.attempts,activity:t.activity,actions:actions(t,ctx?.supervised),...(t.head ? {head:t.head} : {})}

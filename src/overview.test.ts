@@ -45,7 +45,7 @@ test('overview observes consented repositories once, retains partial sources and
 test('handoff uses the ledger that supplied the stage even without a local installation ID',async()=>{
   const local:DashboardTask={id:'1',issue:'#1',title:'Issue',stage:'active',state:'Implementing',dependencies:[],validation:'',activity:[],actions:['pause'],retries:0}
   const effort={completedUnits:1,remainingUnits:1,observedAt:Date.now(),percentRemaining:50}
-  const review:DashboardTask={...local,stage:'review',state:'REVIEWING',role:'reviewer',agent:'claude',actions:[],effort}
+  const review:DashboardTask={...local,stage:'review',state:'REVIEWING',role:'reviewer',agent:'claude',execution:'peer',actions:[],effort}
   const owner={issue:1,installation:'other',execution:'peer',developer:'bob',heartbeatAt:Date.now(),expiresAt:Date.now()+60000}
   let otherLedgerReads=0
   const profile={project:'p',consent:'team/a',mode:'assisted' as const}
@@ -77,6 +77,22 @@ test('ownership-only results populate partial task rows',async()=>{
   })
   assert.equal(result.projects[0].sources.tasks,'partial')
   assert.equal(result.projects[0].tasks[0].issue,'#42')
+})
+
+test('the same installation can acquire a new execution without inheriting the old journal or its controls',()=>{
+  const local:DashboardTask={id:'1',issue:'#1',journal:true,execution:'old-1',title:'Task',stage:'active',state:'IMPLEMENTING',
+    validation:'Local',retries:0,activity:[],actions:['pause'],dependencies:[]}
+  const shared:DashboardTask={...local,journal:undefined,execution:'new-1',stage:'review',state:'REVIEWING',actions:[]}
+  const owner={issue:1,installation:'host',execution:'new-1',developer:'Pat',heartbeatAt:Date.now(),expiresAt:Date.now()+60000}
+  for (const execution of [local.execution,undefined]) {
+    const [result]=observedTasks([{...local,execution}],[],[shared],[owner],'host')
+    assert.equal(result.execution,'new-1')
+    assert.equal(result.state,'REVIEWING')
+    assert.deepEqual(result.actions,[])
+  }
+  const [uncertain]=observedTasks([local],[],[{...shared,execution:'superseded'}],[owner],'host')
+  assert.equal(uncertain.state,'Claimed')
+  assert.equal(uncertain.role,undefined)
 })
 
 test('an origin or visibility change during a scan removes every private projection',async()=>{
