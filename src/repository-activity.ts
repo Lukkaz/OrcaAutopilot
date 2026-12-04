@@ -10,7 +10,13 @@ export type IssuePageResult = {repository:string; issues:RepositoryActivity['iss
 
 export type MergedPageResult = {repository:string; pulls:RepositoryActivity['pulls']; mergedPage:IssuePageInfo}
 
+export type BranchPull = Pick<RepositoryActivity['pulls'][number],
+  'number'|'head'|'base'|'draft'|'merged'|'review'|'checks'|'issues'|'headRefName'|'headRepository'|
+  'branchIssue'|'goalEligible'|'goalForecast'|'goalForecastRange'|'goalChecklist'|'goalLinkMissing'|'baseStatus'>
+export type BranchIssue = Pick<RepositoryActivity['issues'][number], 'number'|'subIssues'|'goalEta'>
 export type RepositoryActivity = {
+  /** Roster evidence for rows outside the overview's recent activity window. */
+  branchEvidence?: {pulls:BranchPull[]; issues:BranchIssue[]}
   repository: string
   registeredOrigin?: true
   base: string
@@ -41,6 +47,8 @@ export type RepositoryActivity = {
     createdAt?:number; mergeStateStatus?:string; headRefName?:string; headRepository?:string
     /** Exact same-repository branch with one closing issue in a complete open PR scan. */
     branchIssue?:number
+    goalChecklist?:{completed:number; total:number}
+    goalLinkMissing?:true
     goalEligible?:true
     goalForecast?:{percentComplete:number;eta:number;samples:number;etaLow?:number;etaHigh?:number}
     baseStatus?: 'conflict' | 'behind' | 'blocked'
@@ -580,9 +588,20 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
       pr.headRepository=repository
       pr.headRefName=name
       const references=record(raw.closingIssuesReferences)
+      if (completeHeads && matches.length===1 && completePage(references,detailLimit) && (references.nodes as Node[]).length===0)
+        pr.goalLinkMissing=true
       if (!completeHeads || matches.length!==1 || !completePage(references,detailLimit) ||
           (references.nodes as Node[]).length!==1 || pr.issues.length!==1) continue
       pr.branchIssue=pr.issues[0]
+      const parentLink=record(raw.goalIssue)
+      const parent=parentLink.totalCount===1 && Array.isArray(parentLink.nodes) && parentLink.nodes.length===1
+        ? record(parentLink.nodes[0]) : undefined
+      if (parent?.state==='OPEN' && parent.number===pr.branchIssue &&
+          String(record(parent.repository).nameWithOwner).toLowerCase()===repository) {
+        const {completed,total}=record(parent.subIssuesSummary)
+        if (positive(total) && typeof completed==='number' && Number.isSafeInteger(completed) && completed>=0 && completed<=total)
+          pr.goalChecklist={completed,total}
+      }
       const eligible=base===pr.base && raw.mergeable==='MERGEABLE' &&
         ['CLEAN','DRAFT','UNSTABLE'].includes(String(raw.mergeStateStatus)) &&
         ['NONE','APPROVED','COMMENTED'].includes(pr.review) && !pr.baseStatus && verifiedGoalChecks.has(raw)

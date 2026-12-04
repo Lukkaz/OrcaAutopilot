@@ -2,6 +2,7 @@ import {itemPager} from './item-pager'
 import { atom, Box, Heading, Image, read, Row, set, Stack, Text, type Tone } from 'orca'
 import { assignmentRoles, compactEffort, type BranchEvidence, type BranchGoal } from './assignment-effort'
 import {branchFreshFor} from './forecast-display'
+import type {BranchPull} from './repository-activity'
 import type { DashboardTask, OverviewProject, Ownership, ProjectInventory, StationBranch } from './protocol'
 
 export type RosterStation = { key:string; title:string; detail:string; state:string; tone:Tone; observedAt?:number; assigned?:number;
@@ -47,12 +48,11 @@ const branchesPerPage = 3
 type BranchRow = {station:string; branch:string; projectId:string; project:string; provider?:string; task?:DashboardTask; claimed:boolean;
   evidence?:BranchEvidence; sessionKey?:string}
 
-type Pull=NonNullable<Project['repositoryActivity']>['pulls'][number]
-function branchStage(pr:Pull,activity:NonNullable<Project['repositoryActivity']>) {
+function branchStage(pr:BranchPull,base:string,pulls:readonly BranchPull[],repository:string) {
   const ci:Record<string,string>={PENDING:'CI running',FAILURE:'CI failed',SUCCESS:'CI passed'}
   const reviews:Record<string,string>={REVIEW_REQUIRED:'Awaiting review',CHANGES_REQUESTED:'Changes requested'}
-  const target=pr.base!==activity.base && activity.base ? (activity.pulls.some(other=>!other.merged &&
-    other.headRepository===activity.repository.toLowerCase() && other.headRefName===pr.base) ?
+  const target=pr.base!==base && base ? (pulls.some(other=>!other.merged &&
+    other.headRepository===repository && other.headRefName===pr.base) ?
     'Waiting for '+pr.base+' to merge' : 'Targets '+pr.base) : undefined
   const merge={conflict:'Merge conflict',blocked:'Merge blocked',behind:'Branch behind base'}
   return [(pr.draft?'Draft PR #':'PR #')+pr.number,ci[pr.checks],reviews[pr.review],pr.baseStatus && merge[pr.baseStatus],target]
@@ -64,17 +64,22 @@ function issueProgress(project:Project|undefined, issue:number|undefined, now:nu
   if (!project || !activity || activity.repository.toLowerCase()!==project.repository.toLowerCase() ||
       project.repositoryActivityStatus==='unavailable' || !Number.isSafeInteger(activity.observedAt) ||
       activity.observedAt>now || now-activity.observedAt>=branchFreshFor) return
-  const matches=branch ? activity.pulls.filter(p=>!p.merged && p.headRepository===project.repository.toLowerCase() &&
+  const pulls=activity.branchEvidence ? [...activity.pulls,...activity.branchEvidence.pulls] : activity.pulls
+  const repository=project.repository.toLowerCase()
+  const matches=branch ? pulls.filter(p=>!p.merged && p.headRepository===repository &&
     p.headRefName===branch && (!issue || p.issues.includes(issue))) : []
   const pr=matches.length===1 && matches[0].branchIssue && (!issue || issue===matches[0].branchIssue) ? matches[0] : undefined
-  const stage=pr ? branchStage(pr,activity) : matches.length===1 ? 'Observed '+branchStage(matches[0],activity) :
+  const stage=matches.length===1 ? (pr ? '' : 'Observed ')+branchStage(matches[0],activity.base,pulls,repository) :
     matches.length ? 'Open PRs '+matches.map(p=>'#'+p.number).join(', ') : undefined
   issue ??= pr?.branchIssue
-  if (!issue) return stage ? {stage} : undefined
-  const row=activity.issues.find(item=>item.number===issue)
+  if (!issue) {
+    if (matches.length===1 && matches[0].goalLinkMissing) return {stage,timingHint:'Link the PR to its closing issue for an ETA.'}
+    return stage ? {stage} : undefined
+  }
+  const row=activity.issues.find(item=>item.number===issue) ?? activity.branchEvidence?.issues.find(item=>item.number===issue)
   const closed=activity.closedIssues?.find(item=>item.number===issue)
   if (closed) return row || pr ? undefined : {issue,closed:true,completedGoal:closed.completedGoal}
-  const counts=row?.subIssues
+  const counts=row?.subIssues ?? pr?.goalChecklist
   const checklist=counts && Number.isSafeInteger(counts.total) && Number.isSafeInteger(counts.completed) &&
     counts.total>0 && counts.completed>=0 && counts.completed<=counts.total ? counts : undefined
   if (!stage && !checklist) return
@@ -86,7 +91,10 @@ function issueProgress(project:Project|undefined, issue:number|undefined, now:nu
     estimate.percentComplete>=0 && estimate.percentComplete<100 && Number.isSafeInteger(estimate.samples) && estimate.samples>=3 &&
     Number.isSafeInteger(estimate.eta) && estimate.eta>now && estimate.eta-now<=7*86400_000 ? estimate : undefined
   const range=forecast?.etaLow && forecast.etaHigh ? [forecast.etaLow,forecast.etaHigh].map(at=>Math.max(0,Math.ceil((at-now)/60_000))) : undefined
-  return {issue,checklist,stage,forecastRemaining:forecast ? 100-forecast.percentComplete : undefined, samples:forecast?.samples,
+  const window=!gated && !forecast ? pr?.goalForecastRange : undefined
+  const timingHint=pr && pr.base!==activity.base ? 'ETA depends on the base branch merging.' :
+    pr?.baseStatus==='conflict' ? 'Resolve the merge conflict for an ETA.' : undefined
+  return {issue,checklist,stage,window,timingHint,forecastRemaining:forecast ? 100-forecast.percentComplete : undefined, samples:forecast?.samples,
     range:range?.join('–'),
     eta:gated ? undefined : forecast?.eta ?? (checklist && (!stage || pr?.goalEligible) ? row?.goalEta : undefined)}
 }

@@ -51,7 +51,7 @@ function samePayload(previous:unknown, next:unknown):boolean {
 function eligibleRepository(p:Project | undefined) { return !!p && p.local && !p.hidden && p.kind==='git' }
 function hasGoalEvidence(activity:RepositoryActivity) {
   return !!activity.closedIssues?.length || activity.issues.some(issue=>issue.subIssues || issue.goalEta) ||
-    activity.pulls.some(p=>p.branchIssue)
+    !!activity.branchEvidence?.issues.length || !!activity.branchEvidence?.pulls.some(p=>p.branchIssue) || activity.pulls.some(p=>p.branchIssue)
 }
 function goalEvidenceFresh(activity:RepositoryActivity,now:number) {
   return activity.observedAt<=now && now-activity.observedAt<branchFreshFor
@@ -221,13 +221,14 @@ function freshnessChanged(from:number, now:number) {
       Math.ceil((finish-from)/60_000)!==Math.ceil((finish-now)/60_000)
     const repository=activity.repository.toLowerCase()
     if (expiry) for (const issue of activity.closedIssues ?? []) changed.add(issue.number)
-    for (const issue of activity.issues) {
+    for (const issue of [...activity.issues,...(activity.branchEvidence?.issues ?? [])]) {
       if (expiry && (issue.subIssues || issue.goalEta) || issue.subIssues?.eta && crossed(issue.subIssues.eta) ||
           minuteChanged(issue.goalEta)) changed.add(issue.number)
     }
-    for (const pr of activity.pulls) {
+    for (const pr of [...activity.pulls,...(activity.branchEvidence?.pulls ?? [])]) {
       if (pr.merged || !pr.branchIssue || !pr.headRefName || pr.headRepository!==repository) continue
-      if (expiry || minuteChanged(pr.goalForecast?.eta) || changed.has(pr.branchIssue)) changedHeads.set(pr.headRefName,pr.branchIssue)
+      if (expiry || minuteChanged(pr.goalForecast?.eta) || minuteChanged(pr.goalForecastRange?.etaLow) ||
+          minuteChanged(pr.goalForecastRange?.etaHigh) || changed.has(pr.branchIssue)) changedHeads.set(pr.headRefName,pr.branchIssue)
     }
     if (!changed.size && !changedHeads.size) return false
     function headChanged(branch:string,issue?:number) {

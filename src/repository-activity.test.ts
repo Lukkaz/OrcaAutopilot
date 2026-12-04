@@ -130,6 +130,17 @@ test('only an unambiguous same-repository open head can identify a branch issue'
   }
 })
 
+test('a sole closing parent outside the issue page supplies its verified checklist',async()=>{
+  const source={nameWithOwner:'team/repo'}
+  const parent={state:'OPEN',number:83,repository:source,subIssuesSummary:{completed:3,total:5}}
+  const current={...pull,headRefName:'topic',headRepository:source,closingIssuesReferences:page([{number:83,repository:source}])}
+  const observe=async (changes:Record<string,unknown>)=>(await read({issues:page([],true),
+    open:page([{...current,goalIssue:{totalCount:1,nodes:[{...parent,...changes}]}}])})).pulls[0]
+  assert.deepEqual((await observe({})).goalChecklist,{completed:3,total:5})
+  for (const changes of [{repository:{nameWithOwner:'elsewhere/repo'}},{number:84},{state:'CLOSED'},{subIssuesSummary:{completed:7,total:5}}])
+    assert.equal((await observe(changes)).goalChecklist,undefined)
+})
+
 test('invalid inputs never execute gh and a different returned repository cannot supply rows', async () => {
   let calls = 0
   for (const id of ['https://github.com/team/repo', 'team/..', 'team/repo/issues', 'team/repo?x', 'team/repo\n', 'team/☃'])
