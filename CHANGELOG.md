@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.10
+
+- Added the MIT License to the source and release ZIP.
+- Rewrote the public installation and two-developer setup guides. Added a contributor guide and bug report form.
+
 ## 0.1.9
 
 - The team dashboard shows GitHub activity from developers working outside Autopilot. Open a repository to see its PR authors, target branches, head checks, review state, linked issues and shared-file warnings.

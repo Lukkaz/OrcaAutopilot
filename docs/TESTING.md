@@ -9,7 +9,7 @@ The development environment used Orca 1.4.287, Node.js 26.12.1 and npm 11.20.0. 
 | `npm run check` | Orca renders the panel scenarios. |
 | `npm run typecheck` | Orca generates SDK declarations and the pinned compiler checks the sources. |
 
-For live acceptance, record both contenders in a claim race, author and reviewer assignments, PR head, Actions jobs, merge actor and cleanup evidence. Record every operator intervention. The completed assisted run required manual submission of a multiline review prompt and reload recovery. [Fixture evidence](IMPLEMENTATION-STATUS.md)
+For live acceptance, record both contenders in a claim race, author and reviewer assignments, PR head, Actions jobs, merge actor and cleanup evidence. Record every operator intervention. An early pilot needed manual prompt submission. A later frozen build completed both agent assignments unattended, followed by a human merge and verified cleanup. [Frozen pilot](STUDIO-FROZEN.md) · [Fixture evidence](IMPLEMENTATION-STATUS.md)
 
 ## Package the committed revision
 
