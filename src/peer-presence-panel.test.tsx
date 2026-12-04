@@ -31,6 +31,8 @@ function fixture(localIndex:number, action?:(input:DashboardAction)=>DashboardSn
       agent:'codex',execution:'run-8',effort:{completedUnits:6,remainingUnits:4,percentRemaining:40,observedAt:now},
       validation:'',actions:[],dependencies:[],activity:[],retries:0}],
     claims:[{issue:8,installation:remote.id,execution:'run-8',developer:'Dev',branch:'work/playback',heartbeatAt:now,expiresAt:now+60_000}]}
+  shared.repositoryActivity={repository:target.fullName,base:'main',observedAt:now,pulls:[],partial:false,
+    issues:[{number:8,title:'Tune playback',url:'',assignees:[],labels:[],subIssues:{completed:1,total:9}}]}
   const inventory:ProjectInventory={partial:false,projects:[project],localStation:{name:local.name,at:now},
     nativeSessions:[{projectId:project.id,workspaceId:'native',workspaceName:'Native',branch:local.branch,
       title:null,local:true,provider:local.provider,state:'working',terminalId:'terminal'}]}
@@ -38,7 +40,7 @@ function fixture(localIndex:number, action?:(input:DashboardAction)=>DashboardSn
   const host=mockHost({requests:{
     'operator.selection':()=>null,'dashboard.inventory':()=>inventory,'dashboard.get':snapshot,
     'dashboard.overview':()=>({observedAt:now,partial:false,projects:[shared]}),
-    'dashboard.repositoryActivity':()=>({repository:target.fullName,base:'main',observedAt:now,pulls:[],issues:[],partial:false}),
+    'dashboard.repositoryActivity':()=>shared.repositoryActivity!,
     'dashboard.action':input=>{actions.push(input);if (!action) throw new Error('Unexpected action');return action(input)}
   }})
   return {host,local,remote,actions,shared}
@@ -58,8 +60,8 @@ test('both workstations see each other’s native branches and verified peer est
           assert.ok(view.find({type:'Text',text:selected ? provider+' · '+machine.name : project.name+' · '+provider}))
         }
         assert.equal(view.find({text:'Previous local name'}),null)
-        assert.equal(view.find({type:'Progress',label:'#8 estimated implementation effort remaining, 4 of 10 planned units'})?.props.value,40)
-        assert.equal(view.findAll({type:'Text',text:'No turn estimate reported'}).length,2)
+        assert.equal(view.find({type:'Progress',label:'#8 whole issue, 89% remaining, 1 of 9 sub-issues closed'})?.props.value,89)
+        assert.equal(view.findAll({type:'Text',text:'ETA unavailable'}).length,3)
         assert.equal(!!view.find(share),selected)
       }
       assert.deepEqual(actions,[])

@@ -20,7 +20,7 @@ Installing or updating also starts periodic cleanup for eligible merged branches
 
 ## What the team sees
 
-Choose **All** for currently active branches or select a project for individual assignments. Autopilot calculates remaining effort from the agent’s reported work units and forecasts its finish from recent progress. A directly launched agent can show the fraction of sub-issues closed on its linked GitHub issue. **Issue ETA** uses the pace of recent closures when they are consistent. **Turn ETA** uses earlier turns to estimate when the current agent turn will end. A waiting agent keeps its recent measurement on the project page with its ETA paused.
+Choose **All** for active branches or select a project to include waiting work. The percentage shows the share of the linked issue’s sub-issues still open. A completed parent issue shows **0%**. Under the bar, **ETA 18 min left** estimates time to parent completion from comparable completed issues in the same repository. A waiting branch pauses its ETA. An unlinked branch shows **ETA unavailable**.
 
 Open the same repository on both computers. Autopilot automatically shares the workstation name and active branches in writable private and internal repositories registered in Orca. For a public repository, each developer chooses whether to share. **Manage sharing** lets you stop future reports for a repository. [Team setup](docs/TEAM-SETUP.md)
 
@@ -31,9 +31,9 @@ The pipeline below combines issues and PRs from visible local GitHub projects, n
 | **Connected development team** | See the workstation, active branch and agent doing the work. |
 | **Live task pipeline** | See the current head’s checks and human reviews, including skipped jobs. A PR can pass its checks and still conflict with the target branch. |
 | **Shared files** | Follow links between open PRs touching the same files on the same base branch. This includes PRs created outside Orca. |
-| **Agent progress** | See the reported work remaining, completed sub-issues, or a labeled native-turn forecast. An ETA pauses when the agent needs input. |
+| **Agent progress** | See the share of a linked issue’s checklist remaining and an estimated time to issue completion when comparable history is available. |
 
-<img src="docs/images/studio-sidebar.png" alt="Two active branches. The assigned agent has 38% of its planned work remaining. The other agent has an estimated 25% of its current turn remaining. Both show a forecast finish time." width="360">
+<img src="docs/images/studio-sidebar.png" alt="Branch progress on two workstations. Keyboard navigation shows 80% remaining with an estimated 18 minutes left. The branch pager shows page 1 of 2." width="360">
 
 *The native All view with two fictional projects.*
 

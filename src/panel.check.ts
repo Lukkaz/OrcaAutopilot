@@ -9,7 +9,9 @@ const activity:RepositoryActivity={repository,base:'main',observedAt,partial:fal
     head:'a'.repeat(40),base:'main',draft:false,merged:false,review:'REVIEW_REQUIRED',checks:'SUCCESS',issues:[82],overlaps:[145]},
     {number:145,title:'Update runner image',url:'https://github.com/'+repository+'/pull/145',author:'dan',
       head:'b'.repeat(40),base:'main',draft:false,merged:false,review:'NONE',checks:'PENDING',issues:[],overlaps:[144]}],
-  issues:[{number:82,title:'Restore Windows cache',url:'https://github.com/'+repository+'/issues/82',assignees:['mira'],labels:['taken']}]}
+  issues:[{number:42,title:'Resume interrupted builds',url:'https://github.com/'+repository+'/issues/42',assignees:['mira'],
+    labels:[],subIssues:{completed:2,total:8}},
+    {number:82,title:'Restore Windows cache',url:'https://github.com/'+repository+'/issues/82',assignees:['mira'],labels:['taken']}]}
 const issues:DashboardTask[]=[
   {id:'issue-42',issue:'#42',title:'Resume interrupted builds',stage:'active',state:'IMPLEMENTING',role:'author',agent:'codex',execution:'execution-42',
     effort:{completedUnits:5,remainingUnits:3,percentRemaining:38,observedAt:observedAt-2*60_000},eta:observedAt+4*60_000,
@@ -23,7 +25,8 @@ const preview:Overview={observedAt,partial:false,projects:[{
   projectId:'tools',repository:'studio/build-tools',policy:{base:'main',branchProtection:'enabled',mode:'assisted'},
   tasks:issues,claims:[{issue:42,installation:'workstation-2',developer:'Mira',execution:'execution-42',branch:'feat/resume-builds',
     heartbeatAt:observedAt,expiresAt:observedAt+10*60_000}],
-  stations:[{id:'workstation-2',name:'Studio desktop',assigned:1,at:observedAt-60_000}],
+  stations:[{id:'workstation-2',name:'Studio desktop',assigned:1,at:observedAt-60_000,branches:[
+    {branch:'fix/runner-image',provider:'claude'},{branch:'fix/windows-cache',provider:'codex'}]}],
   sources:{tasks:'current',claims:'current',stations:'current'}
 }]}
 
@@ -35,7 +38,7 @@ export default defineCheck({
       {id:'web',name:'Studio web',kind:'git',local:true,hidden:false,workspaces:2,working:1,waiting:0,partial:false}],
       nativeSessions:[{projectId:'web',workspaceId:'web-nav',workspaceName:'Navigation',branch:'feat/keyboard-nav',local:true,
         title:'Keyboard navigation',provider:'codex',state:'working',terminalId:'web-terminal',
-        forecast:{percentRemaining:25,finishAt:observedAt+120_000,observedAt,samples:8}}],localStation:{name:'Studio laptop',at:observedAt},partial:false},
+        linkedIssue:{repository:'studio/web',number:16},forecast:{percentRemaining:25,finishAt:observedAt+120_000,observedAt,samples:8}}],localStation:{name:'Studio laptop',at:observedAt},partial:false},
     'dashboard.get':{revision:observedAt,repositoryId:null,repositories:[],onboarded:false,mode:'observe',status:'Idle',
       settingsEditable:false,readiness:[],permissions:[],modes:[],controls:[],tasks:[],activity:[],audit:[]},
     'dashboard.overview':{...preview,projects:[
@@ -43,7 +46,7 @@ export default defineCheck({
       {projectId:'web',repository:'studio/web',observationOnly:true,tasks:[],claims:[],stations:[],
         sources:{tasks:'unavailable',claims:'unavailable',stations:'unavailable'},repositoryActivityStatus:'current',
         repositoryActivity:{repository:'studio/web',base:'main',observedAt,partial:false,pulls:[],issues:[
-          {number:16,title:'Keyboard navigation',url:'https://github.com/studio/web/issues/16',assignees:['alex'],labels:[],updatedAt:observedAt-60_000}]}}
+          {number:16,title:'Keyboard navigation',url:'https://github.com/studio/web/issues/16',assignees:['alex'],labels:['accessibility'],subIssues:{completed:2,total:10},goalEta:observedAt+18*60_000,updatedAt:observedAt-60_000}]}}
     ]}
   }},
   agentEstimate:{requests:{

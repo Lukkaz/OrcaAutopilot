@@ -16,8 +16,7 @@ export function freshForecast(value:unknown,now:number) {
     now<value.finishAt ? value : undefined
 }
 
-export function finishTime(at:number,now:number) {
-  const date=new Date(at)
-  return date.toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit',
-    ...(date.toDateString()===new Date(now).toDateString() ? {} : {month:'short',day:'numeric'})})
+export function relativeEta(at:number|undefined,now:number) {
+  if (at===undefined || !Number.isSafeInteger(at) || at<=now || at-now>7*86400_000) return 'ETA unavailable'
+  return 'ETA '+Math.ceil((at-now)/60_000)+' min left'
 }

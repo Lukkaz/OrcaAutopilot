@@ -19,6 +19,12 @@ The two-developer fixture at `27224a8` observed eight projects. Per installation
 
 On Orca 1.4.287 for Windows, a private disposable repository received a workstation heartbeat on the first worker poll with fresh storage at `27c47ab`. Two isolated native plugins used one Windows host and one GitHub login. An independent read-only plugin saw the named workstation with zero assignments. The operator had not started the scheduler or selected Share. After Stop sharing and unloading both fixtures, the presence branch remained at `514c2ed`.
 
+## Whole-issue branch progress
+
+On Windows with Orca 1.4.287, the SDK-mounted compactTeam fixture based on `857c494` showed an 80% checklist with **ETA 18 min left**, a peer checklist with **ETA unavailable**, and the first of two branch pages. The 360-pixel README image uses the installed Orca renderer with fictional data. The repository activity tests use completed parent issues and include their final acceptance interval in the forecast. Production prediction error has not been measured.
+
+On the same Windows checkout, calling `readRepositoryActivity('Lukkaz/OrcaAutopilot')` through Node and the signed-in GitHub CLI returned two open issues, twelve completed parents and zero eligible forecasts. The GraphQL response was complete. The read used the existing bounded repository request.
+
 ## 0.1.18 project activity and issue browsing
 
 On December 4, 2026, an authenticated read of the affected repository returned 94 open issues. The 0.1.17 project tab displayed the size of its first 40-item response. On Windows with Orca 1.4.287, an SDK-mounted project tab used live GitHub responses and traversed all 19 pages. Its 94 distinct issue numbers matched an independent `gh issue list --state open --limit 500 --json number` read. The three responses held 40, 40 and 14 issues, and the last page disabled **Next items**.
@@ -33,7 +39,7 @@ The bug hunt on base `ff4e222` reproduced a peer clock 20 seconds ahead hiding a
 
 ## 0.1.16 progress and branch collection
 
-On Windows with Orca Desktop 1.4.287, the desktop renderer displayed an assignment with 38% of its work remaining and a separate native turn with a 25% estimated remaining duration. Each had its own labeled finish time. The 360-pixel screenshot in the README uses fictional projects and controlled observations. Mounted regressions cover a newer waiting report superseding a live ETA on a second workstation.
+On Windows with Orca Desktop 1.4.287, the desktop renderer displayed an assignment with 38% of its work remaining and a separate native turn with a 25% estimated remaining duration. Each had its own labeled finish time. Mounted regressions cover a newer waiting report superseding a live ETA on a second workstation.
 
 In a private disposable GitHub repository, a developer-authored PR merged after the collector's baseline. Three real CI checks passed. The production collector verified the unchanged head, removed its local and remote source branch, then ran again. The second pass deleted zero refs. Full ref snapshots preserved all unrelated branches. The pilot used one Windows machine and one GitHub account. [Cleanup verification](BRANCH-CLEANUP.md#verification)
 

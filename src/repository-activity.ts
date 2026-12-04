@@ -20,6 +20,8 @@ export type RepositoryActivity = {
   closedIssues?: RepositoryActivity['issues']
   closedPulls?: RepositoryActivity['pulls']
   issues: {updatedAt?: number; number: number; title: string; url: string; assignees: string[]; labels: string[];
+    completedGoal?: true; goalEta?: number;
+    /** Older snapshots may carry a child-only extrapolation in subIssues.eta. */
     subIssues?: {completed: number; total: number; eta?: number}}[]
   pulls: {
     updatedAt?: number; number: number; title: string; url: string; author: string; head: string; base: string
@@ -37,8 +39,8 @@ const dayMs = 24 * 60 * 60_000
 const recentActivityMs = 30 * 24 * 60 * 60 * 1000
 const issueFields = `totalCount edges { cursor } pageInfo { hasNextPage }
       nodes {
-        number title updatedAt stateReason subIssuesSummary { completed total }
-        subIssues(first:${childLimit}) { nodes { id state stateReason closedAt } pageInfo { hasNextPage } }
+        number title updatedAt stateReason issueDependenciesSummary { blockedBy } closedByPullRequestsReferences(first:1) { totalCount } subIssuesSummary { completed total }
+        subIssues(first:${childLimit}) { nodes { id state stateReason closedAt issueDependenciesSummary { blockedBy } } pageInfo { hasNextPage } }
         labels(first:${detailLimit}) { nodes { name } pageInfo { hasNextPage } }
         assignees(first:${detailLimit}) { nodes { login } pageInfo { hasNextPage } }
       }`
@@ -52,7 +54,8 @@ const query = `query RepositoryActivity($owner:String!, $name:String!) {
     id nameWithOwner defaultBranchRef { name }
     issues(first:${issueLimit}, states:[OPEN], orderBy:{field:UPDATED_AT,direction:DESC}) { ${issueFields} }
     closedIssues:issues(first:${closedLimit}, states:[CLOSED], orderBy:{field:UPDATED_AT,direction:DESC}) {
-      nodes { number title updatedAt subIssuesSummary { completed total }
+      nodes { number title updatedAt closedAt stateReason subIssuesSummary { completed total }
+        subIssues(first:${childLimit}) { nodes { id state stateReason closedAt } pageInfo { hasNextPage } }
         labels(first:${detailLimit}) { nodes { name } pageInfo { hasNextPage } }
         assignees(first:${detailLimit}) { nodes { login } pageInfo { hasNextPage } }
       } pageInfo { hasNextPage }
@@ -101,34 +104,61 @@ function completePage(connection: unknown, limit: number) {
   return Array.isArray(page.nodes) && page.nodes.length <= limit && record(page.pageInfo).hasNextPage === false
 }
 
-// The summary can still support a progress bar when the individual closures cannot support a rate.
-function checklistEta(connection: unknown, completed: number, total: number, now: number): number | undefined {
-  if (completed < 3 || completed === total || total > childLimit) return
-  const {nodes: children, pageInfo} = record(connection)
-  if (record(pageInfo).hasNextPage !== false || !Array.isArray(children) || children.length !== total) return
+// Compare the same checklist milestone with completed parent issues in this repository.
+// Parent closure includes any work after the last child closes.
+function milestone(node: Node, now: number) {
+  const {completed, total} = record(node.subIssuesSummary)
+  if (typeof completed !== 'number' || !Number.isSafeInteger(completed) || completed < 2 ||
+      !positive(total) || total < completed || total > childLimit || !completePage(node.subIssues, childLimit) ||
+      !completePage(node.labels, detailLimit)) return
+  const labels = (record(node.labels).nodes as Node[]).map(label => record(label).name)
+  if (!labels.length || !labels.every((label):label is string => typeof label === 'string' && !!label && label.length <= 80) ||
+      !labels.some(label => !/^ai:|^(?:ready|taken|working|review|complete)$/i.test(label)) ||
+      labels.some(label => /blocked|waiting|needs.(?:input|approval|review|decision)|on.hold/i.test(label))) return
+  const children = record(node.subIssues).nodes as Node[]
+  if (children.length !== total) return
   const ids = new Set<string>()
-  const closures: number[] = []
+  const closures:number[] = []
   for (const child of children) {
-    const {id, state, stateReason, closedAt} = record(child)
+    const {id, state, stateReason, closedAt, issueDependenciesSummary} = record(child)
     if (typeof id !== 'string' || !id || ids.has(id)) return
     ids.add(id)
-    if (state === 'OPEN' && closedAt === null && stateReason === null) continue
+    if (state === 'OPEN' && stateReason === null && closedAt === null && record(issueDependenciesSummary).blockedBy === 0) continue
     const at = sourceTime(closedAt)
     if (state !== 'CLOSED' || stateReason !== 'COMPLETED' || at === undefined || at > now) return
     closures.push(at)
   }
-  if (closures.length !== completed) return
+  if (closures.length === completed && new Set(closures).size===completed) return {scope:JSON.stringify(labels.sort()), total, closures:closures.sort((a,b)=>a-b)}
+}
 
-  // Use up to four recent intervals, rejecting batch closures and widely varying gaps.
-  const recent = closures.filter(at => now - at <= 7 * dayMs).sort((a, b) => a - b).slice(-5)
-  if (recent.length < 3) return
-  const intervals = recent.slice(1).map((at, i) => at - recent[i]).sort((a, b) => a - b)
-  if (intervals[0] < 60_000 || intervals.at(-1)! > 2 * intervals[0]) return
-  const cadence = (intervals[Math.floor(intervals.length / 2)] + intervals[Math.floor((intervals.length - 1) / 2)]) / 2
-  const last = recent.at(-1)!
-  if (now - last >= Math.min(2 * cadence, dayMs)) return
-  const eta = last + Math.round(cadence * (total - completed))
-  if (eta > now && eta - now <= 7 * dayMs) return eta
+function parentCompletionEta(node:Node, history:Node[], now:number) {
+  if (node.stateReason !== null || record(node.issueDependenciesSummary).blockedBy !== 0 ||
+      record(node.closedByPullRequestsReferences).totalCount !== 0) return
+  const current = milestone(node, now)
+  if (!current || current.closures.length === current.total) return
+  const index = current.closures.length - 1
+  const last = current.closures[index]
+  const span = last - current.closures[0]
+  if (span < 60_000 || now-last >= dayMs || span > 7*dayMs) return
+  const durations:number[] = []
+  const seen = new Set<number>()
+  for (const parent of history) {
+    if (!positive(parent.number) || parent.number === node.number || seen.has(parent.number)) return
+    seen.add(parent.number)
+    const finish = sourceTime(parent.closedAt)
+    if (parent.stateReason !== 'COMPLETED' || finish === undefined || finish > now || now-finish > recentActivityMs) continue
+    const sample = milestone(parent, now)
+    if (!sample || sample.scope !== current.scope || sample.total !== current.total ||
+        sample.closures.length !== sample.total || sample.closures.at(-1)! > finish) continue
+    const sampleSpan = sample.closures[index] - sample.closures[0]
+    if (sampleSpan < span/2 || sampleSpan > span*2) continue
+    durations.push(finish - sample.closures[index])
+  }
+  if (durations.length < 3) return
+  durations.sort((a,b)=>a-b)
+  const shortest = durations[0], longest = durations.at(-1)!
+  if (shortest < 60_000 || longest > 2*shortest || longest > 7*dayMs || now-last >= shortest) return
+  return last + Math.round((durations[Math.floor(durations.length/2)] + durations[Math.floor((durations.length-1)/2)])/2)
 }
 
 function checkState(context: Node) {
@@ -314,10 +344,10 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
     const valid = typeof completed === 'number' && Number.isSafeInteger(completed) && completed >= 0 &&
       typeof total === 'number' && Number.isSafeInteger(total) && total >= completed
     if (!valid) result.partial = true
-    const eta = open && valid && !responsePartial && node.stateReason === null
-      ? checklistEta(node.subIssues, completed, total, result.observedAt) : undefined
+    const finish = sourceTime(node.closedAt)
+    const completedGoal = !open && node.stateReason === 'COMPLETED' && finish !== undefined && finish <= result.observedAt
     return {number: node.number, ...updated(node), title: literal(node.title, 256), url: prefix + '/issues/' + node.number,
-      ...(valid && total > 0 ? {subIssues: {completed, total, ...(eta !== undefined && {eta})}} : {}),
+      ...(completedGoal && {completedGoal:true as const}), ...(valid && total > 0 ? {subIssues: {completed, total}} : {}),
       assignees: labels(node.assignees, 'login'), labels: labels(node.labels, 'name')}
   }
   const connection=record(repo.issues)
@@ -414,5 +444,17 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
   result.closedPulls = []
   collect(result.closedIssues,repo.closedIssues,closedLimit,12 * 1024,node=>recent(node) ? issue(node) : undefined)
   collect(result.closedPulls,repo.closedPulls,closedLimit,12 * 1024,node=>recent(node) ? pull(node,false,true) : undefined)
+  // Open PRs can wait indefinitely on review or merge. An incomplete PR feed cannot rule that out.
+  if (!responsePartial && !openPartial && result.pulls.every(pr=>pr.merged || !pr.pathsPartial) &&
+      Array.isArray(record(repo.closedIssues).nodes)) {
+    const history = (record(repo.closedIssues).nodes as unknown[]).slice(0,closedLimit).map(record)
+    const completeLinks = (open.nodes as Node[]).every(pr=>completePage(record(pr).closingIssuesReferences,detailLimit))
+    for (const row of result.issues) {
+      const node = openIssues.find(issue=>issue.number===row.number)
+      if (!completeLinks || !node || result.pulls.some(pr=>!pr.merged && pr.issues.includes(row.number))) continue
+      const eta = parentCompletionEta(node,history,result.observedAt)
+      if (eta !== undefined) row.goalEta = eta
+    }
+  }
   return result
 }

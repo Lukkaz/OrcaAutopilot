@@ -1,3 +1,4 @@
+import {itemPager} from './item-pager'
 import { atom, Badge, Box, Button, host, Link, List, ListItem, plugin, read, Row, set, Stack, Tab, Tabs, Text, type Tone } from 'orca'
 import type { DashboardTask } from './protocol'
 import type { IssuePageResult, RepositoryActivity } from './repository-activity'
@@ -410,10 +411,6 @@ export function repositoryWork(work:RepositoryWork, projectId?:string|null, visi
           ? 'GitHub’s open-issue total is unavailable. Refresh the project to try again.'
           : 'Loaded '+issues.length+' of '+shownIssueTotal+' open issues. Refresh the project to load more.'}</Text>}
       {group.key==='issues' && saved?.error && <Text size="xs" tone="warning">{saved.error}</Text>}
-      {pages>1 && <Row justify="between" align="center">
-        <Button size="xs" variant="ghost" disabled={!current || (group.key==='issues' && saved?.pending)} onPress={()=>changePage(current-1,group.key)}>Previous items</Button>
-        <Text size="xs" muted>{current+1} / {pages}</Text>
-        <Button size="xs" variant="ghost" disabled={current+1>=pages || (group.key==='issues' && saved?.pending)} onPress={()=>changePage(current+1,group.key)}>Next items</Button>
-      </Row>}
+      {itemPager(current,pages,next=>changePage(next,group.key),group.key==='issues' && saved?.pending)}
   </Stack>
 }

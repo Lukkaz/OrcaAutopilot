@@ -42,7 +42,8 @@ test('uses one host-pinned read with independent PR feeds and literal observatio
     assert.deepEqual(args.slice(6), ['-f', 'owner=team', '-f', 'name=repo'])
     assert.ok(args[5].startsWith('query=query '))
     assert.equal(args[5].match(/subIssuesSummary\s*\{ completed total \}/g)?.length, 2)
-    assert.equal(args[5].match(/subIssues\(first:12\) \{ nodes \{ id state stateReason closedAt \} pageInfo \{ hasNextPage \} \}/g)?.length, 1)
+    assert.equal(args[5].match(/subIssues\(first:12\)/g)?.length, 2)
+    assert.ok(args[5].includes('issueDependenciesSummary { blockedBy }'))
     assert.ok(args[5].includes('states:[OPEN]') && args[5].includes('states:[MERGED]'))
     assert.ok(!/mutation|headRefName|labels:\s*\[/i.test(args[5]))
     return JSON.stringify({data: {repository: {...repo,
@@ -96,21 +97,55 @@ test('an empty checklist has no progress and a malformed checklist has no measur
 function checklist(anchor: number, minutes = [32, 23, 11, 1], remaining = 2) {
   const closed = minutes.map((ago, i) => ({id:'c'+i,state:'CLOSED',stateReason:'COMPLETED',
     closedAt:new Date(anchor - ago * 60_000).toISOString()}))
-  const open = Array.from({length:remaining},(_,i) => ({id:'o'+i,state:'OPEN',stateReason:null,closedAt:null}))
-  return {...issue, stateReason:null, subIssuesSummary:{completed:closed.length,total:closed.length+remaining},
+  const open = Array.from({length:remaining},(_,i) => ({id:'o'+i,state:'OPEN',stateReason:null,closedAt:null,issueDependenciesSummary:{blockedBy:0}}))
+  return {...issue, issueDependenciesSummary:{blockedBy:0}, closedByPullRequestsReferences:{totalCount:0}, labels:page([{name:'accessibility'}]), stateReason:null, subIssuesSummary:{completed:closed.length,total:closed.length+remaining},
     subIssues:{nodes:[...open,...closed.reverse()],pageInfo:{hasNextPage:false}}}
 }
 
-test('the task ETA uses the median measured completion interval anchored to the last closure', async () => {
-  const now = Date.now()
-  const sample = checklist(now)
-  const eta = now - 60_000 + 2 * 10 * 60_000
-  const activity = await read({issues:page([sample]),closedIssues:page([{...sample,updatedAt:new Date(now).toISOString()}])})
-  assert.deepEqual(activity.issues[0].subIssues,{completed:4,total:6,eta})
-  assert.deepEqual(activity.closedIssues?.[0].subIssues,{completed:4,total:6})
-  assert.ok(!JSON.stringify(activity).includes('closedAt'))
-  const minimum = checklist(now,[21,9,1],1)
-  assert.deepEqual((await read({issues:page([minimum])})).issues[0].subIssues,{completed:3,total:4,eta:now+9*60_000})
+test('forecasts parent closure from completed same-scope parents at the same checklist milestone', async () => {
+  const now=Date.now(), minute=60_000
+  const sample=checklist(now,[21,11,1],1)
+  const history=[1,2,3].map((number,i)=>{
+    const end=now-(i+1)*86400_000
+    return {...checklist(end,[40,30,20,10],0),number,stateReason:'COMPLETED',closedAt:new Date(end).toISOString(),
+      updatedAt:new Date(end).toISOString()}
+  })
+  const run=(parents:unknown[],openPrs:unknown[]=[])=>read({issues:page([sample]),closedIssues:page(parents),open:page(openPrs)})
+  const activity=await run(history)
+  assert.equal(activity.issues[0].goalEta,now+19*minute)
+  assert.deepEqual(activity.issues[0].subIssues,{completed:3,total:4})
+  assert.ok(activity.closedIssues?.every(parent=>parent.completedGoal && parent.goalEta===undefined))
+  for (const different of [
+    {number:1}, {number:7}, {stateReason:'NOT_PLANNED'}, {labels:page([{name:'another area'}])},
+    {subIssuesSummary:{completed:3,total:3}}, {subIssues:page([],true)},
+    {closedAt:new Date(now).toISOString()}, {closedAt:history[0].subIssues.nodes[0].closedAt}
+  ]) assert.equal((await run([history[0],history[1],{...history[2],...different}])).issues[0].goalEta,undefined)
+  for (const blockers of [null,{blockedBy:1},{}]) {
+    const blocked={...sample,issueDependenciesSummary:blockers}
+    const waitingChild={...sample,subIssues:page(sample.subIssues.nodes.map(child=>child.state==='OPEN' ?
+      {...child,issueDependenciesSummary:blockers} : child))}
+    for (const current of [blocked,waitingChild]) {
+      const observation=await read({issues:page([current]),closedIssues:page(history),open:page([])})
+      assert.equal(observation.issues[0].goalEta,undefined)
+    }
+  }
+  for (const links of [null,{totalCount:1}]) {
+    const observed=await read({issues:page([{...sample,closedByPullRequestsReferences:links}]),closedIssues:page(history),open:page([])})
+    assert.equal(observed.issues[0].goalEta,undefined)
+  }
+  assert.equal((await run(history,[pull])).issues[0].goalEta,undefined)
+  for (const current of [
+    {...sample,labels:page([{name:'needs approval'}])},
+    {...sample,subIssues:page(sample.subIssues.nodes,true)},
+    checklist(now,[44,34,24],1), checklist(now,[30,20,10],0),
+    {...sample,stateReason:'REOPENED'}
+  ]) {
+    const observed=await read({issues:page([current]),closedIssues:page(history),open:page([])})
+    assert.equal(observed.issues[0].goalEta,undefined)
+    assert.deepEqual(observed.issues[0].subIssues,current.subIssuesSummary)
+  }
+  assert.equal((await run(history.slice(0,2))).issues[0].goalEta,undefined)
+  assert.equal((await run([])).issues[0].goalEta,undefined)
 })
 
 test('partial or contradictory evidence withholds the task ETA and preserves the reported bar', async () => {

@@ -689,7 +689,7 @@ test('live scans keep expanded PR details while progress, ownership and expirati
     owner='Ren'
     activity={...activity,pulls:activity.pulls.map(pr=>({...pr,checks:'FAILURE',checkNote:''}))}
     await view.post('dashboard.inventoryChanged',inventory)
-    assert.ok(view.find({text:'20% remaining'}))
+    assert.ok(view.find({text:'ETA unavailable'}))
     assert.ok(view.find({type:'Text',text:/Ren · codex/}))
     assert.ok(view.find({type:'Row',text:'Studio desktop Connected'}))
     assert.ok(view.find({text:'Checks failed'}))
@@ -697,7 +697,7 @@ test('live scans keep expanded PR details while progress, ownership and expirati
 
     now=estimateAt+15*60_000
     await view.post('dashboard.inventoryChanged',inventory)
-    assert.ok(view.find({text:'Awaiting work report'}))
+    assert.ok(view.find({text:'ETA unavailable'}))
     assert.equal(view.find({type:'Progress'}),null)
     now+=60_000
     await view.post('dashboard.inventoryChanged',inventory)
@@ -813,7 +813,7 @@ test('inventory events refresh active estimates once per interval and back off o
   } finally { Date.now=originalNow; await view?.unmount() }
 })
 
-test('remaining effort follows the current assignment across aggregate and selected views',async()=>{
+test('assignment milestones alone cannot establish whole-issue progress in either view',async()=>{
   const now=Date.now()
   const task:DashboardTask={id:'task-8',issue:'#8',title:'Rebuild search index',stage:'active',state:'IMPLEMENTING',role:'author',execution:'test',
     effort:{percentRemaining:40,completedUnits:6,remainingUnits:4,observedAt:now},validation:'Awaiting review',
@@ -829,36 +829,36 @@ test('remaining effort follows the current assignment across aggregate and selec
     'dashboard.get':()=>dashboard,'dashboard.inventory':()=>inventory,
     'dashboard.overview':()=>({observedAt:1,partial:false,projects:[]})
   }})})
-  const bar={type:'Progress' as const,label:'#8 estimated implementation effort remaining, 4 of 10 planned units'}
+  const bar={type:'Progress' as const}
   function checkAssignmentHeader() {
     assert.ok(view.find({type:'Row',text:/Rebuild search index.*Implementing/}))
     assert.ok(view.find({type:'Text',text:'Studio Desktop'}))
     assert.equal(view.find({type:'Row',text:'Mira Connected'}),null)
   }
   checkAssignmentHeader()
-  assert.equal(view.findAll(bar).length,1)
-  assert.equal(view.find(bar)?.props.value,40)
-  assert.ok(view.find({text:'40% remaining'}))
+  assert.equal(view.findAll(bar).length,0)
+  assert.equal(view.find(bar),null)
+  assert.ok(view.find({text:'ETA unavailable'}))
   await chooseProject(view,'Example')
   checkAssignmentHeader()
-  assert.equal(view.find(bar)?.props.value,40)
+  assert.equal(view.find(bar),null)
   await view.press({label:'Inspect #8'})
-  assert.equal(view.findAll(bar).length,1)
+  assert.equal(view.findAll(bar).length,0)
   async function change(next:Partial<DashboardTask>) {
     dashboard={...dashboard,revision:dashboard.revision+1,tasks:[{...task,...next}]}
     await view.post('dashboard.changed',dashboard)
   }
   await change({effort:{...task.effort!,observedAt:now-16*60_000}})
   assert.equal(view.find(bar),null)
-  assert.ok(view.find({text:'Awaiting work report'}))
+  assert.ok(view.find({text:'ETA unavailable'}))
   await change({state:'Paused / IMPLEMENTING'})
   assert.equal(view.find(bar),null)
   assert.equal(view.find({type:'Text',text:'story/search-index'}),null)
   await change({state:'REVIEWING',stage:'review',role:'reviewer',effort:undefined})
   assert.equal(view.find({type:'Progress'}),null)
-  assert.ok(view.find({text:'Awaiting work report'}))
+  assert.ok(view.find({text:'ETA unavailable'}))
   await change({state:'REVIEWING',stage:'review',role:'reviewer',effort:{...task.effort!,completedUnits:10,remainingUnits:0,percentRemaining:0}})
-  assert.equal(view.find({type:'Progress',label:'#8 estimated review effort remaining, 0 of 10 planned units'})?.props.value,0)
+  assert.equal(view.find(bar),null)
   assert.ok(view.find({type:'Badge',text:'Reviewing'}))
   await change({stage:'complete',state:'COMPLETE'})
   assert.equal(view.find({type:'Progress'}),null)
