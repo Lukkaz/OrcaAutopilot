@@ -101,13 +101,16 @@ jobs:
           if ! gh release view "$tag" --json id >/dev/null; then
             gh release create "$tag" --verify-tag --draft --title "Autopilot $VERSION" --generate-notes
           fi
-          if [ "$(gh release view "$tag" --json isDraft --jq .isDraft)" = true ]; then
+          draft=$(gh release view "$tag" --json isDraft --jq .isDraft)
+          if [ "$draft" = true ]; then
             gh release upload "$tag" "$file" SHA256SUMS --clobber
           fi
           mkdir verified
           gh release download "$tag" --pattern "$file" --pattern SHA256SUMS --dir verified
           cmp "$file" "verified/$file"
           cmp SHA256SUMS verified/SHA256SUMS
-          if [ "$(gh release view "$tag" --json isDraft --jq .isDraft)" = true ]; then
+          if [ "$draft" = true ]; then
             gh release edit "$tag" --draft=false
           fi
+          test "$(gh release view "$tag" --json isDraft --jq .isDraft)" = false
+          test "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" = "$GITHUB_SHA"
