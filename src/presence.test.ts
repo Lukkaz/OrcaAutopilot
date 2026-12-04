@@ -163,6 +163,25 @@ function presenceRepo() {
   return {gh,files,get commits(){return commits}}
 }
 
+test('an active agent count can change on a shared branch without changing its legacy heartbeat format',async()=>{
+  const remote=presenceRepo(), now=Date.now()
+  const own={id,at:now-125_000,assigned:0,name:'Studio',branches,workingAgents:3}
+  await syncPresence(remote.gh,repo.id,own)
+  assert.deepEqual(await syncPresence(remote.gh,repo.id),[own])
+  assert.deepEqual(remote.files.get('.orca-autopilot-presence-v2.json'),[{id,at:own.at,assigned:0}])
+  const next={...own,at:now-62_000,workingAgents:2}
+  await syncPresence(remote.gh,repo.id,next)
+  assert.deepEqual(await syncPresence(remote.gh,repo.id),[next])
+  await assert.rejects(syncPresence(remote.gh,repo.id,{...next,workingAgents:0}),/Invalid workstation sample/)
+  const idle={...next,at:now,branches:[],workingAgents:0}
+  await syncPresence(remote.gh,repo.id,idle)
+  assert.deepEqual(await syncPresence(remote.gh,repo.id),[idle])
+  assert.equal(currentNames([idle],now+3*presenceInterval)[0].workingAgents,undefined)
+  const path='.orca-autopilot-branches-v1/'+id+'.json'
+  remote.files.set(path,{...remote.files.get(path) as object,id:peerId})
+  assert.equal((await syncPresence(remote.gh,repo.id))[0].workingAgents,undefined)
+})
+
 test('two readers see scoped estimates and a paused issue while old readers see working branches only',async()=>{
   const remote=presenceRepo(), now=Date.now()
   const at=now-62_000

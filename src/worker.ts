@@ -1168,6 +1168,10 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       }
       sample.at=Date.now()
       sample.branches=branches
+      const project=local.projects.find(p=>p.id===profile.project && p.kind==='git' && p.local && !p.hidden)
+      const count=project?.localWorking
+      if (count!==undefined && Number.isSafeInteger(count) && count>=branches.filter(b=>!b.state).length)
+        sample.workingAgents=count
       if (!complete) sample.branchesPartial=true
     }
     return sample
