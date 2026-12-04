@@ -18,7 +18,7 @@ Keep **All** first in the project picker and list the projects alphabetically. A
 
 Task rows should identify the repository and issue, show the observed stage, and lead to the available validation evidence and PR. A GitHub claim identifies the owner. A joined pull request can establish a merge or check outcome. A local reviewer receipt can establish an independent AI review of a specific commit. When evidence is missing, the dashboard should say what is unknown. A native agent finishing a session cannot establish that an issue was reviewed or merged.
 
-Workstation presence is opt-in for each repository. Report assigned or observed activity without a configurable slot ceiling, worker quota, or invented progress percentage. The project selector and native session inventory remain available before a developer connects a GitHub repository.
+Share workstation activity automatically in writable private and internal repositories registered in Orca. Ask once per account and repository before sharing publicly, and preserve an explicit stop. Report assigned or observed activity and its measured or estimated remaining work. The project selector and native session inventory remain available before a developer connects a GitHub repository.
 
 The dashboard must include a team's existing GitHub issues and PRs, including branches created outside Autopilot. Identify each PR author, target branch, submitted review, exact-head check evidence and observed overlaps with other open PRs. Surface incomplete reads. An ordinary GitHub issue can appear on the dashboard before a maintainer designates it for execution. Each installation retains control of its own credentials and scheduler.
 
