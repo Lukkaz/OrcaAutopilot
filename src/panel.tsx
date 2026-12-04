@@ -700,7 +700,6 @@ export function setup(ctx: PanelContext) {
     }))
   resetOperatorSelection()
   set(taskPage,0)
-  set(openQueue,null)
   const version=++returnVersion
   let focus:Promise<void>|undefined
   let returning:Promise<TasksReturnResult|null>|undefined
@@ -798,7 +797,6 @@ const expandedTask = atom<string | null>(null)
 type ProjectScreen = 'activity'|OperatorIntent['kind']
 const drawer = atom<ProjectScreen|null>(null)
 const taskPage = atom(0)
-const openQueue = atom<{scope:string;page:number}|null>(null)
 const studioReport = atom<{key:string; report:import('./studio').StudioReport} | null>(null)
 
 function studioReadiness(intent:OperatorIntent, pending: boolean) {
@@ -834,8 +832,8 @@ function glyph(src: string, size: number) {
   return <Box width={size} height={size} shrink={false}><Image src={src} size="full" fit="contain" alt=""/></Box>
 }
 
-function headlineMetric(label:string,value:string,caption?:string,onPress?:()=>void) {
-  return <List><ListItem onPress={onPress}><Box gap="xs" minWidth={0}>
+function headlineMetric(label:string,value:string,caption?:string) {
+  return <List><ListItem><Box gap="xs" minWidth={0}>
     <Text size="xs" muted>{label}</Text>
     <Heading>{value}</Heading>
     {caption && <Text size="xs" muted>{caption}</Text>}
@@ -860,12 +858,6 @@ function metricStrip(tasks:DashboardTask[],work:RepositoryWork,complete:boolean,
   }
   const queued=number(observedCount,completeQueue,observed)
   const active=number(evidence.active,evidence.activeComplete,evidence.activeObserved)
-  const scope=JSON.stringify([projectId,repository?.toLowerCase()])
-  const selection=read(openQueue)
-  const opened=selection?.scope===scope
-  const pages=Math.max(1,Math.ceil(rows.length/5))
-  const page=Math.min(opened ? selection.page : 0,pages-1)
-  const safe=repository && /^[\w.-]+\/[\w.-]+$/.test(repository)
   const totals=taskTotals(tasks)
   const partial=!complete || work.partial || !!work.unavailable || work.loading
   const reviewCount=totals.Review+work.totals.Review
@@ -873,24 +865,12 @@ function metricStrip(tasks:DashboardTask[],work:RepositoryWork,complete:boolean,
   const observedMerges=new Set(work.merged.map(row=>row.pr.number)).size
   const exactMerges=activity && mergedTotal(activity,observedMerges)
   const mergedDisplay=!visible ? '\u2014' : exactMerges!==undefined ? String(exactMerges) : observedMerges ? observedMerges+'+' : '\u2014'
-  return <Stack gap="sm"><Grid columns={4} gap="sm">
-    {headlineMetric('Queued',queued,opened ? 'Hide queue' : 'Show queue',()=>set(openQueue,opened ? null : {scope,page:0}))}
+  return <Grid columns={4} gap="sm">
+    {headlineMetric('Queued',queued)}
     {headlineMetric('Active',active,evidence.activeComplete ? 'Working agents' : evidence.activeObserved ? 'Working agents observed' : 'Agent count unavailable')}
     {headlineMetric('Review',reviewDisplay)}
     {headlineMetric('Merged',mergedDisplay)}
-  </Grid>{opened && <Card title="Project work queue"><Stack gap="sm">
-    <Text>{(completeQueue ? rows.length+' distinct work items' : observed ? 'At least '+observedCount+' distinct work items' : 'Work count unavailable')+
-      ' \u00b7 GitHub merge queue: '+(depth===undefined ? 'unavailable' : depth+' admitted')}</Text>
-    {!completeQueue && <Text size="xs" muted>{observedCount>rows.length ? 'Details available for '+rows.length+' items.' : 'Some project work sources are incomplete.'}</Text>}
-    {completeQueue && !rows.length && <Text muted>No work is queued.</Text>}
-    {rows.slice(page*5,(page+1)*5).map(row=><Stack key={row.key} gap="xs">
-      <Row gap="xs" wrap><Text weight="semibold">{row.title}</Text><Badge>{row.state}</Badge></Row>
-      {row.detail && <Text size="xs" muted>{row.detail}</Text>}
-      {safe && <Row gap="sm" wrap>{row.pr && <Link href={'https://github.com/'+repository+'/pull/'+row.pr}>{'PR #'+row.pr}</Link>}
-        {row.issue && <Link href={'https://github.com/'+repository+'/issues/'+row.issue}>{'Issue #'+row.issue}</Link>}</Row>}
-    </Stack>)}
-    {pageControls(page,pages,n=>set(openQueue,{scope,page:n}),'queue items')}
-  </Stack></Card>}</Stack>
+  </Grid>
 }
 
 const stageTones:Record<DashboardTask['stage'],Tone> = {
@@ -1231,7 +1211,6 @@ function displayProject(id:string|null,refresh=true) {
   set(expandedTask,null)
   set(drawer,null)
   set(taskPage,0)
-  set(openQueue,null)
   set(error,'')
   resetRepositoryView()
   resetBranchPage()

@@ -530,7 +530,7 @@ test('All exposes the unified pipeline directly and project selection opens item
     'dashboard.action':()=>fresh,'dashboard.repositoryActivity':({projectId})=>{assert.equal(projectId,local.id);return activity}
   }})})
   const verify=async()=>{
-    assert.ok(view.find({type:'Grid',text:/Queued 2 Show queue\s*Active\s*2\s*Working agents\s*Review\s*1\s*Merged\s*1/}))
+    assert.ok(view.find({type:'Grid',text:/Queued 2\s*Active\s*2\s*Working agents\s*Review\s*1\s*Merged\s*1/}))
     const row={type:'ListItem',text:/^#144 Restore Windows cache.*Merge conflict.*@mira/}
     await view.toggle({type:'Collapsible',label:'GitHub contributors'})
     assert.ok(view.find({type:'Row',text:/@mira\s*1 open PR/}))
@@ -576,7 +576,7 @@ test('a tracked issue owns its linked pull and partial metrics stay lower bounds
   assert.equal(view.find({type:'Row',text:'Live task pipeline GitHub'})?.props.justify,'between')
   assert.equal(view.find({type:'Link',text:'GitHub'})?.props.href,'https://github.com/studio/tools')
   assert.equal(view.find({type:'Link',text:'PR #144'}),null)
-  assert.ok(view.find({type:'Grid',text:/Queued 2\+ Show queue\s*Active\s*2\+\s*Working agents observed/}))
+  assert.ok(view.find({type:'Grid',text:/Queued 2\+\s*Active\s*2\+\s*Working agents observed/}))
   assert.deepEqual(view.findAll({type:'Tab'}).map(option=>option.label),['Open PRs 1','Issues 3','Merged 0'])
   assert.ok(view.find({type:'ListItem',text:/^#144 Restore Windows cache/}))
   assert.equal(view.find({text:'Partial repository activity'}),null)
@@ -1663,7 +1663,7 @@ test('Atlas open PRs count as distinct work even with capped history and no nati
     try {
       await chooseProject(view,'Example')
       const baseline=loads
-      const grid=view.find({type:'Grid',text:/Queued 9 Show queue\s*Active\s*2\s*Working agents/})
+      const grid=view.find({type:'Grid',text:/Queued 9\s*Active\s*2\s*Working agents/})
       assert.ok(grid)
       const cells=view.findAll({type:'ListItem'}).filter(item=>item.path.startsWith(grid.path+'/'))
       assert.equal(cells.length,4)
@@ -1673,16 +1673,14 @@ test('Atlas open PRs count as distinct work even with capped history and no nati
         assert.deepEqual(title?.props,{size:'xs',muted:true})
         const values=view.findAll({type:'Heading'}).filter(node=>node.path.startsWith(cell.path+'/'))
         assert.equal(values.length,1)
-        assert.equal(!!cell.props.onPress,index===0)
+        assert.equal(cell.props.onPress,undefined)
       }
-      await view.press({type:'ListItem',text:'Queued 9 Show queue'})
-      assert.ok(view.find({type:'Text',text:/distinct work items.*GitHub merge queue/}))
-      assert.ok(view.find({text:/9 distinct work items.*GitHub merge queue: 0 admitted/}))
-      assert.ok(view.find({type:'Link',text:/PR #20[0-8]/}))
-      await view.press({type:'Button',text:'Next queue items'})
-      assert.ok(view.find({text:'Waiting on base'}))
-      await view.press({type:'ListItem',text:'Queued 9 Hide queue'})
-      assert.equal(view.find({type:'Text',text:/distinct work items.*GitHub merge queue/}),null)
+      const tile={type:'ListItem',text:'Queued 9'} as const
+      assert.ok(view.find(tile))
+      const before=view.tree()
+      await assert.rejects(view.press(tile))
+      assert.deepEqual(view.tree(),before)
+      assert.equal(view.find({type:'Card',text:/Project work queue/}),null)
       assert.equal(loads,baseline)
       await chooseProject(view,'All')
       assert.equal(view.find({type:'Grid'}),null)
@@ -1704,8 +1702,7 @@ test('project distinguishes an observed zero and a lower bound and never adds ad
     }})})
     try {
       await chooseProject(view,'Example')
-      await view.press({type:'ListItem',text:'Queued '+expected+' Show queue'})
-      assert.ok(view.find({text:new RegExp('GitHub merge queue: '+(depth===undefined ? 'unavailable' : depth+' admitted'))}))
+      assert.ok(view.find({type:'ListItem',text:'Queued '+expected}))
       assert.ok(view.find({type:'Grid',text:/Active\s*0\s*Working agents/}))
     } finally {await view.unmount()}
   }
