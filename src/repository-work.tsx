@@ -16,7 +16,7 @@ export function resetRepositoryView() {
   set(linkedPage,null)
 }
 
-function pullState(pr:Pull):{label:string;priority:number} {
+export function pullState(pr:Pull):{label:string;priority:number} {
   if (pr.merged) return {label:'Merged',priority:5}
   if (pr.baseStatus==='conflict') return {label:'Merge conflict',priority:-1}
   if (pr.baseStatus==='behind') return {label:'Update branch',priority:0}

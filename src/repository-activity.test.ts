@@ -174,5 +174,6 @@ test('recent closed activity keeps source timestamps and is separate from open w
   assert.deepEqual(activity.closedPulls?.map(p=>[p.number,p.updatedAt,p.merged]),[[21,Date.parse(recent),false]])
   assert.equal(activity.issues.length,1)
   assert.equal(activity.issues[0].updatedAt,undefined)
+  assert.equal(Object.hasOwn(activity.issues[0],'updatedAt'),false)
   assert.deepEqual(activity.pulls.map(p=>p.number),[12])
 })

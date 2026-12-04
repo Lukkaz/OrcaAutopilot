@@ -1,5 +1,11 @@
 # Implementation status
 
+## Compact All preview
+
+All shows workstations with active branches and one timeline sorted by item update across visible local GitHub projects. Switching Git origins drops the former journal and retains read-only access to the newly verified repository. Onboarding and scheduling remain per project. Undated items sort last. Incomplete GitHub reads are marked in the panel.
+
+The local candidate for issue 16 builds on `31259be`. On Windows with Orca Desktop 1.4.287, `npm run verify` passed 278 plugin tests, 18 script tests, five native render checks and TypeScript. The isolated read-only preview returned 65 dated source items across seven readable GitHub repositories. UI checks used the real desktop sidebar and a separately labeled fictional fixture to exercise both the reported-percentage and estimating states.
+
 ## Workstation dashboard in 0.1.11
 
 The production panel reads the Orca workspace inventory, local assignment journal, shared ownership records and GitHub activity. Each workstation row shows its current assignments. A remaining-effort bar requires a recent estimate for the current agent assignment. Project workflow controls are available under **Workflow policies**.

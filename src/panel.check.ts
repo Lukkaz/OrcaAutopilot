@@ -21,7 +21,7 @@ const issues:DashboardTask[]=[
 ]
 const preview:Overview={observedAt,partial:false,projects:[{
   projectId:'tools',repository:'studio/build-tools',policy:{base:'main',branchProtection:'enabled',mode:'assisted'},
-  tasks:issues,claims:[{issue:42,installation:'workstation-2',developer:'Mira',execution:'execution-42',
+  tasks:issues,claims:[{issue:42,installation:'workstation-2',developer:'Mira',execution:'execution-42',branch:'feat/resume-builds',
     heartbeatAt:observedAt,expiresAt:observedAt+10*60_000}],
   stations:[{id:'workstation-2',assigned:1,at:observedAt-60_000}],
   sources:{tasks:'current',claims:'current',stations:'current'}
@@ -29,6 +29,22 @@ const preview:Overview={observedAt,partial:false,projects:[{
 
 export default defineCheck({
   fresh: {},
+  compactTeam:{requests:{
+    'dashboard.inventory':{projects:[
+      {id:'tools',name:'Build tools',kind:'git',local:true,hidden:false,workspaces:3,working:0,waiting:0,partial:false},
+      {id:'web',name:'Studio web',kind:'git',local:true,hidden:false,workspaces:2,working:1,waiting:0,partial:false}],
+      nativeSessions:[{projectId:'web',workspaceId:'web-nav',workspaceName:'Navigation',branch:'feat/keyboard-nav',local:true,
+        title:'Keyboard navigation',provider:'codex',state:'working',terminalId:'web-terminal'}],partial:false},
+    'dashboard.get':{revision:observedAt,repositoryId:null,repositories:[],onboarded:false,mode:'observe',status:'Idle',
+      settingsEditable:false,readiness:[],permissions:[],modes:[],controls:[],tasks:[],activity:[],audit:[]},
+    'dashboard.overview':{...preview,projects:[
+      {...preview.projects[0],tasks:issues.map((task,i)=>({...task,activityAt:observedAt-(i+2)*60_000})),repositoryActivity:activity},
+      {projectId:'web',repository:'studio/web',observationOnly:true,tasks:[],claims:[],stations:[],
+        sources:{tasks:'unavailable',claims:'unavailable',stations:'unavailable'},repositoryActivityStatus:'current',
+        repositoryActivity:{repository:'studio/web',base:'main',observedAt,partial:false,pulls:[],issues:[
+          {number:16,title:'Keyboard navigation',url:'https://github.com/studio/web/issues/16',assignees:['alex'],labels:[],updatedAt:observedAt-60_000}]}}
+    ]}
+  }},
   agentEstimate:{requests:{
     'dashboard.inventory':{projects:[{id:'tools',name:'Build tools',kind:'git',local:true,hidden:false,workspaces:3,
       working:1,waiting:0,partial:false}],partial:false},

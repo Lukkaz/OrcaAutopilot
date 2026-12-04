@@ -34,7 +34,8 @@ async function sharedSources(repo:string, read:Readers) {
 function summary(task:DashboardTask,repository:string): DashboardTask {
   const pr = projectPull(task.pr,repository)
   const effort = parseReportedEffort(task.effort)
-  return { ...taskIdentity(task), activityAt:latestTime(task.activityAt), id:display(task.id,128), issue:display(task.issue,28), title:display(task.title,140),
+  const activityAt=latestTime(task.activityAt)
+  return { ...taskIdentity(task), ...(activityAt===undefined ? {} : {activityAt}), id:display(task.id,128), issue:display(task.issue,28), title:display(task.title,140),
     state:display(task.state,72), stage:task.stage, retries:task.retries, validation:display(task.validation,180),
     ...(pr ? {pr} : {}),
     ...(task.agent ? {agent:display(task.agent,48)} : {}),
@@ -183,10 +184,15 @@ export async function readOverview(profiles:Profile[],directory:Directory,read:R
     if (local) bindings.push({local,row,profile})
     else overview.partial=true
   }
-  await each(bindings,async ({local,row,profile})=>{
+  await each(bindings,async binding=>{
+    const {local,row,profile}=binding
     const repo=await read.origin(local.path).catch(()=>undefined)
-    if (repo && repo===display(repo,160) && (!profile || profile.consent===repo)) row.repository=repo
-    else overview.partial=true
+    if (!repo || repo!==display(repo,160)) { overview.partial=true; return }
+    row.repository=repo
+    if (profile && profile.consent!==repo) {
+      delete binding.profile
+      row.observationOnly=true
+    }
   })
   // Use actual UTF-8 header sizes so short names do not crowd later projects out of the reply.
   let headers=128

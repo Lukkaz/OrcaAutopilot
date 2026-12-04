@@ -162,13 +162,14 @@ export function agentRoster(stations:readonly RosterStation[],projects:readonly 
 
 const branchPage = atom(0)
 const branchesPerPage = 3
-type BranchRow = {station:string; branch:string; project:string; provider?:string; task?:DashboardTask; claimed:boolean}
+type BranchRow = {station:string; branch:string; projectId:string; project:string; provider?:string; task?:DashboardTask; claimed:boolean}
 
 export function compactTeamRoster(stations:readonly RosterStation[], projects:readonly Project[], inventory:ProjectInventory|null,
     pausedProject?:string) {
   const now=Date.now()
   const rows:BranchRow[]=[]
-  const localSessions=(inventory?.nativeSessions ?? []).filter(s=>s.local===true)
+  const visibleProjects=new Set(inventory?.projects.filter(p=>p.local && !p.hidden && p.kind==='git').map(p=>p.id))
+  const localSessions=(inventory?.nativeSessions ?? []).filter(s=>s.local===true && visibleProjects.has(s.projectId))
   const projectNames=new Map(inventory?.projects.map(p=>[p.id,p.name]))
   const stationByKey=new Map(stations.map(s=>[s.key,s]))
   const sessionKey=(project:string,workspace:string,terminal:string)=>JSON.stringify([project,workspace,terminal])
@@ -180,11 +181,12 @@ export function compactTeamRoster(stations:readonly RosterStation[], projects:re
     const native=task.journal && task.nativeSession
     const key=native && sessionKey(project.projectId,native.workspace,native.terminal)
     const session=key ? sessionIndex.get(key) : undefined
-    if (session && key && (claim || project.projectId===pausedProject || task.state.startsWith('Paused / '))) linked.add(key)
+    const paused=project.projectId===pausedProject || task.state.startsWith('Paused / ')
+    if (key && (paused || (claim && claim.expiresAt<=now))) linked.add(key)
     const role=task.state==='REVIEWING' ? 'reviewer' : 'author'
     if (!assignmentRoles.has(task.state) || task.role!==role || !['active','review'].includes(task.stage) ||
         !claim || claim.expiresAt<=now || claim.heartbeatAt>now || task.execution!==claim.execution ||
-        project.sources.claims!=='current' || project.sources.tasks!=='current') continue
+          project.sources.claims!=='current' || (!task.journal && project.sources.tasks!=='current')) continue
     const local=claim.installation===project.localInstallation
     if (local && project.projectId===pausedProject) continue
     const station=local?'local':claim.installation
@@ -197,32 +199,54 @@ export function compactTeamRoster(stations:readonly RosterStation[], projects:re
     const branch=session?.branch || claim.branch
     // A terminal may be reused by a different provider while the old journal is still present.
     const providerMatches=!session || providerName(session.provider)===providerName(task.agent)
-    if (branch) rows.push({station,branch,project:projectNames.get(project.projectId) || project.repository,
-      provider:session?.provider || task.agent,task:providerMatches ? task : undefined,claimed:!session?.branch})
+    if (branch) {
+      if (key) linked.add(key)
+      rows.push({station,branch,projectId:project.projectId,project:projectNames.get(project.projectId) || project.repository,
+        provider:session?.provider || task.agent,task:providerMatches ? task : undefined,claimed:!session?.branch})
+    }
   }
   for (const session of localSessions) {
     if (session.state!=='working' || !session.branch) continue
     if (session.terminalId && linked.has(sessionKey(session.projectId,session.workspaceId,session.terminalId))) continue
-    rows.push({station:'local',branch:session.branch,project:projectNames.get(session.projectId) ||
+    rows.push({station:'local',branch:session.branch,projectId:session.projectId,project:projectNames.get(session.projectId) ||
       projects.find(p=>p.projectId===session.projectId)?.repository || 'Unknown project',provider:session.provider,claimed:false})
   }
   rows.sort((a,b)=>Number(b.station==='local')-Number(a.station==='local') ||
     a.station.localeCompare(b.station) || a.project.localeCompare(b.project) || a.branch.localeCompare(b.branch))
-  const page=Math.min(read(branchPage),Math.max(0,Math.ceil(rows.length/branchesPerPage)-1))
+  const byBranch=new Map<string,BranchRow[]>()
+  for (const row of rows) {
+    const key=JSON.stringify([row.station,row.projectId,row.branch])
+    const members=byBranch.get(key)
+    if (members) members.push(row)
+    else byBranch.set(key,[row])
+  }
+  const branches=[...byBranch.values()]
+  const page=Math.min(read(branchPage),Math.max(0,Math.ceil(branches.length/branchesPerPage)-1))
   const start=page*branchesPerPage
   return <Stack gap="xs">
-    {rows.slice(start,start+branchesPerPage).map((row,i)=><Box key={String(start+i)} gap="xs" minWidth={0}>
-      {(i===0 || rows[start+i-1].station!==row.station) &&
-        <Text weight="semibold" size="sm" truncate>{stationByKey.get(row.station)?.title ||
-          (row.station==='local'?'This workstation':'Workstation '+row.station.slice(0,8))}</Text>}
-      <Text size="sm" weight="medium" truncate>{row.claimed?'Execution branch · '+row.branch:row.branch}</Text>
-      {compactEffort(row.project+' · '+(providerName(row.provider) || 'Unknown agent'),row.task)}
-    </Box>)}
-    {rows.length===0 && <Text muted size="sm">No active branches reported.</Text>}
-    {rows.length>branchesPerPage && <Row gap="xs" align="center">
+    {branches.slice(start,start+branchesPerPage).map((members,i)=>{
+      const row=members[0]
+      const unmanaged=new Map<string,number>()
+      for (const member of members) if (!member.task) {
+        const name=providerName(member.provider) || 'Unknown agent'
+        unmanaged.set(name,(unmanaged.get(name) ?? 0)+1)
+      }
+      return <Box key={JSON.stringify([row.station,row.projectId,row.branch])} gap="xs" minWidth={0}>
+      {(i===0 || branches[start+i-1][0].station!==row.station) &&
+        <Row gap="xs" align="center"><Box width={16} height={16} shrink={false}>
+          <Image src="assets/workstation.png" size="full" fit="contain" alt=""/></Box>
+          <Text weight="semibold" size="sm" truncate>{stationByKey.get(row.station)?.title ||
+            (row.station==='local'?'This workstation':'Workstation '+row.station.slice(0,8))}</Text></Row>}
+      <Text size="sm" weight="medium" truncate>{row.claimed && row.task?.role==='reviewer'?'Under review · '+row.branch:row.branch}</Text>
+      {members.filter(member=>member.task).map(member=><Box key={member.task!.id}>{compactEffort(
+        [row.project,providerName(member.provider),members.length>1?member.task?.issue:undefined].filter(Boolean).join(' · '),member.task)}</Box>)}
+      {unmanaged.size>0 && compactEffort(row.project+' · '+[...unmanaged].map(([name,count])=>count===1?name:name+' ×'+count).join(', '))}
+    </Box>})}
+    {branches.length===0 && <Text muted size="sm">No active branches reported.</Text>}
+    {branches.length>branchesPerPage && <Row gap="xs" align="center">
       {page>0 && <Button size="xs" variant="ghost" onPress={()=>set(branchPage,page-1)}>Previous branches</Button>}
-      <Text muted size="xs">{start+1}–{Math.min(start+branchesPerPage,rows.length)} of {rows.length}</Text>
-      {start+branchesPerPage<rows.length && <Button size="xs" variant="ghost" onPress={()=>set(branchPage,page+1)}>Next branches</Button>}
+      <Text muted size="xs">{start+1}–{Math.min(start+branchesPerPage,branches.length)} of {branches.length}</Text>
+      {start+branchesPerPage<branches.length && <Button size="xs" variant="ghost" onPress={()=>set(branchPage,page+1)}>Next branches</Button>}
     </Row>}
     {inventory?.nativeSessionsPartial && <Text muted size="xs">Orca session inventory is incomplete.</Text>}
   </Stack>

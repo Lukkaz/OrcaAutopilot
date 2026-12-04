@@ -15,7 +15,7 @@ export type NativeSession = {
 }
 
 const sessionLimit = 160
-const priority = {blocked: 0, waiting: 1, working: 2, done: 3}
+const priority = {working: 0, blocked: 1, waiting: 2, done: 3}
 
 function label(value: string | null | undefined, width: number) {
   // Drop path-bearing labels in full: native paths may contain spaces.

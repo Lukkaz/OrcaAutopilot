@@ -161,6 +161,28 @@ function compact(projects:OverviewProject[],sessions:NativeSession[]=[],stations
   return mount(()=><Stack>{compactTeamRoster(stations,projects,inventory,pausedProject)}</Stack>)
 }
 
+test('All groups simultaneous native agents on one branch and hides sessions outside the visible project scope',async()=>{
+  const work=session('atlas','w',{branch:'fix/search',provider:'codex'})
+  const v=await compact([], [work,{...work,workspaceId:'w2',terminalId:'other'},
+    {...work,projectId:'absent',branch:'hidden-private-branch'}])
+  assert.equal(v.findAll({type:'Text',text:'fix/search'}).length,1)
+  assert.ok(v.find({text:'Atlas · Codex ×2'}))
+  assert.equal(v.find({text:'hidden-private-branch'}),null)
+  assert.equal(v.findAll({text:'Estimating…'}).length,1)
+  await v.unmount()
+})
+
+test('a partial ledger still shows confirmed local branch activity without attaching an unverified estimate',async()=>{
+  const owned=task(8,'Working',{journal:true,nativeSession:{workspace:'w',terminal:'term'}})
+  const run=project('atlas',[owned],[claim(8,'mine',{branch:'claimed'})])
+  run.sources.claims='partial'
+  const v=await compact([run],[session('atlas','w',{branch:'observed'})])
+  assert.ok(v.find({text:'observed'}))
+  assert.ok(v.find({text:'Estimating…'}))
+  assert.equal(v.find({type:'Progress'}),null)
+  await v.unmount()
+})
+
 test('All pairs the exact working review session with its own estimate and branch',async()=>{
   const review=task(8,'Review parser',{journal:true,state:'REVIEWING',stage:'review',role:'reviewer',agent:'Claude',workspace:'author-tree',
     nativeSession:{workspace:'review-tree',terminal:'owned'},effort:{completedUnits:10,remainingUnits:0,percentRemaining:0,observedAt:Date.now()}})
@@ -213,15 +235,15 @@ test('All labels owner-reported execution branches, requires current matching ro
   assert.ok(v.find({text:'Mira'}))
   assert.equal(v.find({text:'Historical'}),null)
   assert.equal(v.find({text:'This workstation'}),null)
-  assert.ok(v.find({text:'Execution branch · story/1'}))
+  assert.ok(v.find({text:'story/1'}))
   assert.equal(v.findAll({text:'Estimating…'}).length,2)
   assert.equal(v.findAll({type:'Progress'}).length,1)
-  assert.equal(v.find({text:'Execution branch · story/4'}),null)
+  assert.equal(v.find({text:'story/4'}),null)
   await v.press({text:'Next branches'})
-  assert.ok(v.find({text:'Execution branch · story/4'}))
-  assert.equal(v.findAll({text:/Execution branch/}).length,1)
+  assert.ok(v.find({text:'story/4'}))
+  assert.equal(v.findAll({type:'Text',text:/^story\//}).length,1)
   await v.press({text:'Previous branches'})
-  assert.ok(v.find({text:'Execution branch · story/1'}))
+  assert.ok(v.find({text:'story/1'}))
   assert.deepEqual(v.errors,[])
   await v.unmount()
 })

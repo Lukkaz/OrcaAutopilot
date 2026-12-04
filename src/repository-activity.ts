@@ -223,11 +223,11 @@ export async function readRepositoryActivity(repository: string, gh: GhRunner = 
   function updated(node:Node) {
     const at=sourceTime(node.updatedAt)
     if (at===undefined) result.partial=true
-    return at
+    return at===undefined ? {} : {updatedAt:at}
   }
   function issue(node:Node) {
     if (!positive(node.number)) { result.partial = true; return }
-    return {number: node.number, updatedAt:updated(node), title: literal(node.title, 256), url: prefix + '/issues/' + node.number,
+    return {number: node.number, ...updated(node), title: literal(node.title, 256), url: prefix + '/issues/' + node.number,
       assignees: labels(node.assignees, 'login'), labels: labels(node.labels, 'name')}
   }
   collect(result.issues, repo.issues, issueLimit, 40 * 1024, issue)
@@ -250,7 +250,7 @@ export async function readRepositoryActivity(repository: string, gh: GhRunner = 
     }
     const baseStatus = node.mergeable === 'CONFLICTING' || node.mergeStateStatus === 'DIRTY' ? 'conflict' :
       node.mergeStateStatus === 'BEHIND' ? 'behind' : node.mergeStateStatus === 'BLOCKED' ? 'blocked' : undefined
-    return {number: node.number, updatedAt:updated(node), title: literal(node.title, 256), url: prefix + '/pull/' + node.number,
+    return {number: node.number, ...updated(node), title: literal(node.title, 256), url: prefix + '/pull/' + node.number,
       ...(!merged && baseStatus ? {baseStatus} : {}),
       author: node.author === null ? '' : literal(record(node.author).login, 80),
       head: node.headRefOid, base: node.baseRefName, draft: node.isDraft, merged,
@@ -292,7 +292,7 @@ export async function readRepositoryActivity(repository: string, gh: GhRunner = 
   }
   collect(result.pulls, repo.merged, mergedLimit, 20 * 1024, node => pull(node, true))
   // Independent bounded windows preserve open work and include recent closing activity.
-  const recent = (node:Node) => (updated(node) ?? -Infinity) >= result.observedAt - recentActivityMs
+  const recent = (node:Node) => (updated(node).updatedAt ?? -Infinity) >= result.observedAt - recentActivityMs
   result.closedIssues = []
   result.closedPulls = []
   collect(result.closedIssues,repo.closedIssues,closedLimit,12 * 1024,node=>recent(node) ? issue(node) : undefined)

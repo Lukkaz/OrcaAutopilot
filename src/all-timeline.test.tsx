@@ -1,0 +1,68 @@
+import { assert, test } from 'orca/testing'
+import { timelineRows } from './all-timeline'
+import type { DashboardTask, OverviewProject } from './protocol'
+import type { RepositoryActivity } from './repository-activity'
+
+function project(name:string):OverviewProject {
+  const repository='studio/'+name
+  return {projectId:name,repository,tasks:[],claims:[],stations:[],sources:{tasks:'current',claims:'current',stations:'current'},
+    repositoryActivity:{repository,base:'main',observedAt:1000,partial:false,issues:[],pulls:[]}}
+}
+const issue=(number:number,updatedAt?:number)=>({number,title:'Issue '+number,url:'',labels:[],assignees:[],updatedAt})
+function pull(number:number,updatedAt:number,issues:number[]=[]):RepositoryActivity['pulls'][number] {
+  return {number,title:'Pull '+number,url:'',updatedAt,issues,head:'a'.repeat(40),base:'main',
+    draft:false,merged:false,review:'NONE',checks:'PENDING',author:'sam'}
+}
+function task(number:number,activityAt?:number):DashboardTask {
+  return {id:'task-'+number,issue:'#'+number,title:'Managed '+number,state:'BLOCKED',stage:'blocked',
+    actions:[],activity:[],dependencies:[],retries:0,validation:'',activityAt}
+}
+
+test('All uses strict item recency across projects, kinds and states, with undated tasks last',()=>{
+  const tools=project('tools'), api=project('api')
+  tools.tasks=[task(9),task(3,12)]
+  tools.repositoryActivity!.issues=[issue(3,60),issue(2,90)]
+  tools.repositoryActivity!.pulls=[pull(7,80)]
+  tools.repositoryActivity!.closedPulls=[pull(4,70)]
+  api.repositoryActivity!.closedIssues=[issue(3,65)]
+  api.repositoryActivity!.observedAt=5000
+  const list=()=>timelineRows([api,tools]).map(row=>row.key)
+  const expected=['studio/tools/issues/2','studio/tools/pull/7','studio/tools/pull/4','studio/api/issues/3','studio/tools/issues/3','studio/tools/issues/9']
+  assert.deepEqual(list(),expected)
+  tools.repositoryActivity!.observedAt=10000
+  assert.deepEqual(list(),expected)
+})
+
+test('All joins same-repository GitHub work, honors a managed PR binding, and deduplicates cloned projects',()=>{
+  const tools=project('tools'), api=project('api')
+  const tracked={...task(3,10),pr:'https://github.com/studio/tools/pull/6'}
+  tools.tasks=[tracked]
+  tools.repositoryActivity!.issues=[issue(3,11),issue(5,75)]
+  tools.repositoryActivity!.pulls=[pull(6,95),pull(7,100,[3]),pull(8,68,[5])]
+  api.repositoryActivity!.issues=[issue(3,98)]
+  const clone={...tools,projectId:'clone'}
+  const rows=timelineRows([tools,clone,api])
+  assert.deepEqual(rows.map(row=>[row.key,row.updatedAt,row.pulls]),[
+    ['studio/tools/pull/7',100,undefined],['studio/api/issues/3',98,undefined],
+    ['studio/tools/issues/3',95,[6]],['studio/tools/issues/5',75,[8]]])
+  assert.equal(rows[2].title,'Managed 3')
+})
+
+test('a newer closed PR retains the older open PR and a tracked task opens its actual checkout',()=>{
+  const original=project('tools')
+  original.repositoryActivity!.issues=[issue(8,20)]
+  original.repositoryActivity!.pulls=[pull(11,40,[8])]
+  original.repositoryActivity!.closedPulls=[pull(12,100,[8])]
+  const clone={...original,projectId:'agent-checkout',tasks:[{...task(5,90),journal:true as const}]}
+  const [joined,managed]=timelineRows([original,clone])
+  assert.deepEqual(joined.pulls,[12,11])
+  assert.equal(joined.status,'1 open PR')
+  assert.equal(joined.updatedAt,100)
+  assert.equal(managed.projectId,'agent-checkout')
+})
+
+test('All drops repository observations after an origin mismatch and rejects invalid repository identities',()=>{
+  const projectA=project('tools')
+  projectA.repositoryActivity!.issues=[issue(1,123)]
+  assert.deepEqual(timelineRows([{...projectA,repository:'studio/replacement'},{...projectA,repository:'untrusted/path/extra'}]),[])
+})
