@@ -12,7 +12,7 @@ import { freemem } from 'node:os'
 import { metadata, provider, requireClaimPaths } from './metadata'
 import { GitHub, MergeReservationContention, ScopeContention, acquisitionExcluded, checksPassed, type AcquisitionAttempt, type Claim, type GhRunner } from './github'
 import { createExecution } from './execution'
-import { RetryableRead, safeRead, checkMergeConflict, issueBranch, worktreeName, PipelineController, type PipelineRun, type PipelineTask, type PipelineConfig } from './pipeline'
+import { RetryableRead, safeRead, checkMergeConflict, hasOperatorApproval, issueBranch, worktreeName, PipelineController, type PipelineRun, type PipelineTask, type PipelineConfig } from './pipeline'
 import { dependencies, githubRead, command, verifyDesignation } from './policy'
 import { readConfig } from './config'
 import { ingest, nextScan, type IntakeClock } from './intake'
@@ -60,12 +60,18 @@ export function publicationRecovery(expectedHead: string, recordedPr: number | u
   if (!found) return 'retry'
   return found.state === 'OPEN' && found.headRefOid === expectedHead && remoteHead === expectedHead ? 'adopt' : 'hold'
 }
-function actions(t: PipelineTask): TaskAction[] {
+function supervisedRun(run:PipelineRun|null,ctx:Context|null) {
+  return run?.status==='running' && run.config.assisted===true && ctx?.runId===run.config.id &&
+    ctx.supervised===true && !!ctx.policy.guardedQueue
+}
+function actions(t: PipelineTask, supervised=false): TaskAction[] {
   if (t.pending === 'cleanup' && t.phase === 'blocked') return ['retry']
   if (t.pending === 'review' && t.phase === 'blocked' && !t.reviewIntent?.launching) return ['retry']
   if (t.pending) return []
   if (t.phase === 'blocked') return t.retryPhase ? ['retry'] : []
   if (t.paused) return ['queue']
+  if (supervised && t.phase==='approval' && !t.submittedHead && t.risk!=='high' && t.pr && t.head && t.head===t.approvedHead)
+    return ['approve','pause']
   if (t.phase === 'queued') return ['cancel','pause']
   if (['complete','cancelled'].includes(t.phase)) return []
   return ['pause']
@@ -369,7 +375,8 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
       const ctx = await context(c)
       const claim = await safeRead('Verify PR claim',() => observationClaim(t,ctx))
       if (!t.pr || (await safeRead('Read claimed PR',() => gh.findPr(claim.branch,ctx.base)))?.number !== t.pr) throw new Error('PR identity changed')
-      const planning = c.assisted===false && t.phase!=='cleanup' && !t.submittedHead && !!t.head && t.head===t.approvedHead
+      const planning = (c.assisted===false || (ctx.supervised===true && hasOperatorApproval(c,t))) &&
+        t.phase!=='cleanup' && !t.submittedHead && !!t.head && t.head===t.approvedHead
       const previous = t.admission?.head===t.head ? t.admission : undefined
       const pr = await safeRead('Read PR checks',() => gh.checks(t.pr!,planning && !previous))
       if(pr.number!==t.pr) throw new Error('PR check identity changed')
@@ -395,12 +402,20 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
       if ((metadata(t.body ?? '').risk ?? t.risk) === 'high') return 'waiting'
       const ctx = await context(c)
       const guarded = ctx.policy.guardedQueue
-      if (c.assisted !== false || ctx.supervised || !guarded || !t.pr) throw new Error('Manual GitHub merge required')
+      const explicit=ctx.supervised===true && hasOperatorApproval(c,t)
+      if ((!explicit && (c.assisted !== false || ctx.supervised)) || !guarded || !t.pr) throw new Error('Manual GitHub merge required')
       if (!ctx.repositoryId || !ctx.viewerId) throw new Error('Queue admission requires verified repository and viewer identities')
       const pr = t.pr
       const claim = await owned(t,ctx)
       const verify = async (baseOid?:string) => {
         const pin = await authorized(c)
+        if (explicit) {
+          const run=await get<PipelineRun>('run')
+          const current=run?.tasks.find(row=>row.number===t.number)
+          if (!supervisedRun(run,pin) || !current || current.paused || !hasOperatorApproval(c,current) ||
+              current.operatorApproval?.generation!==claim.generation || current.head!==head || current.pr!==pr)
+            throw new Error('Supervised approval no longer matches the owned PR')
+        }
         if (baseOid && pin.verifiedPolicySha!==baseOid) return false
         await gh.verify(claim)
         const linked = await gh.findPr(claim.branch,ctx.base)
@@ -454,10 +469,21 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
       await set('intake.clock',nextScan(0,null,false))
     },
     async pause() { await controller.pause() },
-    async action(number: number, action: TaskAction, _expectedHead?: string) {
+    async action(number: number, action: TaskAction, expectedHead?: string) {
       const run = await controller.get()
       const task = run?.tasks.find(t => t.number === number)
-      if (!task || !actions(task).includes(action)) throw new Error('Task action unavailable')
+      const supervised=action==='approve' && supervisedRun(run,await get<Context>('context'))
+      if (!run || !task || !actions(task,supervised).includes(action)) throw new Error('Task action unavailable')
+      if (action==='approve') {
+        const pin=await authorized(run.config)
+        if (!supervisedRun(run,pin)) throw new Error('Supervised queue approval is unavailable')
+        const claim=await owned(task,pin)
+        await verifyDesignation(repository,number,task,pin)
+        verifyApprovalTarget(task,claim,expectedHead,await gh.findPr(claim.branch,pin.base))
+        checkpoint()
+        await controller.action(number,'approve',{runId:run.config.id,pr:task.pr!,head:expectedHead!,generation:claim.generation})
+        return
+      }
       if (run && task.pending === 'review' && action === 'retry') {
         const pin = await authorized(run.config)
         await owned(task,pin)
@@ -664,7 +690,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
         ...(assignment ? {role:assignment.role} : {}),
         state:t.paused ? 'Paused / ' + workflowState(t) : workflowState(t),agent:provider(run!.config,t,['review','reviewing'].includes(t.phase) ? 'review' : t.attempts ? 'remediation' : 'implementation'),...(t.workspace ? {workspace:t.workspace} : {}),...(t.pr && t.url ? {pr:t.url} : {}),dependencies:t.dependsOn.map(n => '#' + n),
         validation:[t.reason,hold && !t.reason?.includes(hold) ? hold : null,ci && ci.head === t.head ? ci.detail : null,t.approvedHead ? 'Review recorded for ' + t.approvedHead : null].filter(Boolean).join(' | ') || 'Awaiting evidence',
-        retries:t.attempts,activity:t.activity,actions:actions(t),...(t.head ? {head:t.head} : {})}
+        retries:t.attempts,activity:t.activity,actions:actions(t,supervisedRun(run,ctx)),...(t.head ? {head:t.head} : {})}
       }))
     }
   }

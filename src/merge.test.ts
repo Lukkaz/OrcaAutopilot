@@ -61,8 +61,9 @@ function fixture(beforeRead?: (path:string, data:{reviews:{state:string}[]})=>vo
   }
   return {data,log,policy,run,attempt:()=>mergeEligible('org/repo',1,head,async()=>{log.push('verify')},policy,run)}
 }
-test('the production engine tick submits only the automatic owned head through its reserved intent',async()=>{
-  for (const mode of ['automatic','supervised','observe']) {
+test('the production tick requires deliberate head-bound approval for a supervised admission',async()=>{
+  for (const mode of ['automatic','supervised','supervised-head-changed','observe']) {
+    const supervised=mode.startsWith('supervised')
     const f=fixture(), repository='org/repo', prefix='engine.v1.p.org.repo.'
     const live={repositoryId:'R',viewerId:'V',viewer:'coordinator',base:'main',sha:f.data.row.baseRefOid}
     const policy=parseConfig({requiredChecks:['test'],guardedQueue:{checks:f.policy.checks,humanReviewers:f.policy.humanReviewers}})
@@ -73,12 +74,12 @@ test('the production engine tick submits only the automatic owned head through i
     const claim={repository,issue:8,generation:1,installation:'machine',developer:live.viewer,execution:'run-8',branch:'owned',pr:1,
       state:'active',claimedAt:now,heartbeatAt:now,expiresAt:now+1_200_000}
     const storage=new Map<string,unknown>([[prefix+'run',run],[prefix+'claim.8',claim],[prefix+'intake.clock',{next:now+300_000}],
-      [prefix+'context',{...live,policy,installation:'machine',runId:'run',supervised:mode==='supervised'}]])
+      [prefix+'context',{...live,policy,installation:'machine',runId:'run',supervised}]])
     const orca={log:()=>{},storage:{get:async(k:string)=>structuredClone(storage.get(k) ?? null),
       set:async(k:string,v:unknown)=>storage.set(k,structuredClone(v))}} as unknown as OrcaWorkerApi
     let reservations=0
     const transport=async (args:string[])=>{
-      const pr={number:1,isDraft:false,isCrossRepository:false,headRefName:'owned',baseRefName:'main',state:'OPEN',headRefOid:head}
+      const pr={number:1,isDraft:false,isCrossRepository:false,headRefName:'owned',baseRefName:'main',state:'OPEN',headRefOid:f.data.row.headRefOid}
       if (args[0]==='pr' && args[1]==='list') return JSON.stringify([pr])
       if (args[0]==='pr' && args[1]==='view') return JSON.stringify({...pr,reviewDecision:'APPROVED',
         statusCheckRollup:[{name:'test',conclusion:'SUCCESS'}],changedFiles:1,files:[{path:'src/app.ts'}]})
@@ -91,7 +92,8 @@ test('the production engine tick submits only the automatic owned head through i
       }
       return f.run(args)
     }
-    const engine=engineFor(orca,'p',repository,undefined,{readAuthority:async()=>live,verifyDesignation:async()=>{}},transport)
+    const start=()=>engineFor(orca,'p',repository,undefined,{readAuthority:async()=>live,verifyDesignation:async()=>{}},transport)
+    const engine=start()
     await engine.tasks({readOnly:true})
     assert.equal(f.log.length,0)
     await engine.tick()
@@ -100,7 +102,21 @@ test('the production engine tick submits only the automatic owned head through i
     assert.equal(task.submittedHead,mode==='automatic' ? head : undefined)
     assert.equal(reservations,mode==='automatic' ? 1 : 0)
     assert.equal(f.log.filter(s=>s==='enqueue').length,reservations)
-    await assert.rejects(engine.action(8,'approve',head),/unavailable/)
+    if (supervised) {
+      assert.ok((await engine.tasks({readOnly:true}))[0].actions.includes('approve'))
+      await engine.tick()
+      assert.equal(reservations,0)
+      await assert.rejects(engine.action(8,'approve','c'.repeat(40)),/current open PR/)
+      await engine.action(8,'approve',head)
+      assert.equal(reservations,0)
+      if (mode==='supervised-head-changed') f.data.row.headRefOid='c'.repeat(40)
+      await start().tick()
+      const latest=(storage.get(prefix+'run') as PipelineRun).tasks[0]
+      assert.equal(latest.phase,mode==='supervised' ? 'approval' : 'review',latest.reason)
+      assert.equal(latest.operatorApproval,undefined)
+      assert.equal(reservations,mode==='supervised' ? 1 : 0)
+      assert.equal(f.log.filter(s=>s==='enqueue').length,reservations)
+    } else await assert.rejects(engine.action(8,'approve',head),/unavailable/)
   }
 })
 test('serializes competing submissions and reconciles a lost queue response',async()=>{

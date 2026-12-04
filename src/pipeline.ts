@@ -46,6 +46,7 @@ export interface ReviewFinding {severity: 'blocker' | 'major' | 'minor' | 'info'
 export type Phase = 'queued' | 'implement' | 'working' | 'pull' | 'review' | 'reviewing' |
   'checks' | 'approval' | 'merge' | 'remediate' | 'cleanup' | 'complete' | 'blocked' | 'cancelled'
 export interface PipelineTask extends PipelineIssue {
+  operatorApproval?: {runId:string;pr:number;head:string;generation:number}
   activityAt?: number
   effort?: EffortEstimate
   effortHistory?: EffortHistory
@@ -121,6 +122,12 @@ export interface PipelineGithub {
   merge(config: PipelineConfig, task: PipelineTask, expectedHead: string): Promise<MergeResult | void>
 }
 const sha = /^[0-9a-f]{40}$/i
+export function hasOperatorApproval(c:PipelineConfig,t:PipelineTask) {
+  const consent=t.operatorApproval
+  return c.assisted===true && t.phase==='merge' && !!consent && consent.runId===c.id && !!t.pr && consent.pr===t.pr &&
+    sha.test(consent.head) && consent.head===t.approvedHead && consent.head===t.head &&
+    Number.isSafeInteger(consent.generation) && consent.generation>0
+}
 export class RetryableRead extends Error {
   constructor(readonly operation: string, detail: string, readonly contention = false) { super(detail) }
 }
@@ -171,6 +178,7 @@ function interruptEffort(t:PipelineTask, now:number) {
 }
 
 function transition(t: PipelineTask, phase: Phase, reason?: string) {
+  if (phase!=='merge') delete t.operatorApproval
   if (t.phase !== phase || !['working','reviewing'].includes(phase)) {
     delete t.effort
     delete t.effortHistory
@@ -259,18 +267,27 @@ export class PipelineController {
       return run
     })
   }
-  pause() { return this.edit(run => { if (run.status !== 'complete') run.status = 'paused' }) }
+  pause() { return this.edit(run => {
+    if (run.status !== 'complete') run.status = 'paused'
+    for (const t of run.tasks) delete t.operatorApproval
+  }) }
   resume() { return this.edit(run => {
     if (run.status === 'paused') {
       for (const t of run.tasks) interruptEffort(t,this.clock.now())
       run.status = 'running'
     }
   }) }
-  action(number: number, action: 'pause' | 'resume' | 'cancel' | 'approve' | 'retry') {
+  action(number: number, action: 'pause' | 'resume' | 'cancel' | 'approve' | 'retry', approval?:PipelineTask['operatorApproval']) {
     return this.edit(run => {
       const t = run.tasks.find(t => t.number === number)
       if (!t || t.pending) throw new Error('Task needs reconciliation')
-      if (action === 'pause' && !settled(t.phase)) {
+      if (action==='approve' && approval && run.config.assisted===true && run.status==='running' && !t.paused &&
+          t.phase==='approval' && !t.submittedHead && approval.runId===run.config.id && approval.pr===t.pr &&
+          sha.test(approval.head) && approval.head===t.head && t.head===t.approvedHead && Number.isSafeInteger(approval.generation) && approval.generation>0) {
+        t.operatorApproval=approval
+        transition(t,'merge')
+      } else if (action === 'pause' && !settled(t.phase)) {
+        delete t.operatorApproval
         if (!t.paused) t.activityAt=this.clock.now()
         t.paused=true
       } else if (action === 'resume' && t.paused) {
@@ -326,7 +343,7 @@ export class PipelineController {
         }
         this.checkpoint()
         if (heartbeatOnly) { interruptEffort(t,this.clock.now()); continue }
-        if (phase==='merge' && run.config.assisted===false) {
+        if (phase==='merge' && (run.config.assisted===false || hasOperatorApproval(run.config,t))) {
           const wait=t.queueRecheck, remaining=(wait?.at ?? 0)-this.clock.now()
           if (wait && wait.head===t.head && remaining>0 && remaining<=60_000) continue
           delete t.queueRecheck
@@ -478,7 +495,7 @@ export class PipelineController {
         if (t.phase === 'approval') return
         if (t.phase === 'checks') return transition(t, c.assisted !== false ? 'approval' : 'merge')
         // A persisted manual approval from an older client is not autonomous consent.
-        if (c.assisted!==false) return transition(t,'approval')
+        if (c.assisted!==false && !hasOperatorApproval(c,t)) return transition(t,'approval')
         const result = await this.github.merge(c, t, t.approvedHead)
         if (result==='queueBusy' || result==='dependency') {
           t.queueRecheck={head:t.approvedHead,at:this.clock.now()+60_000}
