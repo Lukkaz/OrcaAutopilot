@@ -1,10 +1,11 @@
 import { sourceTime } from './activity-time.ts'
 import { Buffer } from 'node:buffer'
 import type { GhRunner } from './github'
-import { command } from './policy.ts'
+import { activityQuery } from './policy.ts'
 
 export type RepositoryActivity = {
   repository: string
+  registeredOrigin?: true
   base: string
   observedAt: number
   partial: boolean
@@ -105,7 +106,7 @@ function checkState(context: Node) {
 }
 
 /** Observational only. A label or closing reference carries no dispatch authority. */
-export async function readRepositoryActivity(repository: string, gh: GhRunner = args => command('gh', args)): Promise<RepositoryActivity> {
+export async function readRepositoryActivity(repository: string, gh: GhRunner = activityQuery): Promise<RepositoryActivity> {
   if (!/^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9_.-]{1,100}$/i.test(repository) ||
       /\/(?:\.|\.\.)$/.test(repository)) throw new Error('Invalid GitHub repository')
   repository = repository.toLowerCase()

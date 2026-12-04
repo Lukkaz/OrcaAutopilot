@@ -52,6 +52,7 @@ export interface DashboardTask {
 export type Station = { id: string; at: number; assigned: number; name?: string }
 export type SourceStatus = 'current' | 'partial' | 'unavailable'
 export interface OverviewProject {
+  registeredOrigin?: true
   observationOnly?: true
   /** One transport copy per origin. Visible clones share the repository activity and its status. */
   repositoryActivity?: RepositoryActivity
@@ -136,7 +137,7 @@ declare module 'orca' {
     'timeline.focusAgent': { input: {item:import('./timeline-item').TimelineItem; token:string}; output:boolean }
     'timeline.openTask': { input: {item:import('./timeline-item').TimelineItem;page:number}; output:{opened:'item'|'module'} }
     'dashboard.takeTasksReturn': { output: import('./tasks-navigation').TasksReturnResult | null }
-    'dashboard.repositoryActivity': { input: {projectId:string}; output: RepositoryActivity }
+    'dashboard.repositoryActivity': { input: {projectId:string; refresh?:boolean}; output: RepositoryActivity }
     'dashboard.overview': { output: Overview }
     'dashboard.workspaceProject': { input:{workspaceId?:string}; output:string|null }
     'dashboard.inventory': { output: ProjectInventory }

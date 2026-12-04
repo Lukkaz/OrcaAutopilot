@@ -147,6 +147,8 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
     await runtime.discoverySettled()
     const onboarded = await worker.request('dashboard.get')
     if (mode === 'observe') {
+      assert.equal(samples.filter(sample=>sample!==undefined).length,0)
+      samples.length=0
       const inventory=await worker.request('dashboard.inventory')
       assert.equal(inventory.localStation?.name,localName)
       assert.ok(inventory.localStation!.at<=Date.now())

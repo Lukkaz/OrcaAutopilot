@@ -51,7 +51,7 @@ function identityExpired(projectId:string,activity:RepositoryActivity|undefined,
   return !!(activity && report && report.observedAt>=activity.observedAt &&
     report.projects.some(p=>p.projectId===projectId && !p.repository))
 }
-async function refreshRepository(id:string|null, invalidate=false) {
+async function refreshRepository(id:string|null, invalidate=false, fresh=false) {
   const version=++repositoryVersion
   const project=read(inventory)?.projects.find(p=>p.id===id)
   const previous=read(repositoryRead)
@@ -64,7 +64,7 @@ async function refreshRepository(id:string|null, invalidate=false) {
   lastRepositoryRead=Date.now()
   if (invalidate || previous?.projectId!==id) repositoryStore.replace({projectId:id,loading:true})
   try {
-    const result=await plugin.request('dashboard.repositoryActivity',{projectId:id})
+    const result=await plugin.request('dashboard.repositoryActivity',{projectId:id,...(fresh?{refresh:true}:{})})
     if (version!==repositoryVersion || read(selectedProject)!==id) return
     const cached=read(repositoryRead)?.activity
     const report=read(overview)
@@ -1187,7 +1187,7 @@ export default function Panel() {
               set(drawer,tab ? null : 'activity')
             }}>{tab ? 'Back to dashboard' : 'Activity'}</Button>}
           <IconButton icon="refresh" label="Refresh" variant="ghost" size="sm" disabled={read(inventoryLoading)}
-            onPress={async () => { await Promise.all([refreshInventory(),refreshOverview(),refreshRepository(read(selectedProject)),request()]) }}/>
+            onPress={async () => { await Promise.all([refreshInventory(),refreshOverview(),refreshRepository(read(selectedProject),false,true),request()]) }}/>
         </Row>
       </Row>
       {stopProject && <Button disabled={stopPending} onPress={()=>request({type:'emergencyStop',projectId:stopProject})}>{stopLabel}</Button>}

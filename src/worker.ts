@@ -7,6 +7,8 @@ import { inspectStudio } from './studio'
 import type { ProjectInventory } from './protocol'
 import { readProjectInventory, readWorkspaceProject } from './project-inventory'
 import { readRepositoryActivity, type RepositoryActivity } from './repository-activity'
+import { checkoutOrigin, observeOrigin, type ObservedOrigin } from './project-origin'
+export { githubOrigin } from './project-origin'
 import { currentNames, presenceInterval, syncPresence } from './presence'
 import { createHash, randomUUID } from 'node:crypto'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
@@ -27,13 +29,6 @@ const KEY = 'dashboard.v1'
 type Status = 'Idle' | 'Running' | 'Paused' | 'Stopped' | 'Blocked'
 type Profile = { project: string; consent: string; status: Status; audit: string[]; mode: AutomationMode }
 type State = Profile & { revision: number; others: Profile[] }
-
-export function githubOrigin(raw: string): string {
-  const match = /^(?:https:\/\/github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)([a-z0-9][a-z0-9-]{0,38})\/([a-z0-9_.-]+?)\/?$/i.exec(raw.trim())
-  const repo = match?.[2].replace(/\.git$/i, '')
-  if (!match || !repo || repo === '.' || repo === '..') throw new Error('Origin must identify a GitHub.com repository via HTTPS or SSH.')
-  return (match[1] + '/' + repo).toLowerCase()
-}
 
 function freshProfile(project: string): Profile {
   return { project, consent: '', status: 'Idle', audit: [], mode: 'assisted' }
@@ -84,6 +79,7 @@ type Adapters = {
   sharedProgress?: (repo:string) => Promise<TeamProgress>
   presence?: (nodeId: string, own?: Station) => Promise<Station[]>
   origin(path: string): Promise<string>
+  observationOrigin?: (project:{id:string;path:string})=>Promise<ObservedOrigin>
   github(repo: string): Pick<GitHub, 'inspect' | 'readyIssues'>
   policy(repo: string, base: string): Promise<{ readyLabel: string; issueOwnership?: IssueOwnership; requireDisjointPaths?:boolean; guardedQueue: boolean; requiredChecks: string[]; preferredAgent: string; roleAgents?: RoleAgents }>
   ledger: (repo: string) => ReturnType<typeof readLedger>
@@ -117,9 +113,8 @@ const defaults: Adapters = {
   repositoryActivity: repo => readRepositoryActivity(repo),
   sharedProgress: repo => readTeamProgress(repo,args=>command('gh',args)),
   presence: (id,own) => syncPresence(args=>command('gh',args),id,own),
-  async origin(path: string) {
-    return githubOrigin(await command('git', ['remote', 'get-url', 'origin'], path))
-  },
+  origin: checkoutOrigin,
+  observationOrigin: project=>observeOrigin(project),
   github(repo: string) { return new GitHub(repo, args => command('gh', args)) },
   async policy(repo, base) {
     const head = await githubRead<{ sha: string }>(repo, 'commits/' + encodeURIComponent(base))
@@ -634,7 +629,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
   function repositoryActivity(repo:string, fresh=false) {
     const now = Date.now()
     const existing = activityReads.get(repo)
-    if (!fresh && existing && existing.until > now) return existing.result
+    if (existing && (existing.until===Infinity || !fresh && existing.until>now)) return existing.result
     for (const [key,entry] of activityReads) if (entry.until <= now) activityReads.delete(key)
     if (!adapters.repositoryActivity) throw new Error('Repository activity is unavailable.')
     const entry = {until:Infinity,result:adapters.repositoryActivity(repo).then(activity=>{
@@ -646,19 +641,24 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     return entry.result
   }
 
-  async function readProjectActivity(projectId:string, expectedRepository?:string) {
+  async function observation(project:{id:string;path:string}):Promise<ObservedOrigin> {
+    return adapters.observationOrigin ? adapters.observationOrigin(project) : {repository:await adapters.origin(project.path),source:'checkout'}
+  }
+  async function readProjectActivity(projectId:string, expectedRepository?:string, fresh=false) {
     const lookup = async () => {
       const project = (await projects(orca)).find(item=>item.id===projectId)
       if (!project) throw new Error('Repository activity requires a visible local Git project.')
-      return adapters.origin(project.path)
+      return {project,origin:await observation(project)}
     }
-    const repo = await lookup()
+    const initial = await lookup()
+    const repo = initial.origin.repository
     if (expectedRepository && expectedRepository!==repo) throw new Error('Project origin changed.')
-    const activity = await repositoryActivity(repo,!!expectedRepository)
-    if (await lookup() !== repo) throw new Error('Project origin changed. Refresh to read its current activity.')
-    return activity
+    const activity = await repositoryActivity(repo,!!expectedRepository || fresh)
+    const current=await lookup()
+    if (current.origin.repository!==repo || current.project.path!==initial.project.path) throw new Error('Project origin changed. Refresh to read its current activity.')
+    return current.origin.source==='registration' ? {...activity,registeredOrigin:true as const} : activity
   }
-  orca.panels.handle('dashboard.repositoryActivity',({projectId})=>readProjectActivity(projectId))
+  orca.panels.handle('dashboard.repositoryActivity',({projectId,refresh})=>readProjectActivity(projectId,undefined,refresh===true))
   const openTasks=registerTasksNavigation(orca,target=>readProjectActivity(target.projectId,target.repository))
   registerTimelineNavigation(orca,{
     async project(item) {
@@ -684,6 +684,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         currentDirectory: ()=>orca.host.call('project.list'),
         activity: adapters.repositoryActivity ? repositoryActivity : undefined,
         origin: adapters.origin,
+        observationOrigin: observation,
         progress: adapters.sharedProgress,
         async installation(project,repo) {
           const id = await orca.storage.get('engine.v1.' + project + '.' + repo.replace('/','.') + '.installation')

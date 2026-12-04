@@ -1,6 +1,6 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import { issueBranch, worktreeName, type PipelineExecution, type PipelineTask, type ReviewFinding } from './pipeline'
-import { checkPaths } from './policy'
+import { checkPaths, requiredTool } from './policy'
 import { provider, metadata } from './metadata'
 import { execFile } from 'node:child_process'
 import { lstat, open, readFile, writeFile } from 'node:fs/promises'
@@ -56,7 +56,7 @@ export function completion(data: unknown, assignment: NonNullable<PipelineTask['
 
 function run(file: string, args: string[], cwd?: string): Promise<string> {
   const argv = file === 'git' ? ['-c','core.hooksPath=' + devNull,'-c','core.fsmonitor=false',...args] : args
-  return new Promise((resolve, reject) => execFile(file, argv, {
+  return new Promise((resolve, reject) => execFile(file==='git' || file==='gh' ? requiredTool(file) : file, argv, {
     cwd, windowsHide: true, encoding: 'utf8', timeout: 90_000, maxBuffer: 1024 * 1024,
     env: {...env, GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS:'1'}
   }, (error: Error | null, stdout: string) => {
