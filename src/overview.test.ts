@@ -9,7 +9,14 @@ test('overview observes consented repositories once, retains partial sources and
   const profiles=['a','clone','b','changed','new'].map(project=>({project,consent:project==='new'?'':project==='clone'?'team/a':'team/'+project,mode:'assisted' as const}))
   const directory={truncated:false,projects:profiles.map(p=>({id:p.project,kind:'git',hostId:'local',path:p.project}))}
   const scanned:string[]=[]
+  const activityScans:string[]=[]
   const overview=await readOverview(profiles,directory,{
+    activity:async repo=>{
+      activityScans.push(repo)
+      if (repo==='team/b') throw new Error('Unavailable')
+      return {repository:repo,base:'main',observedAt:2,partial:false,pulls:[],
+        issues:Array.from({length:16},(_,i)=>({number:i+1,title:'Work',url:'https://github.com/team/a/issues/'+(i+1),assignees:[],labels:[]}))}
+    },
     origin:async path=>path==='changed'?'different/origin':path==='clone'?'team/a':'team/'+path,
     installation:async()=>'self',
     tracked:async()=>[tracked],
@@ -19,6 +26,11 @@ test('overview observes consented repositories once, retains partial sources and
     stations:async repo=>{ if(repo==='team/b')throw new Error('offline'); return [{id:'self',assigned:1,at:Date.now()}] }
   })
   assert.deepEqual(scanned,['team/a','team/b'])
+  assert.deepEqual(activityScans,scanned)
+  assert.equal(overview.projects[0].repositoryActivity?.issues.length,12)
+  assert.equal(overview.projects[0].repositoryActivityStatus,'partial')
+  assert.equal(overview.projects[2].repositoryActivityStatus,'unavailable')
+  assert.equal(overview.projects[3].repositoryActivity,undefined)
   assert.equal(overview.partial,true)
   assert.deepEqual(overview.projects.map(p=>p.projectId),['a','clone','b','changed'])
   assert.deepEqual(overview.projects[0].tasks.map(t=>[t.issue,t.state,t.actions]),[['#1','Merged',[]],['#2','Claimed',[]]])
@@ -65,4 +77,28 @@ test('ownership-only results populate partial task rows',async()=>{
   })
   assert.equal(result.projects[0].sources.tasks,'partial')
   assert.equal(result.projects[0].tasks[0].issue,'#42')
+})
+
+test('an origin or visibility change during a scan removes every private projection',async()=>{
+  const project={id:'studio',kind:'git',hostId:'local',path:'checkout'}
+  const profile={project:project.id,consent:'team/private',mode:'observe' as const}
+  for (const change of ['origin','hidden','removed']) {
+    let origin=profile.consent
+    const result=await readOverview([profile],{projects:[project],truncated:false},{
+      origin:async()=>origin,
+      currentDirectory:async()=>{
+        if(change==='origin') origin='another/repo'
+        return {truncated:false,projects:change==='removed'?[]:[{...project,hidden:change==='hidden'}]}
+      },
+      installation:async()=>'private-installation',tracked:async()=>[],
+      activity:async()=>{throw new Error('unavailable')},
+      ready:async()=>({tasks:[],base:'private-branch',branchProtection:'enabled'}),
+      claims:async()=>({partial:false,claims:[{issue:8,execution:'private-run',installation:'private-peer',
+        developer:'private-user',heartbeatAt:Date.now(),expiresAt:Date.now()+60000}]}),
+      stations:async()=>[{id:'private-station',at:Date.now(),assigned:1}]
+    })
+    assert.equal(result.partial,true)
+    assert.equal(JSON.stringify(result).includes('private'),false)
+    assert.deepEqual(result.projects[0].sources,{tasks:'unavailable',claims:'unavailable',stations:'unavailable'})
+  }
 })

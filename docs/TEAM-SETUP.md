@@ -1,6 +1,6 @@
 # Team setup
 
-The private Git repository is `Lukkaz/OrcaAutopilot`. Configure a credential helper or SSH agent on the Orca host with read access. Inspect `orca plugin install --help` on the target host for supported source forms.
+Autopilot is distributed from the public repository `Lukkaz/OrcaAutopilot`. Each developer authenticates to their work repository on their own Orca host.
 
 ## Local folder or release ZIP
 
@@ -15,19 +15,23 @@ orca plugin list
 
 ## Git install
 
-Install from the studio's `main` branch so each developer can update when ready.
+Install the latest versioned release on each computer.
 
 ```sh
-orca plugin install Lukkaz/OrcaAutopilot@main
+orca plugin install Lukkaz/OrcaAutopilot
 ```
 
-The first install prints an approval command. Review the source and privileges before running it. Each developer needs read access to the private plugin repository.
+The first install prints an approval command. Review its source and privileges before running it. Use `orca plugin update lukkaz.autopilot` for subsequent releases. Existing installations tracking `@main` use the same update command.
 
-In Orca, open **Settings → Plugins → Git URL**. Enter `https://github.com/Lukkaz/OrcaAutopilot` and review the requested access. For a fixed qualification run, you can pin a specific revision with `orca plugin install Lukkaz/OrcaAutopilot@<full-commit-sha>`. The private Git repository serves the plugin directly. Give each teammate read access to it and write access to the separate work repository. Each person signs in to GitHub CLI and their coding agent on their own host. [Upstream distribution guide](https://github.com/stablyai/orca/blob/275047f51cf02398b44c5f365947d0bab1ae4d0b/docs/reference/plugin-authoring.md)
+In Orca, open **Settings → Plugins → Git URL**, enter `https://github.com/Lukkaz/OrcaAutopilot` and review the requested access. For a fixed qualification run, pin a revision with `orca plugin install Lukkaz/OrcaAutopilot@<full-commit-sha>`. Each person signs in to GitHub CLI and their coding agent on their own host. [Upstream distribution guide](https://github.com/stablyai/orca/blob/275047f51cf02398b44c5f365947d0bab1ae4d0b/docs/reference/plugin-authoring.md)
 
 ## First shared repository
 
-For the disposable pilot, run this in PowerShell on each computer with Orca Desktop 1.4.287 or newer. Each person needs read access to the private plugin and write access to the disposable repository. Enter the commands from a directory where you keep local checkouts.
+To see existing work, both developers can select the repository in the desktop dashboard as soon as Orca recognizes its local checkout. The sidebar reads GitHub issues, pull requests, reviews and checks, including changes opened with other tools. **Finish setup** adds the project to the **All** view. Starting agents, changing labels and sharing workstation presence have separate controls.
+
+For two concurrent Autopilot assignments, both machines should run the same plugin version. A maintainer can enable `requireDisjointPaths` and optionally `issueOwnership` in the reviewed repository config. Give each issue its permitted paths and keep human-reserved areas out of those assignments. An open PR that touches another PR's files appears in the dashboard with links to both changes. Review the order of those merges with the other author. [Team policy](CONFIGURATION.md)
+
+For the disposable pilot, run this in PowerShell on each computer with Orca Desktop 1.4.287 or newer. Each person needs write access to the disposable repository. Enter the commands from a directory where you keep local checkouts.
 
 ```powershell
 gh api --hostname github.com user --jq .login

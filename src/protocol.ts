@@ -1,4 +1,5 @@
 import type { EffortEstimate } from './effort'
+import type { RepositoryActivity } from './repository-activity'
 
 export type ReportedEffort = Omit<EffortEstimate, 'assignment'>
 export type TaskAction = 'queue' | 'pause' | 'cancel' | 'retry' | 'review' | 'approve'
@@ -43,6 +44,8 @@ export interface DashboardTask {
 export type Station = { id: string; at: number; assigned: number }
 export type SourceStatus = 'current' | 'partial' | 'unavailable'
 export interface OverviewProject {
+  repositoryActivity?: RepositoryActivity
+  repositoryActivityStatus?: SourceStatus
   policy?: {branchProtection:'enabled'|'disabled'|'unknown'; mode:AutomationMode; base:string}
   localInstallation?: string
   projectId: string
@@ -85,6 +88,7 @@ export interface DashboardSnapshot {
 
 declare module 'orca' {
   interface PluginRequests {
+    'dashboard.repositoryActivity': { input: {projectId:string}; output: RepositoryActivity }
     'dashboard.overview': { output: Overview }
     'dashboard.inventory': { output: import('./project-inventory').ProjectInventory }
     'dashboard.studioReadiness': { input: TaskRepository; output: import('./studio').StudioReport }

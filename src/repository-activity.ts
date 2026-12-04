@@ -1,0 +1,277 @@
+import { Buffer } from 'node:buffer'
+import type { GhRunner } from './github'
+import { command } from './policy.ts'
+
+export type RepositoryActivity = {
+  repository: string
+  base: string
+  observedAt: number
+  partial: boolean
+  issues: {number: number; title: string; url: string; assignees: string[]; labels: string[]}[]
+  pulls: {
+    number: number; title: string; url: string; author: string; head: string; base: string
+    draft: boolean; merged: boolean; review: string; checks: string; issues: number[]
+    overlaps?: number[]; pathsPartial?: boolean; reviewers?: string[]; checkNote?: string
+    baseStatus?: 'conflict' | 'behind' | 'blocked'
+  }[]
+}
+
+const issueLimit = 40, openLimit = 30, mergedLimit = 20, detailLimit = 10
+const fileLimit = 50
+const reviewLimit = 20, checkLimit = 30
+const recentMergeMs = 30 * 24 * 60 * 60 * 1000
+const query = `query RepositoryActivity($owner:String!, $name:String!) {
+  repository(owner:$owner, name:$name) {
+    nameWithOwner defaultBranchRef { name }
+    issues(first:${issueLimit}, states:[OPEN], orderBy:{field:UPDATED_AT,direction:DESC}) {
+      pageInfo { hasNextPage }
+      nodes {
+        number title
+        labels(first:${detailLimit}) { nodes { name } pageInfo { hasNextPage } }
+        assignees(first:${detailLimit}) { nodes { login } pageInfo { hasNextPage } }
+      }
+    }
+    open:pullRequests(first:${openLimit}, states:[OPEN], orderBy:{field:UPDATED_AT,direction:DESC}) {
+      nodes {
+        ...activityPull
+        mergeable mergeStateStatus
+        latestReviews(first:${reviewLimit}) { nodes { ...submittedReview } pageInfo { hasNextPage } }
+        latestOpinionatedReviews(first:${reviewLimit}) { nodes { ...submittedReview } pageInfo { hasNextPage } }
+        files(first:${fileLimit}) { nodes { path } pageInfo { hasNextPage } }
+      } pageInfo { hasNextPage }
+    }
+    merged:pullRequests(first:${mergedLimit}, states:[MERGED], orderBy:{field:UPDATED_AT,direction:DESC}) {
+      nodes { ...activityPull } pageInfo { hasNextPage }
+    }
+  }
+}
+fragment submittedReview on PullRequestReview { author { __typename login } state commit { oid } }
+fragment activityPull on PullRequest {
+  number title author { login } headRefOid baseRefName isDraft mergedAt reviewDecision
+  commits(last:1) { nodes { commit { oid statusCheckRollup { state contexts(first:${checkLimit}) {
+    totalCount pageInfo { hasNextPage } nodes {
+      __typename ... on CheckRun { status conclusion } ... on StatusContext { state }
+    }
+  } } } } }
+  closingIssuesReferences(first:${detailLimit}) { nodes { number repository { nameWithOwner } } pageInfo { hasNextPage } }
+}`
+
+type Node = Record<string, unknown>
+function record(value: unknown): Node {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Node : {}
+}
+function positive(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+}
+function branch(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 255
+}
+
+function completePage(connection: unknown, limit: number) {
+  const page = record(connection)
+  return Array.isArray(page.nodes) && page.nodes.length <= limit && record(page.pageInfo).hasNextPage === false
+}
+
+function checkState(context: Node) {
+  if (context.__typename === 'StatusContext') {
+    if (['FAILURE','ERROR'].includes(String(context.state))) return 'failed'
+    if (['PENDING','EXPECTED'].includes(String(context.state))) return 'pending'
+    if (context.state === 'SUCCESS') return 'passed'
+  }
+  if (context.__typename === 'CheckRun') {
+    if (['REQUESTED','QUEUED','IN_PROGRESS','WAITING','PENDING'].includes(String(context.status))) return 'pending'
+    if (context.status === 'COMPLETED') {
+      if (context.conclusion === 'SUCCESS') return 'passed'
+      if (context.conclusion === 'SKIPPED') return 'skipped'
+      if (context.conclusion === 'NEUTRAL') return 'neutral'
+      if (['ACTION_REQUIRED','TIMED_OUT','CANCELLED','FAILURE','STARTUP_FAILURE','STALE'].includes(String(context.conclusion)))
+        return 'failed'
+    }
+  }
+  return 'unknown'
+}
+
+/** Observational only. A label or closing reference carries no dispatch authority. */
+export async function readRepositoryActivity(repository: string, gh: GhRunner = args => command('gh', args)): Promise<RepositoryActivity> {
+  if (!/^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9_.-]{1,100}$/i.test(repository) ||
+      /\/(?:\.|\.\.)$/.test(repository)) throw new Error('Invalid GitHub repository')
+  repository = repository.toLowerCase()
+  const [owner, name] = repository.split('/')
+  const raw = await gh(['api', '--hostname', 'github.com', 'graphql', '-f', 'query=' + query, '-f', 'owner=' + owner, '-f', 'name=' + name])
+  if (Buffer.byteLength(raw) > 2 * 1024 * 1024) throw new Error('Repository activity exceeds read limit')
+  let reply
+  try { reply = JSON.parse(raw) } catch { throw new Error('Invalid GitHub activity response') }
+  const repo = reply?.data?.repository
+  if (typeof repo?.nameWithOwner !== 'string' || repo.nameWithOwner.toLowerCase() !== repository)
+    throw new Error('Repository activity identity unavailable')
+  const responsePartial = Boolean(reply.errors?.length)
+  const base = repo.defaultBranchRef?.name
+  const result: RepositoryActivity = {repository, base: branch(base) ? base : '', observedAt: Date.now(),
+    partial: responsePartial || !branch(base), issues: [], pulls: []}
+
+  function summarizeChecks(node: Node) {
+    const commits = record(node.commits).nodes
+    const commit = record(Array.isArray(commits) && commits.length === 1 && record(commits[0]).commit)
+    if (commit.oid !== node.headRefOid) { result.partial = true; return {checks: 'UNKNOWN'} }
+    if (commit.statusCheckRollup === null) return {checks: 'UNKNOWN'}
+    const rollup = record(commit.statusCheckRollup)
+    const contexts = record(rollup.contexts)
+    const rows = nodes(contexts, checkLimit)
+    let incomplete = responsePartial || !completePage(contexts, checkLimit) || contexts.totalCount !== rows.length
+    const counts = {failed: 0, pending: 0, skipped: 0, neutral: 0, passed: 0, unknown: 0}
+    for (const row of rows) counts[checkState(row)]++
+    incomplete ||= counts.unknown > 0
+    if (incomplete) result.partial = true
+    const notes = (['failed','pending','skipped','neutral'] as const)
+      .filter(kind => counts[kind]).map(kind => counts[kind] + ' ' + kind)
+    if (incomplete) notes.push('Incomplete check details')
+    let checks = 'UNKNOWN'
+    if (counts.failed || rollup.state === 'FAILURE' || rollup.state === 'ERROR') checks = 'FAILURE'
+    else if (counts.pending || rollup.state === 'PENDING' || rollup.state === 'EXPECTED') checks = 'PENDING'
+    else if (!incomplete && rollup.state === 'SUCCESS' && counts.skipped) checks = counts.skipped === rows.length ? 'SKIPPED' : 'SOME_SKIPPED'
+    else if (!incomplete && rollup.state === 'SUCCESS' && counts.neutral) checks = 'NEUTRAL'
+    else if (!incomplete && rollup.state === 'SUCCESS' && counts.passed) checks = 'SUCCESS'
+    return notes.length ? {checks, checkNote: notes.join(', ')} : {checks}
+  }
+
+  function summarizeReviews(node: Node) {
+    const creator = record(node.author).login
+    let incomplete = responsePartial || typeof creator !== 'string' || !creator ||
+      !completePage(node.latestReviews, reviewLimit) || !completePage(node.latestOpinionatedReviews, reviewLimit)
+    const approved = new Set<string>(), changes = new Set<string>(), commented = new Set<string>()
+    const dismissed = new Set<string>()
+    let unverifiedRequest = false, observed = false
+    // A later comment can be the user's latest review while an earlier request for changes still stands.
+    for (const connection of [node.latestReviews, node.latestOpinionatedReviews]) {
+      for (const item of nodes(connection, reviewLimit)) {
+        observed = true
+        const actor = record(item.author)
+        const login = actor.login
+        if (actor.__typename === 'Bot' || (typeof creator === 'string' && typeof login === 'string' &&
+            creator.toLowerCase() === login.toLowerCase())) {
+          unverifiedRequest ||= item.state === 'CHANGES_REQUESTED'
+          continue
+        }
+        if (actor.__typename !== 'User' || typeof login !== 'string' || !login || login.length > 80) {
+          incomplete = true
+          continue
+        }
+        if (typeof creator !== 'string' || !creator) continue
+        if (item.state === 'DISMISSED') { dismissed.add(login.toLowerCase()); continue }
+        if (item.state === 'PENDING') continue
+        const oid = record(item.commit).oid
+        if (typeof oid !== 'string' || !/^[a-f0-9]{40}$/.test(oid) ||
+            !['COMMENTED','APPROVED','CHANGES_REQUESTED'].includes(String(item.state))) { incomplete = true; continue }
+        if (oid !== node.headRefOid) { unverifiedRequest ||= item.state === 'CHANGES_REQUESTED'; continue }
+        if (item.state === 'CHANGES_REQUESTED') changes.add(login)
+        else if (item.state === 'APPROVED') approved.add(login)
+        else commented.add(login)
+      }
+    }
+    const decision = node.reviewDecision
+    if (decision !== null && !['APPROVED','REVIEW_REQUIRED','CHANGES_REQUESTED'].includes(String(decision))) incomplete = true
+    if (incomplete) result.partial = true
+    if (changes.size || decision === 'CHANGES_REQUESTED')
+      return {review: 'CHANGES_REQUESTED', ...(changes.size && {reviewers: [...changes]})}
+    if (decision === 'REVIEW_REQUIRED') return {review: 'REVIEW_REQUIRED'}
+    if (incomplete || unverifiedRequest) return {review: 'UNKNOWN'}
+    const reviewers = [...approved].filter(login => !dismissed.has(login.toLowerCase()))
+    if (reviewers.length) return {review: 'APPROVED', reviewers}
+    if (commented.size) return {review: 'COMMENTED', reviewers: [...commented]}
+    return {review: observed || decision === 'APPROVED' ? 'NO_CURRENT_HEAD_APPROVAL' : 'NONE'}
+  }
+
+  function nodes(connection: unknown, limit: number): Node[] {
+    const {nodes, pageInfo} = record(connection)
+    if (!Array.isArray(nodes)) { result.partial = true; return [] }
+    if (record(pageInfo).hasNextPage !== false || nodes.length > limit) result.partial = true
+    return nodes.slice(0, limit).map(record)
+  }
+  function literal(value: unknown, max: number) {
+    if (typeof value !== 'string') { result.partial = true; return '' }
+    if (value.length <= max) return value
+    result.partial = true
+    return value.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, '') + '…'
+  }
+  function labels(connection: unknown, field: string) {
+    return nodes(connection, detailLimit).map(node => literal(node[field], 80)).filter(Boolean)
+  }
+  // Give each feed its own UTF-8 budget so large issue labels cannot displace every PR.
+  function collect<T>(rows: T[], connection: unknown, limit: number, bytes: number, project: (node: Node) => T | undefined) {
+    for (const node of nodes(connection, limit)) {
+      const row = project(node)
+      if (!row) continue
+      bytes -= Buffer.byteLength(JSON.stringify(row)) + 1
+      if (bytes < 0) { result.partial = true; break }
+      rows.push(row)
+    }
+  }
+  // Build links from the verified identity and a numeric ID. GitHub text stays literal.
+  const prefix = 'https://github.com/' + repository
+  collect(result.issues, repo.issues, issueLimit, 40 * 1024, node => {
+    if (!positive(node.number)) { result.partial = true; return }
+    return {number: node.number, title: literal(node.title, 256), url: prefix + '/issues/' + node.number,
+      assignees: labels(node.assignees, 'login'), labels: labels(node.labels, 'name')}
+  })
+  function pull(node: Node, merged: boolean): RepositoryActivity['pulls'][number] | undefined {
+    if (!positive(node.number) || typeof node.isDraft !== 'boolean' || !branch(node.baseRefName) ||
+        typeof node.headRefOid !== 'string' || !/^[a-f0-9]{40}$/.test(node.headRefOid)) {
+      result.partial = true
+      return
+    }
+    if (merged) {
+      const at = typeof node.mergedAt === 'string' ? Date.parse(node.mergedAt) : NaN
+      if (!Number.isFinite(at)) { result.partial = true; return }
+      if (at < result.observedAt - recentMergeMs) return
+    }
+    const closing: number[] = []
+    for (const issue of nodes(node.closingIssuesReferences, detailLimit)) {
+      const target = record(issue.repository).nameWithOwner
+      if (typeof target !== 'string' || !positive(issue.number)) { result.partial = true; continue }
+      if (target.toLowerCase() === repository && !closing.includes(issue.number)) closing.push(issue.number)
+    }
+    const baseStatus = node.mergeable === 'CONFLICTING' || node.mergeStateStatus === 'DIRTY' ? 'conflict' :
+      node.mergeStateStatus === 'BEHIND' ? 'behind' : node.mergeStateStatus === 'BLOCKED' ? 'blocked' : undefined
+    return {number: node.number, title: literal(node.title, 256), url: prefix + '/pull/' + node.number,
+      ...(!merged && baseStatus ? {baseStatus} : {}),
+      author: node.author === null ? '' : literal(record(node.author).login, 80),
+      head: node.headRefOid, base: node.baseRefName, draft: node.isDraft, merged,
+      ...(merged ? {review: node.reviewDecision === null ? 'NONE' : literal(node.reviewDecision, 32)} : summarizeReviews(node)),
+      ...summarizeChecks(node), issues: closing}
+  }
+  const paths = new Map<number, Set<string>>()
+  const incompleteBases = new Set<string>()
+  collect(result.pulls, repo.open, openLimit, 32 * 1024, node => {
+    const row = pull(node, false)
+    if (!row) return
+    const files = record(node.files)
+    const names = new Set<string>()
+    if (record(files.pageInfo).hasNextPage !== false || !Array.isArray(files.nodes) || files.nodes.length > fileLimit)
+      incompleteBases.add(row.base)
+    for (const {path} of nodes(files, fileLimit)) {
+      if (typeof path !== 'string' || !path || path.length > 4096) {
+        incompleteBases.add(row.base)
+        result.partial = true
+        continue
+      }
+      names.add(path.normalize('NFC').toLowerCase())
+    }
+    paths.set(row.number, names)
+    return row
+  })
+  const open = record(repo.open)
+  const openPartial = record(open.pageInfo).hasNextPage !== false || !Array.isArray(open.nodes) ||
+    open.nodes.length !== result.pulls.length
+  for (const row of result.pulls) {
+    row.overlaps = []
+    row.pathsPartial = openPartial || incompleteBases.has(row.base) || responsePartial
+    for (const peer of result.pulls) {
+      if (peer.base !== row.base || peer.number === row.number) continue
+      for (const path of paths.get(row.number)!) {
+        if (paths.get(peer.number)!.has(path)) { row.overlaps.push(peer.number); break }
+      }
+    }
+  }
+  collect(result.pulls, repo.merged, mergedLimit, 20 * 1024, node => pull(node, true))
+  return result
+}

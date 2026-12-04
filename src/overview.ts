@@ -2,11 +2,14 @@ import { Buffer } from 'node:buffer'
 import { parseReportedEffort } from './effort'
 import type { AutomationMode, DashboardTask, Overview, OverviewProject, Ownership, Station } from './protocol'
 import { display, projectPull } from './worker-observability'
+import type { RepositoryActivity } from './repository-activity'
 
 type Directory = { truncated: boolean; projects: { id:string; kind:string; hostId:string|null; hidden?:boolean; path:string }[] }
 type Ledger = {claims:Ownership[];partial:boolean}
 export type TeamProgress = {tasks:DashboardTask[];partial:boolean;ledger?:Ledger}
 type Readers = {
+  currentDirectory?: ()=>Promise<Directory>
+  activity?: (repo:string)=>Promise<RepositoryActivity>
   installation(project:string,repo:string): Promise<string|undefined>
   progress?: (repo:string)=>Promise<TeamProgress>
   origin(path:string): Promise<string>
@@ -77,6 +80,8 @@ export function observedTasks(tracked:DashboardTask[], ready:DashboardTask[], pr
 export async function readOverview(profiles:{project:string;consent:string;mode:AutomationMode}[], directory:Directory, read:Readers):Promise<Overview> {
   const overview:Overview = {observedAt:Date.now(),partial:directory.truncated,projects:[]}
   const shared = new Map<string,ReturnType<typeof sharedSources>>()
+  const activities = new Map<string,Promise<RepositoryActivity | undefined>>()
+  const activityRows: OverviewProject[] = []
   let bytes = 256
   for (const {project,consent,mode} of profiles) {
     if (!project || !consent) continue
@@ -88,8 +93,13 @@ export async function readOverview(profiles:{project:string;consent:string;mode:
     overview.projects.push(row)
     const local = directory.projects.find(p => p.id===project && p.kind==='git' && p.hostId==='local' && !p.hidden)
     if (!local || await read.origin(local.path).catch(()=>undefined) !== consent) {
+      row.repository = ''
       overview.partial = true
       continue
+    }
+    if (read.activity) {
+      activityRows.push(row)
+      if (!activities.has(consent)) activities.set(consent, read.activity(consent).catch(()=>undefined))
     }
     let remote = shared.get(consent)
     if (!remote) { remote = sharedSources(consent,read); shared.set(consent,remote) }
@@ -126,6 +136,41 @@ export async function readOverview(profiles:{project:string;consent:string;mode:
       append('stations',row.stations,stations.value)
     }
     if (Object.values(row.sources).some(source=>source!=='current')) overview.partial = true
+  }
+  // Allocate the remaining transport budget after every team's claims and tasks.
+  bytes = Buffer.byteLength(JSON.stringify(overview))
+  for (const row of activityRows) {
+    row.repositoryActivityStatus = 'unavailable'
+    const activity = await activities.get(row.repository)
+    if (!activity || activity.repository.toLowerCase() !== row.repository.toLowerCase()) continue
+    const summary:RepositoryActivity = {...activity,issues:[],pulls:[]}
+    const header = Buffer.byteLength(JSON.stringify(summary)) + 100
+    if (bytes + header > 175 * 1024) { row.repositoryActivityStatus='partial'; continue }
+    bytes += header
+    for (const key of ['pulls','issues'] as const) {
+      for (const item of activity[key].slice(0,12)) {
+        const size = Buffer.byteLength(JSON.stringify(item)) + 1
+        if (bytes + size > 175 * 1024) break
+        if ('assignees' in item) summary.issues.push(item)
+        else summary.pulls.push(item)
+        bytes += size
+      }
+      if (summary[key].length < activity[key].length) summary.partial = true
+    }
+    row.repositoryActivity = summary
+    row.repositoryActivityStatus = summary.partial ? 'partial' : 'current'
+  }
+  // Directory and remote reads can span seconds. Rebind all data, including claims and
+  // workstation identities, to the current visible checkout before releasing the snapshot.
+  const current = read.currentDirectory ? await read.currentDirectory().catch(()=>undefined) : directory
+  for (const [index,row] of overview.projects.entries()) {
+    if (!row.repository) continue
+    const original = directory.projects.find(p=>p.id===row.projectId)
+    const local = current?.projects.find(p=>p.id===row.projectId && !p.hidden && p.hostId==='local' && p.kind==='git')
+    if (local && local.path===original?.path && await read.origin(local.path).catch(()=>undefined) === row.repository) continue
+    overview.projects[index] = {projectId:row.projectId,repository:'',tasks:[],claims:[],stations:[],
+      sources:{tasks:'unavailable',claims:'unavailable',stations:'unavailable'}}
+    overview.partial = true
   }
   return overview
 }

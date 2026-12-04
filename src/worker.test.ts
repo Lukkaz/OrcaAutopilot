@@ -33,11 +33,18 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
   let tracking = false
   let completed = false
   let inspections = 0
+  let activityReads = 0
+  let redirectDuringRead = false
   let unavailable = false
   let checks = ['tests']
   let installed = ['codex']
   const worker = await mountWorker({ default(orca) {
     runtime = register(orca, {
+      repositoryActivity: async repo=>{
+        activityReads++
+        if (redirectDuringRead) origin='wrong/checkout'
+        return {repository:repo,base:'main',observedAt:Date.now(),partial:false,issues:[],pulls:[]}
+      },
       presence: async (_node,own) => { samples.push(own); return own ? [own] : [] },
       ledger: async () => ({ claims: [], partial: false }), cliAgents: async () => installed,
       sharedProgress: async () => ({partial:false,tasks:unavailable ? [{id:'3',issue:'#3',title:'Peer task',stage:'review',
@@ -87,6 +94,17 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
     })
   }, deactivate: () => runtime.close() }, { host })
   try {
+    await assert.rejects(worker.request('dashboard.repositoryActivity',{projectId:'other'}),/visible local Git project/)
+    origin='initial/repo'
+    redirectDuringRead=true
+    await assert.rejects(worker.request('dashboard.repositoryActivity',{projectId:'p'}),/origin changed/)
+    origin='example/repo'
+    redirectDuringRead=false
+    const [first, second] = await Promise.all([1,2].map(()=>worker.request('dashboard.repositoryActivity',{projectId:'p'})))
+    assert.equal(first.repository,origin)
+    assert.deepEqual(second,first)
+    assert.equal(activityReads,2)
+    assert.equal(calls.length,0)
     await assert.rejects(worker.request('dashboard.tick'), /running scheduler/)
     const fresh = await worker.request('dashboard.get')
     assert.deepEqual(fresh.repositories, [{ id: 'p', name: 'Local' }])
