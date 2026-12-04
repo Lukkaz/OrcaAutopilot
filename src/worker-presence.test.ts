@@ -8,21 +8,23 @@ type Board=Map<string,Station[]>
 const stationName='Studio 2'
 const installation='aa967513-e2e5-4000-b106-b106a41c0bab'
 
-async function desktop(board:Board,storage:Record<string,JsonValue>={},extraBranches:string[]=[]) {
+type InventoryFixture = {extraBranches?:string[]; singleAgent?:'working'|'waiting'|'blocked'|'done'; issues?:Record<string,number>}
+
+async function desktop(board:Board,storage:Record<string,JsonValue>={},inventory:InventoryFixture={}) {
   const host=mockHost({capabilities:['workspace:read','agent:read','storage:own'],storage,results:{
     'project.list':{projects:['a','b'].map(id=>({id,path:id,name:id,hostId:'local',kind:'git'})),truncated:false},
     'workspace.list':{workspaces:[
       {id:'a-local',projectId:'a',branch:'refs/heads/feature/a',hostId:'local'},
       {id:'a-remote',projectId:'a',branch:'feature/remote',hostId:'ssh:studio'},
       {id:'b-local',projectId:'b',branch:'feature/b',hostId:'local'},
-      ...extraBranches.map((branch,i)=>({id:'extra-'+i,projectId:'a',branch,hostId:'local'}))
+      ...(inventory.extraBranches ?? []).map((branch,i)=>({id:'extra-'+i,projectId:'a',branch,hostId:'local'}))
     ].map(w=>({...w,kind:'worktree',path:'private',name:'worktree'})),truncated:false},
-    'agents.list':{agents:[
+    'agents.list':{agents:(inventory.singleAgent ? [{terminalId:'one',agent:'codex',state:inventory.singleAgent}] : [
       {terminalId:'one',state:'working',agent:'codex'},
       {terminalId:'two',state:'working',agent:'codex'},
       {terminalId:'three',state:'waiting',agent:'claude'},
       {terminalId:'four',state:'done',agent:'gemini'}
-    ].map(agent=>({...agent,title:null,stateStartedAt:1}))}
+    ]).map(agent=>({...agent,title:null,stateStartedAt:1}))}
   }})
   const origins:Record<string,string>={a:'team/a',b:'team/b'}
   let account='viewer'
@@ -35,6 +37,10 @@ async function desktop(board:Board,storage:Record<string,JsonValue>={},extraBran
   const worker=await mountWorker({default(orca){
     runtime=register(orca,{
       origin:async path=>origins[path],localName:async()=>name,
+      readLinks:async()=>workspace=>{
+        const number=inventory.issues?.[workspace.id]
+        if (number) return {repository:'team/a',number}
+      },
       presenceIdentity:async repo=>({account,nodeId:nodePrefix+repo}),
       presence:async (node,own,viewer)=>{
         calls.push({node,own,account:viewer})
@@ -101,7 +107,7 @@ test('fresh desktops exchange consented working branches while scheduler discove
 })
 
 test('a workstation reports incomplete coverage when the seventeenth active branch is omitted',async()=>{
-  const producer=await desktop(new Map(),{},Array.from({length:16},(_,i)=>'extra/'+i))
+  const producer=await desktop(new Map(),{},{extraBranches:Array.from({length:16},(_,i)=>'extra/'+i),singleAgent:'working'})
   try {
     const repository=(await producer.select('a')).presence!.target
     await producer.worker.request('dashboard.action',{type:'setPresence',repository,enabled:true,shareName:stationName,shareBranches:true})
@@ -109,6 +115,25 @@ test('a workstation reports incomplete coverage when the seventeenth active bran
     assert.equal(sample?.branches?.length,16)
     assert.equal(sample?.branchesPartial,true)
   } finally {await producer.worker.deactivate()}
+})
+
+test('a suspended session without a unique issue keeps its peer branch inventory incomplete',async()=>{
+  const cases:{inventory:InventoryFixture; partial:boolean}[]=[
+    {inventory:{singleAgent:'waiting'},partial:true},
+    {inventory:{singleAgent:'blocked'},partial:true},
+    {inventory:{singleAgent:'waiting',extraBranches:['feature/a'],issues:{'a-local':4,'extra-0':7}},partial:true},
+    {inventory:{singleAgent:'done'},partial:false}
+  ]
+  for (const {inventory,partial} of cases) {
+    const machine=await desktop(new Map(),{},inventory)
+    try {
+      const repository=(await machine.select('a')).presence!.target
+      await machine.worker.request('dashboard.action',{type:'setPresence',repository,enabled:true,shareName:stationName,shareBranches:true})
+      const report=machine.calls.find(call=>call.own)?.own
+      assert.deepEqual(report?.branches,[])
+      assert.equal(report?.branchesPartial,partial || undefined)
+    } finally {await machine.worker.deactivate()}
+  }
 })
 
 test('heartbeat verifies origin, repository node and account after switching and backs off failed writes',async()=>{

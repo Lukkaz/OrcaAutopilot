@@ -910,7 +910,11 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         if (session.projectId!==profile.project || session.local!==true || session.state==='done') continue
         const linked=session.linkedIssue
         const issue=linked?.repository.toLowerCase()===consent.repository.toLowerCase() ? linked.number : undefined
-        if (session.state!=='working' && !issue) continue
+        if (session.state!=='working' && !issue) {
+          // A suspended session still occupies its branch even when its issue cannot be shared.
+          complete=false
+          continue
+        }
         const forecast=session.state==='working' ? freshForecast(session.forecast,Date.now()) : undefined
         const row={branch:session.branch,provider:session.provider,...(issue ? {issue} : {}),
           ...(forecast ? {forecast} : session.state==='working' && session.forecastUnavailable ? {unavailable:session.forecastUnavailable} : {}),
@@ -926,7 +930,10 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
           delete prior.unavailable
           if (prior.issue!==row.issue) delete prior.issue
           if (!prior.state || !row.state) delete prior.state
-          if (prior.state && !prior.issue) branches.splice(branches.indexOf(prior),1)
+          if (prior.state && !prior.issue) {
+            branches.splice(branches.indexOf(prior),1)
+            complete=false
+          }
         } else if (branches.length<maxPresenceBranches) branches.push(row)
         else complete=false
       }
