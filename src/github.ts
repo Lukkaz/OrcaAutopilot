@@ -10,6 +10,7 @@ export const coordinationBranch = 'autopilot/coordination'
 
 export interface AcquisitionAttempt { head:string; generation:number }
 export class ScopeContention extends Error {}
+export class MergeReservationContention extends Error {}
 export function acquisitionExcluded(attempt:AcquisitionAttempt, head:string, claim:Claim|null, execution:string) {
   // A different head closes the original CAS. The next generation can only have one winner.
   return head !== attempt.head && (!claim || claim.generation < attempt.generation ||
@@ -50,6 +51,9 @@ export interface PullRequest {
   state: 'OPEN' | 'MERGED' | 'CLOSED'
 }
 export interface PullChecks extends PullRequest {
+  createdAt?: string
+  changedFiles?: number
+  files?: {path:string}[]
   reviewDecision: string
   mergeStateStatus: string
   statusCheckRollup: { __typename: string; name?: string; context?: string; status?: string; conclusion?: string; state?: string }[]
@@ -350,15 +354,26 @@ export class GitHub {
         !intent.base || !oidPattern.test(intent.head)) throw new Error('Merge intent does not match the owned PR')
     const path = `merge-intents/${intent.pr}/${intent.head}.json`
     const {owner,name} = this.variables()
-    const existing = JSON.parse(await this.graphql(read,{owner,name,expr:oid + ':' + path}))
-    const repo = existing.data?.repository
-    if (existing.errors || !repo || !('object' in repo)) throw new Error('Merge intent lookup unconfirmed')
-    if (repo.object!==null) return false
+    const exists=async(tip:string)=>{
+      const existing = JSON.parse(await this.graphql(read,{owner,name,expr:tip + ':' + path}))
+      const repo = existing.data?.repository
+      if (existing.errors || !repo || !('object' in repo)) throw new Error('Merge intent lookup unconfirmed')
+      return repo.object!==null
+    }
+    if (await exists(oid)) return false
     const record = {...intent,issue:claim.issue,generation:claim.generation,execution:claim.execution,reservedAt:now}
-    const result = JSON.parse(await this.graphql(write,{repo:this.repository,branch:coordinationBranch,oid,path,
-      content:encode(JSON.stringify(record)),message:`Reserve merge for PR #${intent.pr} at ${intent.head}`}))
-    if (result.errors || !oidPattern.test(result.data?.createCommitOnBranch?.commit?.oid)) throw new Error('Merge reservation unconfirmed')
-    return true
+    try {
+      const result = JSON.parse(await this.graphql(write,{repo:this.repository,branch:coordinationBranch,oid,path,
+        content:encode(JSON.stringify(record)),message:`Reserve merge for PR #${intent.pr} at ${intent.head}`}))
+      if (result.errors || !oidPattern.test(result.data?.createCommitOnBranch?.commit?.oid)) throw new Error('Merge reservation unconfirmed')
+      return true
+    } catch (error) {
+      // A competing heartbeat or reservation can advance the ledger. Only a
+      // different tip with the intent still absent proves this CAS was excluded.
+      const latest=await this.owned(expected)
+      if (latest.oid!==oid && !await exists(latest.oid)) throw new MergeReservationContention('Coordination head changed before merge reservation')
+      throw error
+    }
   }
   async renew(expected: Claim, ttlMs: number, pr?: number, sample?: StageSample) {
     if (pr !== undefined && !integer(pr)) throw new Error('Invalid PR number')
@@ -391,9 +406,10 @@ export class GitHub {
     if (!created) throw new Error('PR creation unconfirmed')
     return created
   }
-  async checks(pr: number) {
+  async checks(pr: number, includeFiles=false) {
     if (!integer(pr)) throw new Error('Invalid PR number')
-    const row = await this.json<PullChecks>(['pr','view',String(pr),'-R','github.com/' + this.repository,'--json',pullFields + ',reviewDecision,mergeStateStatus,statusCheckRollup'])
+    const row = await this.json<PullChecks>(['pr','view',String(pr),'-R','github.com/' + this.repository,'--json',pullFields +
+      ',createdAt,reviewDecision,mergeStateStatus,statusCheckRollup'+(includeFiles ? ',changedFiles,files' : '')])
     if (!Array.isArray(row.statusCheckRollup) || row.statusCheckRollup.length >= 100) throw new Error('Check rollup may be incomplete')
     return row
   }

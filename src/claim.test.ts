@@ -1,5 +1,5 @@
 import { assert, test } from 'orca/testing'
-import { GitHub, acquisitionExcluded, type ClaimOwner } from './github'
+import { GitHub, MergeReservationContention, acquisitionExcluded, type ClaimOwner } from './github'
 import { createHash } from 'node:crypto'
 import { Buffer } from 'node:buffer'
 
@@ -285,6 +285,18 @@ test('competing merge reservations admit one enqueue for a PR head',async()=>{
   const results=await Promise.allSettled([a.reserveMergeIntent(claim,intent),b.reserveMergeIntent(claim,intent)])
   assert.equal(results.filter(r=>r.status==='fulfilled' && r.value===true).length,1)
   assert.equal(await b.reserveMergeIntent(claim,intent),false)
+})
+test('a different owned PR losing the ledger CAS retries after proving its intent absent',async()=>{
+  const f=fixture(), a=f.client(), b=f.client()
+  const claims=[await a.renew(await a.acquire(7,owner('a'),60_000),60_000,11),
+    await b.renew(await b.acquire(8,owner('b'),60_000),60_000,12)]
+  const reserve=(i:number)=>[a,b][i].reserveMergeIntent(claims[i],{repository:'team/repo',pr:claims[i].pr!,head:'b'.repeat(40),base:'main'})
+  const results=await Promise.allSettled([reserve(0),reserve(1)])
+  const lost=results.findIndex(r=>r.status==='rejected' && r.reason instanceof MergeReservationContention)
+  assert.ok(lost>=0)
+  assert.equal(results.filter(r=>r.status==='fulfilled' && r.value).length,1)
+  assert.equal(await reserve(lost),true)
+  assert.equal(await reserve(lost),false)
 })
 test('recovers draft creation and ready delivery without duplicate PR mutations',async()=>{
   const f=fixture(), head='a'.repeat(40)

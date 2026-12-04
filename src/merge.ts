@@ -1,4 +1,5 @@
 import { checkPaths, command } from './policy'
+import { pathKey } from './merge-admission'
 
 export interface MergeIntent { repository: string; pr: number; head: string; base: string }
 export interface MergePolicy {
@@ -8,11 +9,13 @@ export interface MergePolicy {
   /** Human maintainers, explicitly designated by trusted base-branch policy. */
   humanReviewers: string[]
   sensitivePaths: string[]
+  dependencies?: number[]
+  identity?: {repositoryId:string;viewerId:string}
   /** Atomically persist intent before enqueue. Return false for any existing intent.
    * Retain across restarts and ambiguous errors. Clear only after operator reconciliation. */
   reserveIntent(intent: MergeIntent): Promise<boolean>
 }
-export type MergeResult = 'waiting' | 'queued' | 'merged'
+export type MergeResult = 'waiting' | 'queueBusy' | 'dependency' | 'queued' | 'merged'
 type Run = (args: string[]) => Promise<string>
 type Rule = {type: string; ruleset_id: number; parameters?: {
   dismiss_stale_reviews_on_push?: boolean; require_last_push_approval?: boolean; required_approving_review_count?: number
@@ -21,8 +24,24 @@ type Rule = {type: string; ruleset_id: number; parameters?: {
 type Pr = {
   id: string; state: string; headRefOid: string; baseRefName: string; baseRefOid: string
   author: {login: string}; isDraft: boolean; reviewDecision: string; isCrossRepository: boolean
-  mergeQueue: {id: string} | null; mergeQueueEntry: {headCommit: {oid:string}} | null
+  mergeQueue: {id: string; entries?:{pageInfo:{hasNextPage:boolean};nodes:QueueEntry[]}} | null; mergeQueueEntry: {headCommit: {oid:string}} | null
   changedFiles: number
+}
+type QueueEntry = {headCommit:{oid:string};pullRequest:{baseRefName:string;headRefOid:string;changedFiles:number;
+  files:{pageInfo:{hasNextPage:boolean};nodes:{path:string;changeType:string}[]}}}
+
+// The current native queue, including entries created by other tools, sets the
+// order. Never assume independence from a truncated list or a hidden rename source.
+function queuePathsClear(row:Pr,paths:Set<string>) {
+  const entries=row.mergeQueue?.entries
+  if (entries?.pageInfo?.hasNextPage!==false || !Array.isArray(entries.nodes)) return false
+  return entries.nodes.every(entry=>{
+    const pr=entry?.pullRequest, files=pr?.files
+    return pr?.baseRefName===row.baseRefName && /^[a-f0-9]{40}$/.test(pr.headRefOid) && pr.headRefOid===entry.headCommit?.oid &&
+      files?.pageInfo?.hasNextPage===false && Array.isArray(files.nodes) && files.nodes.length===pr.changedFiles &&
+      pr.changedFiles>0 && files.nodes.every(f=>typeof f?.path==='string' && f.path &&
+        ['ADDED','REMOVED','DELETED','MODIFIED','CHANGED'].includes(f.changeType) && !paths.has(pathKey(f.path)))
+  })
 }
 type HumanReview = {state:string; commit_id:string; user:{login:string;type:string}}
 function independentlyApproved(reviews:HumanReview[], head:string, viewer:string, author:string, reviewers:string[]) {
@@ -34,7 +53,17 @@ function independentlyApproved(reviews:HumanReview[], head:string, viewer:string
       !reviews.slice(i+1).some(later=>later.user?.login?.toLowerCase()===login && ['DISMISSED','CHANGES_REQUESTED'].includes(later.state))
   })
 }
-const readPr = 'query($owner:String!,$name:String!,$n:Int!){viewer{login} repository(owner:$owner,name:$name){pullRequest(number:$n){id state headRefOid baseRefOid baseRefName author{login} isDraft reviewDecision isCrossRepository changedFiles mergeQueue{id} mergeQueueEntry{headCommit{oid}}}}}'
+function readPr(dependencies:number[]) {
+  const issues=dependencies.map(n=>'d'+n+':issue(number:'+n+') @include(if:$peers){number state stateReason}').join(' ')
+  return `query($owner:String!,$name:String!,$n:Int!,$peers:Boolean!){viewer{id login} repository(owner:$owner,name:$name){id nameWithOwner
+    ${issues}
+    pullRequest(number:$n){id state headRefOid baseRefOid baseRefName author{login} isDraft reviewDecision isCrossRepository changedFiles
+      mergeQueue{id entries(first:20) @include(if:$peers){pageInfo{hasNextPage} nodes{headCommit{oid} pullRequest{
+        baseRefName headRefOid changedFiles files(first:100){nodes{path changeType} pageInfo{hasNextPage}}
+      }}}} mergeQueueEntry{headCommit{oid}}
+    }
+  }}`
+}
 const enqueue = 'mutation($pr:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$pr,expectedHeadOid:$head,jump:false}){mergeQueueEntry{id}}}'
 const locks = new Map<string,Promise<void>>()
 function requireFact(condition: unknown, reason: string): asserts condition {
@@ -56,7 +85,7 @@ function observed(row: Pr, intent: MergeIntent): MergeResult | undefined {
  * queued result as pending until a subsequent read observes merged.
  */
 export async function mergeEligible(repository: string, pr: number, expectedHead: string,
-  verifyOwnership: () => Promise<unknown>, policy: MergePolicy,
+  verifyOwnership: (baseOid?:string) => Promise<unknown>, policy: MergePolicy,
   run: Run = args => command('gh',args)): Promise<MergeResult> {
   requireFact(policy?.mode === 'queue','Manual merge policy')
   requireFact(/^[a-z\d-]+\/[a-z\d_.-]+$/i.test(repository) && Number.isSafeInteger(pr) && pr>0 && /^[0-9a-f]{40}$/.test(expectedHead),'Invalid merge target')
@@ -77,20 +106,36 @@ export async function mergeEligible(repository: string, pr: number, expectedHead
       return response.data
     }
     const [owner,name] = repository.split('/')
-    const snapshot = async () => {
-      const result = await graph(readPr,'-f','owner='+owner,'-f','name='+name,'-F','n='+pr)
+    const dependencies=policy.dependencies ?? []
+    requireFact(dependencies.every(n=>Number.isSafeInteger(n) && n>0),'Invalid merge dependency')
+    const query=readPr(dependencies)
+    const snapshot = async (peers=true) => {
+      const result = await graph(query,'-f','owner='+owner,'-f','name='+name,'-F','n='+pr,'-F','peers='+peers)
       const row: Pr = result.repository?.pullRequest
       requireFact(row?.id && result.viewer?.login,'PR or viewer unavailable')
-      return {row,viewer:String(result.viewer.login).toLowerCase()}
+      if (policy.identity) requireFact(result.viewer.id===policy.identity.viewerId && result.repository.id===policy.identity.repositoryId &&
+        result.repository.nameWithOwner?.toLowerCase()===repository.toLowerCase(),'Queue repository or viewer changed')
+      const ready=dependencies.every(n=>{
+        const issue=result.repository['d'+n]
+        return issue?.number===n && issue.state==='CLOSED' && issue.stateReason==='COMPLETED'
+      })
+      return {row,viewer:String(result.viewer.login).toLowerCase(),ready}
     }
     const intent: MergeIntent = {repository:repository.toLowerCase(),pr,head:expectedHead,base:policy.base}
-    await verifyOwnership()
-    const {row,viewer} = await snapshot()
+    requireFact(await verifyOwnership()!==false,'Current ownership could not be verified')
+    const {row,viewer,ready} = await snapshot()
     const existing = observed(row,intent)
     if (existing) return existing
+    if (!ready) return 'dependency'
     const eligible = (p: Pr) => p.state === 'OPEN' && p.isDraft === false && p.isCrossRepository === false &&
       !!p.mergeQueue?.id && p.mergeQueueEntry === null
     requireFact(eligible(row) && row.author?.login && /^[0-9a-f]{40}$/.test(row.baseRefOid),'Open PR and merge queue required')
+    if (row.reviewDecision!=='APPROVED') return 'waiting'
+    const files=await api<{filename:string;previous_filename?:string;status:string}[]>('pulls/'+pr+'/files?per_page=100')
+    requireFact(files.length===row.changedFiles && files.length>0 && files.every(f=>f.filename && (f.status!=='renamed'||f.previous_filename)),'Incomplete changed-file list')
+    const paths = files.flatMap(f=>f.previous_filename ? [f.filename,f.previous_filename] : [f.filename])
+    const changed=new Set(paths.map(pathKey))
+    if (!queuePathsClear(row,changed)) return 'queueBusy'
     const rules = await api<Rule[]>('rules/branches/' + encodeURIComponent(policy.base))
     const required = rules.filter(r=>['pull_request','merge_queue','required_status_checks'].includes(r.type))
     requireFact(required.some(r=>r.type==='merge_queue') && required.some(r=>r.type==='pull_request' &&
@@ -106,13 +151,10 @@ export async function mergeEligible(repository: string, pr: number, expectedHead
       enforced.every(e=>policy.checks.some(c=>e.context===c.name && e.integration_id===c.appId)),
       'Trusted CI identities differ from enforced checks on the target branch')
     const readReviews = () => api<HumanReview[]>('pulls/'+pr+'/reviews?per_page=100')
-    const [files,reviews,runs] = await Promise.all([
-      api<{filename:string;previous_filename?:string;status:string}[]>('pulls/'+pr+'/files?per_page=100'),
+    const [reviews,runs] = await Promise.all([
       readReviews(),
       api<{total_count:number;check_runs:{id:number;name:string;details_url:string;head_sha:string;status:string;conclusion:string;app:{id:number;slug:string}}[]}>('commits/'+expectedHead+'/check-runs?filter=latest&per_page=100')
     ])
-    requireFact(files.length===row.changedFiles && files.length>0 && files.every(f=>f.filename && (f.status!=='renamed'||f.previous_filename)),'Incomplete changed-file list')
-    const paths = files.flatMap(f=>f.previous_filename ? [f.filename,f.previous_filename] : [f.filename])
     checkPaths(paths)
     requireFact(!paths.some(path=>policy.sensitivePaths.some(p=>path.toLowerCase()===p.toLowerCase() || path.toLowerCase().startsWith(p.toLowerCase()+'/'))),'Protected path requires manual merge')
     if (row.reviewDecision!=='APPROVED' || !independentlyApproved(reviews,expectedHead,viewer,row.author.login,policy.humanReviewers)) return 'waiting'
@@ -137,18 +179,21 @@ export async function mergeEligible(repository: string, pr: number, expectedHead
         workflow.conclusion==='success' && job.head_sha===expectedHead && String(job.run_id)===jobPath[2] &&
         job.check_run_url?.toLowerCase()===checkUrl.toLowerCase() && job.conclusion==='success','GitHub Actions workflow or job did not match the trusted run')
     }
-    const [{row:latest,viewer:latestViewer},latestReviews] = await Promise.all([snapshot(),readReviews()])
+    const [{row:latest,viewer:latestViewer,ready:stillReady},latestReviews] = await Promise.all([snapshot(),readReviews()])
     requireFact(latestViewer===viewer,'GitHub viewer changed during verification')
-    requireFact(matches(latest,intent) && latest.id===row.id && latest.baseRefOid===row.baseRefOid && eligible(latest),'PR changed during verification')
+    requireFact(matches(latest,intent) && latest.id===row.id && eligible(latest),'PR changed during verification')
+    if (latest.baseRefOid!==row.baseRefOid || latest.mergeQueue?.id!==row.mergeQueue?.id) return 'queueBusy'
+    if (!stillReady) return 'dependency'
+    if (!queuePathsClear(latest,changed)) return 'queueBusy'
     if (latest.reviewDecision!=='APPROVED' || !independentlyApproved(latestReviews,expectedHead,latestViewer,latest.author.login,policy.humanReviewers)) return 'waiting'
-    await verifyOwnership()
+    if (await verifyOwnership(latest.baseRefOid)===false) return 'queueBusy'
     const reserved = await policy.reserveIntent(intent)
     if (reserved) {
-      await verifyOwnership()
+      requireFact(await verifyOwnership(latest.baseRefOid)!==false,'Reserved merge intent needs reconciliation after the base changed')
       try { await graph(enqueue,'-f','pr='+row.id,'-f','head='+expectedHead) }
       catch { /* GitHub may already have accepted this mutation. Reconcile by reading. */ }
     }
-    const result = observed((await snapshot()).row,intent)
+    const result = observed((await snapshot(false)).row,intent)
     requireFact(result,'Merge intent unresolved. Reconcile with GitHub before retrying.')
     return result
   } finally {
