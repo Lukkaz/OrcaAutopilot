@@ -14,7 +14,7 @@ Open **Autopilot** in Orca’s right sidebar. Its project picker follows the act
 
 For automatic updates, leave **Settings → Plugins → Plugin settings → Update plugins automatically** on. Orca checks at startup and every six hours. A new community release becomes eligible after Orca’s 12-hour hold. Updates that need more access wait for review. [Orca’s update policy](https://github.com/stablyai/orca/blob/main/docs/reference/plugin-authoring.md)
 
-**Already installed with `Lukkaz/OrcaAutopilot`?** When the community listing shows your installed version or newer, run the install command above once to switch the same plugin to catalog updates. On Linux outside an Orca terminal, use `orca-ide` for Orca commands. [Team setup and migration](docs/TEAM-SETUP.md#install-on-each-machine) · [Latest release and ZIP](https://github.com/Lukkaz/OrcaAutopilot/releases/latest)
+**Already installed with `Lukkaz/OrcaAutopilot`?** Run the catalog install command above when the community listing offers a newer release. On Orca 1.4.287, reinstalling identical content can leave the direct Git source in place. On Linux outside an Orca terminal, use `orca-ide` for Orca commands. [Team setup and migration](docs/TEAM-SETUP.md#install-on-each-machine) · [Latest release and ZIP](https://github.com/Lukkaz/OrcaAutopilot/releases/latest)
 
 Installing or updating also starts periodic cleanup for eligible merged branches in visible local GitHub projects. Each checkout starts with a prospective baseline. The collector verifies GitHub and local Git state before deleting a ref, and keeps checked-out or changed branches. [Branch cleanup and eligibility](docs/BRANCH-CLEANUP.md)
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.18
+
+- The Issues tab shows GitHub’s open-issue total. Use the five-item pager to browse beyond the first 40 issues.
+- Project activity shows work on the project. Selecting a project in Orca no longer creates a feed entry, and previous selection entries disappear from the feed.
+- An agent with an unreported wait reason displays **Waiting**. A workstation with a waiting or blocked agent and missing or conflicting issue links now reports incomplete coverage so peers preserve its branch.
+
 ## 0.1.17
 
 - Install Autopilot through Orca’s built-in community catalog for automatic updates. Existing Git installations can switch in place once the catalog offers their installed version or newer.
