@@ -1,4 +1,5 @@
 import { latestTime } from './activity-time'
+import { currentNames } from './presence'
 import { Buffer } from 'node:buffer'
 import { parseReportedEffort } from './effort'
 import type { AutomationMode, DashboardTask, Overview, OverviewProject, Ownership, Station } from './protocol'
@@ -132,7 +133,7 @@ async function managed(binding:Binding,shared:Shared,read:Readers,metadataBudget
   }
   if (stations.status==='fulfilled') {
     row.sources.stations='current'
-    append('stations',row.stations,stations.value,metadataBudget/2)
+    append('stations',row.stations,currentNames(stations.value),metadataBudget/2)
   }
   return observedTasks((tracked ?? []).map(t=>({...t,journal:true})),ready.status==='fulfilled' ? ready.value.tasks : [],
     report?.tasks ?? [],owners,installation).map(task=>summary(task,repo))

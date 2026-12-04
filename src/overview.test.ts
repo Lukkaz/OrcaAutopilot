@@ -11,6 +11,7 @@ test('overview observes consented repositories once, retains partial sources and
   const directory={truncated:false,projects:profiles.map(p=>({id:p.project,kind:'git',hostId:'local',path:p.project}))}
   const scanned:string[]=[]
   const activityScans:string[]=[]
+  const stationScans:string[]=[]
   const overview=await readOverview(profiles,directory,{
     activity:async repo=>{
       activityScans.push(repo)
@@ -24,9 +25,16 @@ test('overview observes consented repositories once, retains partial sources and
     ready:async repo=>{ scanned.push(repo); return {tasks:[tracked],base:'main',branchProtection:'disabled'} },
     progress:async()=>({tasks:[merged],partial:false}),
     claims:async()=>({claims:[owner,{...owner,issue:3,expiresAt:1}],partial:false}),
-    stations:async repo=>{ if(repo==='team/b')throw new Error('offline'); return [{id:'self',assigned:1,at:Date.now()}] }
+    stations:async repo=>{
+      stationScans.push(repo)
+      if(repo==='team/b') throw new Error('offline')
+      return [{id:'self',assigned:1,at:Date.now(),name:'Studio 2'},{id:'old',assigned:0,at:1,name:'Old studio'}]
+    }
   })
   assert.deepEqual(scanned,['team/a','team/b'])
+  assert.deepEqual(stationScans,scanned)
+  assert.deepEqual(overview.projects[0].stations.map(s=>s.name),['Studio 2',undefined])
+  assert.deepEqual(overview.projects[1].stations,overview.projects[0].stations)
   assert.deepEqual([...activityScans].sort(),[...scanned,'team/new','different/origin'].sort())
   assert.equal(overview.projects[0].repositoryActivity?.issues.length,24)
   assert.equal(overview.projects[0].repositoryActivityStatus,'partial')
@@ -118,7 +126,7 @@ test('an origin or visibility change during a scan removes every private project
       ready:async()=>({tasks:[],base:'private-branch',branchProtection:'enabled'}),
       claims:async()=>({partial:false,claims:[{issue:8,execution:'private-run',installation:'private-peer',
         developer:'private-user',heartbeatAt:Date.now(),expiresAt:Date.now()+60000}]}),
-      stations:async()=>[{id:'private-station',at:Date.now(),assigned:1}]
+      stations:async()=>[{id:'private-station',at:Date.now(),assigned:1,name:'private studio'}]
     })
     assert.equal(result.partial,true)
     assert.equal(JSON.stringify(result).includes('private'),false)

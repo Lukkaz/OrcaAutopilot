@@ -18,7 +18,7 @@ To update an existing installation, run `orca plugin update lukkaz.autopilot`. O
 
 Choose **All** to see which branches your team is working on. A workstation appears when its agent is active on a known branch. A fresh agent report supplies the remaining-work bar. Until then, the branch shows **Estimating…**.
 
-The pipeline below combines issues and PRs from visible local GitHub projects, newest update first. Each row identifies its project. Select a project for contributors, checks, reviews and workflow controls. Native sessions outside shared tasks appear on the Orca host running them.
+The pipeline below combines issues and PRs from visible local GitHub projects, newest update first. Expand a row to open its linked local agent, view it on GitHub or find it in Orca Tasks. On Windows with Orca 1.4.287, the Tasks button can open the exact issue or PR. Select a project for its active branches, contributors, checks and reviews.
 
 | In the sidebar | What it tells you |
 | --- | --- |
@@ -34,8 +34,8 @@ The pipeline below combines issues and PRs from visible local GitHub projects, n
 ## Run an issue together
 
 1. **Connect the repository.** Each developer opens their own checkout in Orca and uses their own GitHub and coding-agent accounts. For scheduling, use a repository with write access, Git, and an authenticated Codex or Claude Code installation.
-2. **Set the team’s rules.** Choose **Finish setup**, then **Workflow policies → Inspect studio readiness**. A maintainer adds the actual required CI check names to `.autopilot/config.json` on the default branch and creates the configured ready label. Teams can require a sole assignee and reserve the **Allowed paths** listed on each designated issue. [Example configuration](examples/config.json) · [Configuration reference](docs/CONFIGURATION.md)
-3. **Designate one issue and start in Supervised mode.** Autopilot binds the authorization to the issue’s current content. The shared GitHub claim gives one participating installation ownership. With path reservations enabled, overlapping assignments wait while disjoint issues can run in parallel.
+2. **Set the team’s rules.** Select the repository in Autopilot. From Orca’s command palette run **Autopilot: Finish read-only setup**, confirm the repository, then run **Autopilot: Inspect studio readiness**. A maintainer adds the actual required CI check names to `.autopilot/config.json` on the default branch and creates the configured ready label. Teams can require a sole assignee and reserve the **Allowed paths** listed on each designated issue. [Example configuration](examples/config.json) · [Configuration reference](docs/CONFIGURATION.md)
+3. **Designate one issue and start in Supervised mode.** Use **Autopilot: Designate issue ready** to review and authorize the issue’s current content. Use **Autopilot: Choose automation mode** to select Supervised, then **Autopilot: Start scheduler** to review and confirm the start for that repository. The shared GitHub claim gives one participating installation ownership.
 4. **Review and merge.** The implementation agent works in a separate worktree. An independent agent reviews the proposed commit, and Autopilot monitors the repository’s existing checks. A teammate can merge the reviewed head on GitHub under the team’s rules. Autopilot then verifies the merge and checks the worktree before cleanup.
 
 There is no hosted Autopilot service. The trusted worker runs under the local OS account and uses the Git and GitHub credentials available there. Worktrees isolate checkouts under that account. Review the permissions before enabling automation on a studio machine. [Security model](docs/SECURITY.md)

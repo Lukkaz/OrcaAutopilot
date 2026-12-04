@@ -76,6 +76,26 @@ export async function availableAgents() {
   return ['codex','claude'].filter(id => reply.result.agents.some((agent:{id:string}) => agent.id === id))
 }
 
+export function workstationName(value:unknown): value is string {
+  return typeof value==='string' && value.length<=64 && value.trim()===value &&
+    /^[\p{L}\p{N}][\p{L}\p{M}\p{N} ._'’-]*$/u.test(value) &&
+    display(value,64)===value && !/^(?:[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}|[a-f\d]{16,})$/i.test(value)
+}
+
+export async function localWorkstationName(read = async () => {
+  // host list is explicitly local-only. The CLI refuses --environment local on this command.
+  const {stdout}=await promisify(execFile)(orcaExecutable(),['host','list','--json'],
+    {windowsHide:true,timeout:5000,maxBuffer:256*1024})
+  return stdout
+}):Promise<string|undefined> {
+  try {
+    const reply=JSON.parse(await read())
+    if (reply.ok!==true || !Array.isArray(reply.result?.hosts)) return
+    const local=reply.result.hosts.filter((host:{kind?:string; id?:string}|null)=>host?.kind==='local' && host.id==='local')
+    if (local.length===1 && workstationName(local[0].machineName)) return local[0].machineName
+  } catch { /* An unsupported CLI, timeout or unreadable inventory leaves the name unknown. */ }
+}
+
 export function memory() {
   const total = totalmem()
   return total > 0 ? Math.round((1 - freemem()/total) * 100) : undefined

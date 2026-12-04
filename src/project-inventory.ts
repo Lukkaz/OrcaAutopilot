@@ -24,6 +24,7 @@ function label(value: string | null | undefined, width: number) {
 }
 
 export type ProjectInventory = {
+  localStation?: {name:string; at:number}
   projects: {
     id: string
     name: string
@@ -41,10 +42,11 @@ export type ProjectInventory = {
   directoryPartial?: boolean
 }
 
-export async function readProjectInventory(orca: OrcaWorkerApi): Promise<ProjectInventory> {
-  const [directory, listing] = await Promise.all([
+export async function readProjectInventory(orca: OrcaWorkerApi, readName?:()=>Promise<string|undefined>): Promise<ProjectInventory> {
+  const [directory, listing, localStation] = await Promise.all([
     orca.host.call('project.list').catch(() => null),
-    orca.host.call('workspace.list').catch(() => null)
+    orca.host.call('workspace.list').catch(() => null),
+    readName?.().then(name=>name ? {name,at:Date.now()} : undefined).catch(()=>undefined)
   ])
   const nativeSessions: NativeSession[] = []
   if (!directory) return {projects: [], partial: true, directoryPartial: true, nativeSessions, nativeSessionsPartial: true}
@@ -59,7 +61,7 @@ export async function readProjectInventory(orca: OrcaWorkerApi): Promise<Project
   const directoryPartial = directory.truncated || !!listing?.workspaces.some(
     workspace => !!workspace.projectId && !byId.has(workspace.projectId)
   )
-  if (!listing) return {projects, partial: true, directoryPartial, nativeSessions, nativeSessionsPartial: true}
+  if (!listing) return {projects, ...(localStation ? {localStation} : {}), partial: true, directoryPartial, nativeSessions, nativeSessionsPartial: true}
 
   let partial = directory.truncated || incomplete
   const jobs: {project: ProjectInventory['projects'][number]; workspaceId: string; workspaceName: string; branch?: string; local: boolean | null}[] = []
@@ -136,5 +138,5 @@ export async function readProjectInventory(orca: OrcaWorkerApi): Promise<Project
       break
     }
   }
-  return {projects, partial, directoryPartial, nativeSessions, nativeSessionsPartial: partial || nativeSessionsPartial}
+  return {projects, ...(localStation ? {localStation} : {}), partial, directoryPartial, nativeSessions, nativeSessionsPartial: partial || nativeSessionsPartial}
 }

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.13
+
+- Expand an item in **All → Live task pipeline** to open its linked agent, view it on GitHub or open it in Orca Tasks. The agent button is available when Orca can verify the local session. On Windows with Orca 1.4.287, the Tasks button can open the exact issue or PR and return to the expanded timeline row.
+- Project pages show active branches and remaining-work estimates, five items per pipeline page and a read-only Activity feed. Background refreshes preserve selection, pagination and expanded rows.
+- Nine commands in Orca’s palette group setup and scheduler actions by the selected project. Workstation owners can opt in to share their Orca workstation name with their team.
+
 ## 0.1.12
 
 - **All** shows workstations with agents active on a branch. Each branch shows its project, agent and remaining-work estimate. Until a fresh estimate arrives, the row reads **Estimating…**.

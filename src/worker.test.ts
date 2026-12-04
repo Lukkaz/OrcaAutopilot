@@ -1,5 +1,5 @@
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
-import type { Station } from './protocol'
+import type { OperatorIntent, OperatorKind, Station, TaskRepository } from './protocol'
 import * as workerModule from './worker'
 import { githubOrigin, register } from './worker'
 
@@ -38,8 +38,11 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
   let unavailable = false
   let checks = ['tests']
   let installed = ['codex']
+  let localName='Studio 2'
   const worker = await mountWorker({ default(orca) {
     runtime = register(orca, {
+      revealOperatorPanel:async ()=>{},
+      localName: async()=>localName,
       repositoryActivity: async repo=>{
         activityReads++
         if (redirectDuringRead) origin='wrong/checkout'
@@ -93,6 +96,26 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
       })
     })
   }, deactivate: () => runtime.close() }, { host })
+  const panel = {panel:'autopilot'}
+  async function openForm(kind:OperatorKind,repository:TaskRepository) {
+    await worker.request('operator.selection',{binding:'selected',repository},panel)
+    const index = worker.posts.length
+    const command = worker.command('operator.'+kind)
+    const delivered = async () => {
+      for (let attempt=0; attempt<100; attempt++) {
+        const post = worker.posts.slice(index).find(item=>item.event==='operator.open')
+        if (post) {
+          const intent = post.payload as OperatorIntent
+          assert.equal(await worker.request('operator.accept',intent,panel),true)
+          return intent
+        }
+        await new Promise(resolve=>setTimeout(resolve,1))
+      }
+      throw new Error('No operator form received')
+    }
+    const [,intent] = await Promise.all([command,delivered()])
+    return intent
+  }
   try {
     await assert.rejects(worker.request('dashboard.repositoryActivity',{projectId:'other'}),/visible local Git project/)
     origin='initial/repo'
@@ -118,10 +141,15 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
     await runtime.discoverySettled()
     assert.equal(calls.length, 0)
     await assert.rejects(worker.request('dashboard.action', { type: 'start' }))
-    await worker.request('dashboard.action', { type: 'finishOnboarding' })
+    const setupTarget = (await worker.request('dashboard.get')).operatorRepository!
+    const setupIntent = await openForm('finishOnboarding',setupTarget)
+    assert.equal((await worker.request('operator.confirm',{intent:setupIntent},panel)).onboarded,true)
     await runtime.discoverySettled()
     const onboarded = await worker.request('dashboard.get')
     if (mode === 'observe') {
+      const inventory=await worker.request('dashboard.inventory')
+      assert.equal(inventory.localStation?.name,localName)
+      assert.ok(inventory.localStation!.at<=Date.now())
       const repository = onboarded.issueRepository!
       await runtime.poll()
       assert.equal(samples.length,1)
@@ -132,6 +160,7 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
       await runtime.poll()
       assert.equal(samples.length,2)
       assert.equal(samples[1]?.assigned,0)
+      assert.equal(samples[1]?.name,undefined)
       const station = samples[1]?.id
       assert.ok(station)
       await worker.request('dashboard.action',{type:'setPresence',repository,enabled:false})
@@ -140,6 +169,16 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
       await worker.request('dashboard.action',{type:'setPresence',repository,enabled:true})
       await runtime.poll()
       assert.equal(samples[3]?.id,station)
+      assert.equal(samples[3]?.name,undefined)
+      await assert.rejects(worker.request('dashboard.action',{type:'setPresence',repository,enabled:true,shareName:'other'}))
+      const enabled=await worker.request('dashboard.action',{type:'setPresence',repository,enabled:true,shareName:localName})
+      assert.equal(enabled.presence?.shareName,true)
+      await runtime.poll()
+      assert.equal(samples[4]?.name,localName)
+      await worker.request('dashboard.action',{type:'setPresence',repository,enabled:true,shareName:localName})
+      localName='Changed'
+      await runtime.poll()
+      assert.equal(samples[5]?.name,undefined)
     }
     if (mode === 'observe') assert.deepEqual(onboarded.tasks, [])
     else assert.equal(onboarded.tasks[0].stage, 'queue')
@@ -148,26 +187,32 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
     const manual = await worker.request('dashboard.action', { type: 'setMode', mode: 'observe' })
     assert.equal(manual.controls.includes('start'), true)
     const selection = { repository: manual.issueRepository!, issueNumber: 14 }
-    await assert.rejects(worker.request('dashboard.confirmReady',{...selection,digest}))
-    const preview = await worker.request('dashboard.previewIssue',selection)
+    const designateForm = () => openForm('designate',selection.repository)
+    await assert.rejects(worker.request('dashboard.confirmReady',{...selection,digest},panel),/Reopen/)
+    const wrongDigest = await designateForm()
+    const preview = await worker.request('dashboard.previewIssue',selection,panel)
     assert.equal(preview.body,issueBody)
     assert.equal(calls.includes('designate'),false)
-    await assert.rejects(worker.request('dashboard.confirmReady',{...selection,digest:'b'.repeat(64)}))
-    await worker.request('dashboard.previewIssue',selection)
-    await assert.rejects(worker.request('dashboard.confirmReady',{...selection,digest,repository:{...selection.repository,nodeId:'wrong'}}))
+    await assert.rejects(worker.request('dashboard.confirmReady',{...selection,digest:'b'.repeat(64),intent:wrongDigest},panel),/Preview/)
+    const wrongTarget = await designateForm()
+    await worker.request('dashboard.previewIssue',selection,panel)
+    await assert.rejects(worker.request('dashboard.confirmReady',{...selection,digest,intent:wrongTarget,repository:{...selection.repository,nodeId:'wrong'}},panel))
     issueBody = 'a'.repeat(4001)
-    await assert.rejects(worker.request('dashboard.previewIssue',selection),/CLI inspect/)
+    await assert.rejects(worker.request('dashboard.previewIssue',selection,panel),/CLI inspect/)
     issueBody = 'Full description'
-    await worker.request('dashboard.previewIssue',selection)
-    assert.deepEqual(await worker.request('dashboard.confirmReady',{...selection,digest}),{issueNumber:14})
-    await assert.rejects(worker.request('dashboard.confirmReady',{...selection,digest}))
+    const approved = {...selection,digest,intent:await designateForm()}
+    await worker.request('dashboard.previewIssue',selection,panel)
+    assert.deepEqual(await worker.request('dashboard.confirmReady',approved,panel),{issueNumber:14})
+    await assert.rejects(worker.request('dashboard.confirmReady',approved,panel))
     assert.equal(calls.filter(c=>c==='designate').length,1)
     await worker.request('dashboard.get')
     await runtime.discoverySettled()
     const create = { repository: manual.issueRepository!, title: ' New task ', body: 'Description' }
-    await assert.rejects(worker.request('dashboard.createIssue', { ...create, title: ' ' }))
-    await assert.rejects(worker.request('dashboard.createIssue', { ...create, repository: { ...create.repository, nodeId: 'stale' } }))
-    assert.deepEqual(await worker.request('dashboard.createIssue', create), { number: 14 })
+    const createForm = () => openForm('createIssue',create.repository)
+    await assert.rejects(worker.request('dashboard.createIssue',create,panel),/Reopen/)
+    await assert.rejects(worker.request('dashboard.createIssue', { ...create, intent:await createForm(), title: ' ' },panel),/title/)
+    await assert.rejects(worker.request('dashboard.createIssue', { ...create, intent:await createForm(), repository: { ...create.repository, nodeId: 'stale' } },panel))
+    assert.deepEqual(await worker.request('dashboard.createIssue', {...create,intent:await createForm()},panel), { number: 14 })
     assert.equal(calls.filter(c => c === 'createIssue').length, 1)
     await worker.request('dashboard.action', { type: 'setMode', mode })
     host.respond('project.list', {projects:['p','q'].map(id=>({id,name:id,kind:'git',hostId:'local',path:'fake'})),truncated:false})
@@ -202,7 +247,14 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
     await assert.rejects(worker.request('dashboard.action', {type:'selectRepository',repositoryId:'q'}), /Stop the current run/)
     await runtime.poll()
     assert.deepEqual(calls.filter(c => ['start','pause','tick'].includes(c)), ['start','pause'])
-    await worker.request('dashboard.action', { type: 'start' })
+    const hidden = await openForm('start',selection.repository)
+    host.respond('project.list', {projects:[{id:'p',name:'p',kind:'git',hostId:'local',path:'fake',hidden:true}],truncated:false})
+    await assert.rejects(worker.request('operator.confirm',{intent:hidden},panel))
+    assert.deepEqual(calls.filter(c=>c==='start'),['start'])
+    host.respond('project.list', {projects:['p','q'].map(id=>({id,name:id,kind:'git',hostId:'local',path:'fake'})),truncated:false})
+    const start = await openForm('start',selection.repository)
+    await worker.request('operator.confirm',{intent:start},panel)
+    await assert.rejects(worker.request('operator.confirm',{intent:start},panel),/Reopen/)
     tracking = true
     const active = await worker.request('dashboard.get')
     assert.equal(active.status, 'Running')

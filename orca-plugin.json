@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "autopilot",
   "name": "Autopilot for Orca",
-  "version": "0.1.12",
+  "version": "0.1.13",
   "description": "Coordinate GitHub issues, coding agents, and pull requests in Orca workspaces.",
   "engines": {
     "orca": ">=1.4.287"
@@ -11,6 +11,17 @@
   "pluginApi": 1,
   "main": "src/worker.ts",
   "contributes": {
+    "commands": [
+      { "id": "operator.createIssue", "title": "Autopilot: Create GitHub issue" },
+      { "id": "operator.designate", "title": "Autopilot: Designate issue ready" },
+      { "id": "operator.readiness", "title": "Autopilot: Inspect studio readiness" },
+      { "id": "operator.mode", "title": "Autopilot: Choose automation mode" },
+      { "id": "operator.sync", "title": "Autopilot: Sync scheduler" },
+      { "id": "operator.start", "title": "Autopilot: Start scheduler" },
+      { "id": "operator.pause", "title": "Autopilot: Pause scheduler" },
+      { "id": "operator.finishOnboarding", "title": "Autopilot: Finish read-only setup" },
+      { "id": "operator.presence", "title": "Autopilot: Set workstation presence" }
+    ],
     "panels": [
       {
         "id": "autopilot",

@@ -36,9 +36,9 @@ test('aggregate counts keep repositories distinct and use the latest snapshot of
   const app = {...source('team/app', [pull(20, 'Ada', [1]), pull(20, 'ADA', [1])], [issue(1, ['ada'])]), observedAt: 11}
   const tools = {...source('team/tools', [pull(20, 'ada')], [issue(1, ['Ada'], ['state/working']), issue(1, ['ada'])]), partial: true}
   const view = await render([app, outdated, tools, tools])
-  assert.ok(view.find({text: 'Partial activity'}))
+  assert.equal(view.find({text: 'Partial activity'}),null)
   assert.equal(view.findAll({type: 'Text', text: '@Ada'}).length, 1)
-  assert.ok(view.find({text: '2 open PRs · 1 assigned issue'}))
+  assert.ok(view.find({text: '2+ open PRs · 1+ assigned issues'}))
   assert.ok(view.find({type: 'Button', text: 'PR #20'}))
   assert.ok(view.find({text: 'team/app'}))
   assert.equal(view.find({text: /retired/}), null)
@@ -61,7 +61,7 @@ test('a partial observation uses another counted title when available and retain
   const view = await render([app, source('team/tools', [], [issue(5, ['Ada'])])])
   assert.equal(view.find({type: 'Button', text: 'Issue #5'})?.props.tooltip, 'team/tools · Issue #5 · Fix runner 5')
   assert.ok(view.find({text: 'team/tools'}))
-  assert.ok(view.find({text: '1 open PR · 1 assigned issue'}))
+  assert.ok(view.find({text: '1+ open PRs · 1+ assigned issues'}))
   await view.unmount()
   const only = await render([app])
   assert.ok(only.find({text: 'PR #8'}))

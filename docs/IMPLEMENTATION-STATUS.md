@@ -1,5 +1,19 @@
 # Implementation status
 
+## All timeline navigation in 0.1.13
+
+On Windows with Orca Desktop 1.4.287, the release candidate passed `npm run verify` with 320 plugin tests, 18 script tests, five render scenarios and TypeScript. A 360-pixel `orca plugin shot` of the local preview showed all three buttons on one line.
+
+From the desktop preview, **Orca Tasks** opened the selected issue. Closing Tasks returned to All with that issue still expanded. Separate desktop checks reached an open PR, a merged PR and a verified linked chat. Exact Tasks detail and structured-chat focus were qualified on this Windows version. An ambiguous or unavailable agent leaves **Open agent** disabled.
+
+## Individual project dashboard preview
+
+Windows with Orca Desktop 1.4.287, source `430812d`. `npm ci` and `npm run verify` passed 299 plugin tests, 18 script tests, five native render scenarios and TypeScript. This candidate is a local preview.
+
+The selected project shows named connected workstations, active branches and fresh remaining-work estimates. The pipeline shows five recently updated items per page. Activity is a read-only feed. Operator commands use Orca’s command palette and require a matching visible project selection.
+
+On the desktop, a focused expanded PR kept its row identity and position across 42 samples over 84 seconds, with two automatic repository reads. In an offscreen 360 × 400 native renderer test, a newly connected workstation and a changed effort estimate preserved focus and scroll anchoring. The desktop Tasks action opened the GitHub task module. Selecting a particular issue or PR inside Tasks requires user input in Orca 1.4.287; the return-path tests cover restoration of the browsed project, page and disclosure.
+
 ## Compact All in 0.1.12
 
 All shows workstations with active branches and one timeline sorted by item update across visible local GitHub projects. Switching Git origins drops the former journal and retains read-only access to the newly verified repository. Onboarding and scheduling remain per project. Undated items sort last. Incomplete GitHub reads are marked in the panel.
