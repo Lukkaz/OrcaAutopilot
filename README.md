@@ -1,63 +1,49 @@
-# Orca Autopilot
+# Autopilot for Orca
 
-Autopilot gives a development team one Orca dashboard for GitHub issues, coding agents and pull requests. See who owns work, which PR needs review, whether checks ran on its current commit, and where two open PRs touch the same files. For designated issues, Autopilot can claim the work, launch an isolated agent, open a draft PR, dispatch an independent reviewer and follow CI through merge and cleanup.
+Autopilot is an independent Orca Desktop plugin for developers who share a GitHub repository. Open the sidebar to see who owns each change, which pull requests touch the same files, and what needs review. When you delegate an issue, Autopilot can claim it across machines, run a coding agent in its own worktree, open a draft PR and follow its reviews and checks.
 
 ## Install
 
-Use Orca Desktop 1.4.287 or later. The plugin is public. To read team activity, sign in to GitHub CLI on the Orca host with an account that can read your work repository. Running assignments also requires Git, repository write access and an authenticated Codex or Claude Code installation.
+Run this on the computer running Orca Desktop **1.4.287 or later**. Review the access request and run the approval command Orca prints.
 
 ```sh
 orca plugin install Lukkaz/OrcaAutopilot
 ```
 
-Inspect the access list and run the approval command printed by Orca. On Linux outside an Orca terminal, use `orca-ide` in place of `orca`. A complete extracted release ZIP also installs with `orca plugin install .` from its root. [Team setup](docs/TEAM-SETUP.md)
+Open **Autopilot** in Orca’s right sidebar and select a local project whose `origin` points to GitHub.com. Sign in to GitHub CLI (`gh`) with an account that can read that repository. You can see existing issues and PRs before you start a scheduler or connect an AI agent.
 
-To get the latest merged changes later, run:
+To update an existing installation, run `orca plugin update lukkaz.autopilot`. On Linux outside an Orca terminal, use `orca-ide` for Orca commands. You can also install from the ZIP attached to each release. [Latest release](https://github.com/Lukkaz/OrcaAutopilot/releases/latest) · [Installation and team setup](docs/TEAM-SETUP.md)
 
-```sh
-orca plugin update lukkaz.autopilot
-```
+## What the team sees
 
-### See the work
+Choose **All** to follow your connected projects together, or select one project to inspect its issues and PRs. Each developer sees shared GitHub activity from their own machine. Native sessions outside shared tasks appear on the Orca host running them.
 
-Open **Autopilot** and select a local GitHub project. The dashboard reads open issues, open pull requests and recent merges, including work opened by teammates outside Orca. Click a PR for the GitHub review. A shared-file warning links the other PRs touching those files. **All** combines projects you have connected. Both developers use their own GitHub identities. A workstation appears through its shared presence or an active claim.
+| In the sidebar | What it tells you |
+| --- | --- |
+| **Connected development team** | See each contributor’s open PRs and assigned work. Teammates can opt in to share workstation activity from their own installations. |
+| **Live task pipeline** | See the current head’s checks and human reviews, including skipped jobs. A PR can pass its checks and still conflict with the target branch. |
+| **Shared files** | Follow links between open PRs touching the same files on the same base branch. This includes PRs created outside Orca. |
+| **Agent progress** | An assigned agent can report the share of its planned effort remaining. The estimate shows its age and can change when the agent discovers more work. |
 
-<img src="docs/images/studio-sidebar.png" alt="Autopilot sidebar showing two developers with open PRs that touch the same files" width="300">
+<img src="docs/images/studio-sidebar.png" alt="Two contributors each have an open PR. Both PRs are awaiting review and touch the same files." width="320">
 
-*The native sidebar rendered with a sample two-developer project.*
+*The native sidebar showing a sample two-developer project.*
 
-### Run two agents on separate tasks
+## Run an issue together
 
-1. Both developers install Autopilot and open the same repository in their respective copies of Orca. Select the project and choose **Finish setup**.
-2. Have a maintainer review `.autopilot/config.json` with the CI checks the repository actually runs. For separate file ownership, enable `requireDisjointPaths` and put literal **Allowed paths** in each issue. Use `issueOwnership` if your team uses labels and assignees to reserve work.
-3. From **Tasks**, designate the exact issue revision. **Start** authorizes the shared claim branch and scheduler. Each machine rechecks ownership before it publishes. A conflicting assignment waits for the claim to be released.
-4. Review the PR at its current head. In a studio that requires the other developer to merge, use **Supervised** and complete the reviewed PR on GitHub. Autonomous queue admission requires an explicitly enabled, policy-protected GitHub merge queue. [Operator tools](docs/OPERATOR-TOOLS.md) · [Configuration](docs/CONFIGURATION.md)
+1. **Connect the repository.** Each developer opens their own checkout in Orca and uses their own GitHub and coding-agent accounts. For scheduling, use a repository with write access, Git, and an authenticated Codex or Claude Code installation.
+2. **Set the team’s rules.** Choose **Finish setup**, then **Settings → Inspect studio readiness**. A maintainer adds the actual required CI check names to `.autopilot/config.json` on the default branch and creates the configured ready label. Teams can require a sole assignee and reserve the **Allowed paths** listed on each designated issue. [Example configuration](examples/config.json) · [Configuration reference](docs/CONFIGURATION.md)
+3. **Designate one issue and start in Supervised mode.** Autopilot binds the authorization to the issue’s current content. The shared GitHub claim gives one participating installation ownership. With path reservations enabled, overlapping assignments wait while disjoint issues can run in parallel.
+4. **Review and merge.** The implementation agent works in a separate worktree. An independent agent reviews the proposed commit, and Autopilot monitors the repository’s existing checks. A teammate can merge the reviewed head on GitHub under the team’s rules. Autopilot then verifies the merge and checks the worktree before cleanup.
 
-In the sidebar's **Settings**, use **Inspect studio readiness** to compare the checked-in configuration with GitHub's effective rules. A new run requires configured CI jobs and the coding agents selected by policy. Workstation presence is opt-in per repository. For a two-person rollout, choose **Supervised**, designate one issue, and have the second developer review and merge the verified head on GitHub. [Team setup](docs/TEAM-SETUP.md)
+There is no hosted Autopilot service. The trusted worker runs under the local OS account and uses the Git and GitHub credentials available there. Worktrees isolate checkouts under that account. Review the permissions before enabling automation on a studio machine. [Security model](docs/SECURITY.md)
 
-The Windows fixture exercised real Codex authoring, independent review, failed CI, remediation, contested claims, coordinator restart and cleanup. On PR 22 both agents completed unattended and a human merged the reviewed head. Two native coordinators shared one GitHub login in contention testing. The two-operator guide gives the commands for acceptance under separate studio accounts. [Frozen pilot](docs/STUDIO-FROZEN.md) · [Second coordinator](docs/STUDIO-DUAL.md) · [Two-operator qualification](docs/STUDIO-QUALIFICATION.md)
+## Compatibility and verification
 
-For a two-developer acceptance run, use the same plugin revision on both computers. Sign in separately, connect the disposable repository, then run the [two-operator qualification](docs/STUDIO-QUALIFICATION.md). It records the competing claim results, handoff and stale-owner checks.
+The live supervised pilot used Windows, Orca Desktop and Codex. It exercised issue claiming, draft PR creation, independent review, CI, a human merge and cleanup. Separate clients also exercised GitHub claim contention under one login. Live qualification across two physical computers with distinct accounts remains open. Optional autonomous merge-queue admission has deterministic test coverage. [Release verification](docs/RELEASE-VERIFICATION.md) · [Live pilot](docs/STUDIO-FROZEN.md) · [Coverage and limits](docs/TESTING.md)
 
-Click anywhere on the project dropdown to see **All** and the alphabetical list. Pick a project, or start typing its name and press Enter on the highlighted match. Choose **Search all projects…** to find words anywhere in a name, in any order. A running coordinator stays on its project while you browse. [Studio review and verification](docs/ADVERSARIAL-REVIEW.md)
+## Help and development
 
-### Reading an agent's progress
-
-During an Autopilot assignment the agent reports how much of its planned effort it has finished and how much it expects to have left. For example, 3 completed units and 5 remaining units give an estimate of about 63% remaining. The bar can rise if the agent discovers more work. Its label names the assignment (implementation, review or remediation) and shows the age of the estimate. PR state, CI results and merge confirmation have their own evidence. Sessions started directly in Orca expose their native activity state.
-
-## Develop
-
-With Orca CLI, Node.js 22.18 or newer, npm and Git on PATH, run these commands in a trusted checkout.
-
-```sh
-npm ci
-npm run verify
-orca plugin inspect .
-orca plugin dev watch .
-```
-
-Orca transpiles the TypeScript entry points on load. Open Autopilot in the right sidebar. Ctrl-C unloads the watched folder. Run `npm run build` to archive the committed tree locally.
-
-- [Team setup](docs/TEAM-SETUP.md), [configuration](docs/CONFIGURATION.md) and [troubleshooting](docs/TROUBLESHOOTING.md)
-- [Testing and packaging](docs/TESTING.md), [capabilities](docs/CAPABILITIES.md) and [security](docs/SECURITY.md)
-- [Product requirements](docs/PRD.md), [architecture](docs/ARCHITECTURE.md), [decisions](docs/DECISIONS.md), [roadmap](docs/ROADMAP.md) and [changelog](CHANGELOG.md)
+- [Troubleshooting](docs/TROUBLESHOOTING.md) and [bug reports](https://github.com/Lukkaz/OrcaAutopilot/issues/new?template=bug_report.yml)
+- [Contributing and running the tests](CONTRIBUTING.md) and [architecture](docs/ARCHITECTURE.md)
+- [Changelog](CHANGELOG.md) and [MIT License](LICENSE)

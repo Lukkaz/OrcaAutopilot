@@ -1,0 +1,35 @@
+name: Bug report
+description: Report a reproducible problem with Orca Autopilot.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report will be public. Use made-up names in examples and keep private security reports, credentials, private URLs, local paths, and raw logs out of the issue.
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Give the Autopilot version or source revision, Orca version, and operating system.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: List the fewest commands or panel actions needed to see the problem in a disposable repository.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected result
+      description: What should happen after the last step?
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: Observed result
+      description: What happened instead? Include a single redacted error line if it helps explain the result.
+    validations:
+      required: true

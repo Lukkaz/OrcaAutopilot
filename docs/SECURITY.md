@@ -1,5 +1,11 @@
 # Security model
 
+## Reporting a security issue
+
+For a suspected vulnerability, ask the maintainer for a private reporting channel before sending the details. If you use a public GitHub issue to make contact, include only the request for that channel. Ordinary reproducible bugs can use the [public bug report form](https://github.com/Lukkaz/OrcaAutopilot/issues/new?template=bug_report.yml).
+
+## Host access
+
 Autopilot runs a trusted Node.js worker under the Orca host user's operating-system account. The worker can invoke local Git, GitHub CLI and Orca CLI. GitHub operations use the credentials available to those tools on that host. Orca's manifest permissions govern host API calls. They do not constrain direct filesystem access, subprocesses or the host account's network access. Approving an installation therefore trusts its source and dependencies with that account's access. [Orca plugin authoring](https://github.com/stablyai/orca/blob/275047f51cf02398b44c5f365947d0bab1ae4d0b/docs/reference/plugin-authoring.md) · [Manifest reference](https://github.com/stablyai/orca/blob/275047f51cf02398b44c5f365947d0bab1ae4d0b/docs/reference/plugin-manifest.md)
 
 ## Who can authorize work

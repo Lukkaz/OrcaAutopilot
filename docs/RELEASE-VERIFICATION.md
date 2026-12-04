@@ -1,10 +1,16 @@
 # Release smoke verification
 
+## Public release 0.1.9
+
+On Windows with Orca Desktop 1.4.287 and Node 26.12.1, `npm ci` and `npm run verify` passed on `e5ed6a6a3f3d9f1885cf0578c1defe14aa75f30b`. The run reported 246 passing Orca tests, 18 passing operator tests, four rendered panel scenarios and a successful TypeScript check. `orca plugin update lukkaz.autopilot` upgraded the installed desktop plugin from 0.1.8 to 0.1.9. The installed sidebar showed two GitHub contributors and three conflicting PRs with their current-head checks.
+
+The released ZIP contained 124 files, passed archive integrity checking and was accepted by Orca's manifest validator after extraction. Its SHA-256 is `d4ab0e1156872821dbf189012621f1fa439065dd2b76d6c75f21451f62b9d901`. [Tagged release and ZIP](https://github.com/Lukkaz/OrcaAutopilot/releases/tag/v0.1.9) · [GitHub packaging run](https://github.com/Lukkaz/OrcaAutopilot/actions/runs/47235683564)
+
 ## Studio release 0.1.2
 
 The Windows source verification for 0.1.2 passed Orca manifest validation, 151 runner tests in 27 files, a separate invocation of the 12 operator CLI tests, native panel rendering (36 elements in the fresh scenario), and TypeScript. The two counts include overlapping CLI tests. The locked development install reported zero npm audit findings. The release source adds documentation to code commit `90b0f03`.
 
-The native readiness RPC was exercised on the disposable repository with its coordinator stopped. The frozen live pilot and the tested source fingerprints are recorded in [studio pilot verification](STUDIO-FROZEN.md). Compare the full revision and SHA-256 printed by `npm run build` when distributing the ZIP. Install the reviewed Git revision from the private repository for a consistent plugin key on both hosts.
+The native readiness RPC was exercised on the disposable repository with its coordinator stopped. The frozen live pilot and tested source fingerprints are recorded in [studio pilot verification](STUDIO-FROZEN.md). Compare the full revision and SHA-256 printed by `npm run build` when distributing the ZIP.
 
 ## Earlier release evidence
 
@@ -29,4 +35,4 @@ The release builder now sets `TZ=UTC` for every Git invocation. Compare two buil
 
 ## Release candidate checks
 
-The release verification uses the locked npm toolchain, the host's manifest validator, its native test and panel runners, TypeScript, and the operator CLI tests. It then builds the committed tree twice, checks the archive paths and blob contents against Git, and repeats the host tests and panel check on the extracted source. The distribution smoke test installs the exact private Git commit and captures the installed sidebar. Live fixture runs and their operator interventions are recorded separately in [implementation status](IMPLEMENTATION-STATUS.md).
+For a new candidate, run the locked toolchain, validate the manifest, render and test the panel, typecheck, and run the operator CLI tests. Build the committed tree twice, compare the archive against Git, and repeat verification from a fresh extraction. For a distribution smoke test, install the candidate through Orca and capture the installed sidebar. Record which checks actually ran in the release notes. [Live fixture evidence](IMPLEMENTATION-STATUS.md)
