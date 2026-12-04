@@ -3,6 +3,7 @@ import { metadata, taskOrder, type RoleAgents, type IssueMetadata, type Provider
 import { parseEffortEstimate, type EffortEstimate } from './effort'
 
 export interface PipelineConfig {
+  branchPrefix?: 'story/'
   roleAgents?: RoleAgents
   id: string
   repository: string
@@ -21,6 +22,21 @@ export interface PipelineIssue extends IssueMetadata {
   title: string
   body?: string
   dependsOn: number[]
+}
+
+export function worktreeName(id:string, issue:number) {
+  if (!/^[a-zA-Z0-9-]{1,100}$/.test(id) || !Number.isSafeInteger(issue) || issue < 1)
+    throw new Error('Invalid issue or execution for branch naming')
+  return 'autopilot-' + issue + '-' + id
+}
+
+export function issueBranch(config:Pick<PipelineConfig,'id'|'branchPrefix'>, issue:Pick<PipelineIssue,'number'|'title'>) {
+  const local = worktreeName(config.id,issue.number)
+  if (config.branchPrefix === undefined) return local
+  if (config.branchPrefix !== 'story/') throw new Error('Unsupported branch prefix')
+  const slug = issue.title.normalize('NFKD').replace(/\p{M}/gu,'').toLowerCase()
+    .replace(/[^a-z0-9]+/g,'-').replace(/^-+/,'').slice(0,32).replace(/-+$/,'') || 'issue'
+  return config.branchPrefix + issue.number + '-' + slug + '-' + config.id
 }
 export interface ReviewFinding {severity: 'blocker' | 'major' | 'minor' | 'info'; path: string; line: number; message: string}
 
@@ -201,7 +217,7 @@ export class PipelineController {
       const previous = await this.store.load()
       if (previous && previous.status !== 'complete') throw new Error('An unfinished run already exists')
       const tasks: PipelineTask[] = issues.map(issue => ({...issue,...metadata(issue.body ?? '')})).sort(taskOrder)
-        .map(issue => ({...issue, branch: 'autopilot-' + issue.number + '-' + config.id, phase: 'queued', attempts: 0, activity: ['queued'], terminals: []}))
+        .map(issue => ({...issue, branch: issueBranch(config,issue), phase: 'queued', attempts: 0, activity: ['queued'], terminals: []}))
       const run: PipelineRun = {config, status: 'running', tasks}
       await this.store.save(run)
       return run

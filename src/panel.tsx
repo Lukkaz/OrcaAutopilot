@@ -1,8 +1,34 @@
 import {
-  atom, Badge, Box, Button, Card, Code, env, Grid, Heading, IconButton, Image, Input, Textarea, Link, List, ListItem, plugin, read, Row, Select, Separator, set,
+  atom, Badge, Box, Button, Card, Code, Collapsible, env, Grid, Heading, IconButton, Image, Input, Textarea, Link, List, ListItem, plugin, read, Row, Select, Separator, set,
   Progress, RelativeTime, Spinner, Stack, Text, type PanelContext, type Tone
 } from 'orca'
 import type { Overview, OverviewProject, ProjectInventory, IssuePreview, TaskRepository, AutomationMode, DashboardAction, DashboardSnapshot, DashboardTask } from './protocol'
+
+import type { RepositoryActivity } from './repository-activity'
+import { contributors } from './contributors'
+import { collectRepositoryWork, linkedPulls, repositoryWork, resetRepositoryView, type RepositorySource, type RepositoryWork } from './repository-work'
+
+type RepositoryRead = {projectId:string; activity?:RepositoryActivity; failure?:string; loading:boolean}
+const repositoryRead = atom<RepositoryRead | null>(null)
+let repositoryVersion = 0
+let lastRepositoryRead = 0
+function eligibleRepository(p:Project | undefined) { return !!p && p.local && !p.hidden && p.kind==='git' }
+async function refreshRepository(id:string|null) {
+  const version=++repositoryVersion
+  const project=read(inventory)?.projects.find(p=>p.id===id)
+  if (!id || !eligibleRepository(project)) { set(repositoryRead,null); return }
+  lastRepositoryRead=Date.now()
+  set(repositoryRead,{projectId:id,loading:true})
+  try {
+    const result=await plugin.request('dashboard.repositoryActivity',{projectId:id})
+    if (version===repositoryVersion && read(selectedProject)===id) set(repositoryRead,{projectId:id,activity:result,loading:false})
+  } catch (cause) {
+    if (version===repositoryVersion && read(selectedProject)===id) {
+      lastRepositoryRead=Date.now()
+      set(repositoryRead,{projectId:id,loading:false,failure:cause instanceof Error?cause.message:String(cause)})
+    }
+  }
+}
 
 const inventory = atom<ProjectInventory | null>(null)
 const inventoryError = atom('')
@@ -20,9 +46,10 @@ const assignmentRoles = new Map([['IMPLEMENTING','Implementation'],['REMEDIATING
 const idleRefreshMs = 5 * 60_000
 function overviewRefreshDue(now:number) {
   const report=read(overview)
-  const eligible=report && !report.partial && !read(overviewError) && now-report.observedAt<idleRefreshMs
-  const active=eligible && (read(snapshot)?.status==='Running' ||
-    report.projects.some(project=>project.sources.tasks==='current' && project.tasks.some(task=>assignmentRoles.has(task.state))))
+  const eligible=report && !read(overviewError) && now-report.observedAt<idleRefreshMs
+  const active=eligible && (report.projects.some(project=>project.repositoryActivity?.pulls.some(pr=>!pr.merged)) ||
+    !report.partial && (read(snapshot)?.status==='Running' ||
+      report.projects.some(project=>project.sources.tasks==='current' && project.tasks.some(task=>assignmentRoles.has(task.state)))))
   return !read(overviewLoading) && now-lastOverviewRequest >= (active ? 30_000 : idleRefreshMs)
 }
 async function refreshOverview() {
@@ -31,7 +58,11 @@ async function refreshOverview() {
   set(overviewLoading,true)
   try {
     const result = await plugin.request('dashboard.overview')
+    const selected=read(selectedProject)
+    const before=read(overview)?.projects.find(p=>p.projectId===selected)
+    const after=result.projects.find(p=>p.projectId===selected)
     set(overview,result)
+    if (selected && before?.repository!==after?.repository) void refreshRepository(selected)
     set(overviewError,'')
     if (result.partial) lastOverviewRequest=Date.now()
   } catch (cause) {
@@ -43,8 +74,12 @@ async function refreshOverview() {
 let inventoryVersion = 0
 function inventoryUpdate(value: ProjectInventory) {
   inventoryVersion++
+  const selected=read(selectedProject)
+  const before=read(inventory)?.projects.find(p=>p.id===selected)
   set(inventory,value)
   set(inventoryError,'')
+  const after=value.projects.find(p=>p.id===selected)
+  if (selected && eligibleRepository(before)!==eligibleRepository(after)) void refreshRepository(selected)
 }
 async function refreshInventory() {
   if (read(inventoryLoading)) return
@@ -154,7 +189,11 @@ const controlLabels = {
 
 function receive(next: DashboardSnapshot) {
   const current = read(snapshot)
-  if (!current || next.revision >= current.revision) set(snapshot, next)
+  if (!current || next.revision >= current.revision) {
+    set(snapshot, next)
+    if (current && current.repositoryId===next.repositoryId && next.repositoryId===read(selectedProject) &&
+        repositoryOf(current)!==repositoryOf(next)) void refreshRepository(next.repositoryId)
+  }
 }
 
 async function request(action?: DashboardAction | 'tick', expectedProject?: string | null) {
@@ -180,10 +219,17 @@ async function request(action?: DashboardAction | 'tick', expectedProject?: stri
 
 export function setup(ctx: PanelContext) {
   set(selectedProject,null)
+  repositoryVersion++
+  set(repositoryRead,null)
+  resetRepositoryView()
   set(projectMenu,null)
   ctx.subscriptions.push(plugin.on('dashboard.changed', receive), plugin.on('dashboard.inventoryChanged',value=>{
     inventoryUpdate(value)
     if (overviewRefreshDue(Date.now())) void refreshOverview()
+    const selected=read(selectedProject)
+    const latest=read(repositoryRead)
+    if (selected && latest?.projectId===selected && !latest.loading &&
+        Date.now()-lastRepositoryRead >= (latest.failure ? idleRefreshMs : 30_000)) void refreshRepository(selected)
   }))
   set(directoryOpen,false)
   set(taskPage,0)
@@ -197,12 +243,11 @@ function taskCard(project: string | null, task: DashboardTask, pending: boolean,
   const issueLink = repo && githubLink(repo, 'issues', task.issue.replace(/^#/, ''))
   const prNumber = task.pr?.match(/^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/([1-9]\d*)$/i)
   const prLink = repo && prNumber?.[1].toLowerCase() === repo.fullName.toLowerCase() && githubLink(repo, 'pull', prNumber[2])
-  return <Card key={task.id} title={task.title} description={[task.issue, task.state].filter(Boolean).join(' · ')}>
-    <Stack gap="xs">
+  return <Stack key={task.id} gap="xs">
       {task.role && <Text>Assigned role · {task.role}</Text>}
       {task.agent && <Text>Agent · {task.agent}</Text>}
       {task.workspace && <Text>Workspace · {task.workspace}</Text>}
-      {task.pr && <Text>Pull request · {task.pr}</Text>}
+      {task.pr && !prLink && <Text>Pull request · {task.pr}</Text>}
       <Text>Dependencies · {task.dependencies.join(', ') || 'None'}</Text>
       <Text>Validation · {task.validation}</Text>
       <Text>Retries · {task.retries}</Text>
@@ -221,8 +266,7 @@ function taskCard(project: string | null, task: DashboardTask, pending: boolean,
         }}>
         {action === 'queue' ? 'Resume' : action[0].toUpperCase() + action.slice(1)}
       </Button>)}</Row>
-    </Stack>
-  </Card>
+  </Stack>
 }
 
 const expandedTask = atom<string | null>(null)
@@ -264,14 +308,15 @@ function glyph(src: string, size: number) {
   return <Box width={size} height={size} shrink={false}><Image src={src} size="full" fit="contain" alt=""/></Box>
 }
 
-function metricTiles(totals:ReturnType<typeof taskTotals>, complete:boolean, visible:boolean) {
-  const colors: Record<keyof typeof totals,Tone> = {Queued:'neutral',Active:'accent',Review:'warning',Merged:'success'}
-  return <Grid columns={4} gap="xs">{(Object.keys(colors) as (keyof typeof totals)[]).map(name=>{
-    const count=totals[name]
-    const value=!visible ? '—' : complete ? String(count) : count ? count+'+' : '—'
-    return <Box key={name} radius="md" background={count>0?colors[name]:'card'} border paddingX="sm" paddingY="sm" minWidth={0} gap="xs">
-      <Text size="xs" weight="medium" tone={colors[name]}>{name}</Text>
-      <Heading>{value}</Heading>
+function metricStrip(tasks:DashboardTask[], work:RepositoryWork, complete:boolean, visible:boolean) {
+  const totals=taskTotals(tasks)
+  const partial=!complete || work.partial || !!work.unavailable || work.loading
+  return <Grid columns={4} gap="none">{(Object.keys(totals) as (keyof typeof totals)[]).map((name,i)=>{
+    const count=totals[name]+work.totals[name]
+    const value=!visible ? '—' : partial ? count ? count+'+' : '—' : String(count)
+    return <Box key={name} direction="row" align="stretch" gap="sm" minWidth={0}>
+      {i>0 && <Separator orientation="vertical"/>}
+      <Stack gap="none"><Heading>{value}</Heading><Text size="xs" muted>{name}</Text></Stack>
     </Box>
   })}</Grid>
 }
@@ -285,7 +330,7 @@ function assignmentEffort(task:DashboardTask, detailed:boolean, coordinatorPause
   if (!estimate) return <Text muted size="xs">{paused ? 'Paused · No agent estimate reported' : role+' · Awaiting agent estimate'}</Text>
   const outdated=Date.now()-estimate.observedAt>=15*60_000
   const name=role+' effort remaining'
-  return <Box gap="xs" background="muted" padding="sm" radius="md">
+  return <Box gap="xs">
     <Row justify="between" align="center" wrap>
       <Text size="xs" weight="semibold">{role+' effort'}</Text>
       <Text size="sm" weight="semibold" tone={paused || outdated?'neutral':'accent'}>{estimate.percentRemaining+'% remaining'}</Text>
@@ -303,51 +348,41 @@ const stageTones:Record<DashboardTask['stage'],Tone> = {
   queue:'neutral',active:'accent',review:'warning',ci:'accent',merge:'accent',complete:'success',blocked:'danger'
 }
 
-function workstationRows(data: DashboardSnapshot) {
-  const remote = new Map<string, {developer: string; count: number; expires: number}>()
+function workstationRows(data:DashboardSnapshot, stations:OverviewProject['stations']) {
+  const rows:FeedRow[]=[{key:'local',title:'This workstation',state:'Connected',tone:'success',
+    detail:data.resources ? data.resources.assigned+' agents assigned' : ''}]
+  const claims=new Map<string,OverviewProject['claims']>()
   for (const claim of data.ledger?.claims ?? []) {
-    if (claim.installation === data.localInstallation) continue
-    const row = remote.get(claim.installation)
-    remote.set(claim.installation, {developer: claim.developer, count: (row?.count ?? 0) + 1,
-      expires: Math.max(row?.expires ?? 0, claim.expiresAt)})
+    const list=claims.get(claim.installation) ?? []
+    list.push(claim)
+    claims.set(claim.installation,list)
   }
-  const leaseOnly = Array.from(remote).filter(([id]) => !data.presence?.rows.some(row => row.id === id))
-  const assigned = data.resources?.assigned
-  return <Stack gap="md">
-    <Heading level={2}>Connected development team</Heading>
-    <Row align="center" gap="sm">
-      {glyph('assets/workstation.png',19)}
-      <Box grow minWidth={0} gap="xs">
-        <Row justify="between"><Text weight="semibold">This workstation</Text><Badge tone="success">Connected</Badge></Row>
-        <Text muted>{assigned === undefined ? 'Assigned agents unknown' : assigned + ' agents assigned'}</Text>
-      </Box>
-    </Row>
-    {data.presence && <Stack gap="xs">
-      <Text muted size="xs">Share a random workstation ID, timestamp and agent activity, including idle time, through GitHub commits on autopilot/presence. Commits show your GitHub identity and stay in history.</Text>
-      <Button size="xs" disabled={read(busy) || read(stopping)} onPress={() => request({type:'setPresence',repository:data.presence!.target,enabled:!data.presence!.enabled},data.repositoryId)}>
-        {data.presence.enabled ? 'Stop sharing presence' : 'Share workstation presence'}</Button>
-      {data.presence.enabled && data.presence.status === 'waiting' && <Text muted>Waiting for first presence report</Text>}
-      {data.presence.status === 'unavailable' && <Text muted>Presence update unavailable. Retrying.</Text>}
-      {data.presence.rows.filter(row=>row.id !== data.localInstallation).map(row => {
-        const fresh = Date.now() - row.at < 30 * 60_000
-        const claims = remote.get(row.id)?.count ?? 0
-        return <Stack key={row.id} gap="xs"><Text weight="semibold">{'Workstation ' + row.id.slice(0,8)}</Text>
-          <Text muted>{fresh ? (row.assigned ? 'Active' : 'Idle') + ' at last report \u00b7 ' + row.assigned + ' agents assigned' : 'Offline or sharing stopped'}</Text>
-          {claims>0 && <Text muted>{claims+(claims===1?' observed task claim':' observed task claims')}</Text>}
-          <Text muted size="xs">{'Last report \u00b7 ' + new Date(row.at).toLocaleString()}</Text></Stack>
-      })}
-    </Stack>}
-    {leaseOnly.slice(0,5).map(([id, row]) => <Row key={id} align="center" gap="sm">
-      {glyph('assets/workstation.png',19)}
-      <Box grow minWidth={0} gap="xs">
-        <Row justify="between" wrap><Text weight="semibold">{row.developer}</Text>
-          <Badge tone={data.ledger?.status === 'current' && row.expires > Date.now() ? 'success' : 'neutral'}>
-            {data.ledger?.status !== 'current' ? 'Last observed' : row.expires > Date.now() ? 'Lease active' : 'Lease expired'}</Badge></Row>
-        <Text muted>{'Workstation ' + id.slice(0,8) + ' \u00b7 ' + row.count + (row.count === 1 ? ' task claim' : ' task claims')}</Text>
-      </Box>
-    </Row>)}
-    {leaseOnly.length > 5 && <Text muted>{leaseOnly.length - 5} more workstations in Activity.</Text>}
-    {data.onboarded && data.ledger?.status !== 'current' && <Text muted size="xs">{'Team ownership \u00b7 ' + (data.ledger?.status ?? 'unknown')}</Text>}
+  const reports=new Map(stations.map(station=>[station.id,station]))
+  for (const id of new Set([...reports.keys(),...claims.keys()])) {
+    if (id===data.localInstallation) continue
+    const station=reports.get(id)
+    const leases=claims.get(id) ?? []
+    const fresh=station && Date.now()-station.at<30*60_000
+    const active=leases.filter(c=>c.expiresAt>Date.now())
+    const owner=(active[0] ?? leases[0])?.developer
+    const state=station ? fresh ? station.assigned?'Active':'Idle' : 'Last observed' :
+      data.ledger?.status!=='current'?'Last observed':active.length?'Lease active':'Lease expired'
+    rows.push({key:id,title:owner || 'Workstation '+id.slice(0,8),state,tone:fresh?'success':'neutral',observedAt:station?.at,
+      detail:[station && (fresh?station.assigned+' agents assigned':'Offline or sharing stopped'),active.length?active.length+' claimed':''].filter(Boolean).join(' · ')})
+  }
+  return <Stack gap="sm"><Heading level={2}>Connected development team</Heading>{feed(rows,teamPage,'workstations')}</Stack>
+}
+
+function presenceSettings(data:DashboardSnapshot) {
+  const presence=data.presence
+  if (!presence) return null
+  return <Stack gap="xs"><Heading level={3}>Workstation presence</Heading>
+    <Text muted size="xs">Share a random workstation ID, timestamp and agent activity, including idle time, through GitHub commits on autopilot/presence. Commits show your GitHub identity and stay in history.</Text>
+    <Button size="xs" disabled={read(busy) || read(stopping)} onPress={()=>request({type:'setPresence',repository:presence.target,enabled:!presence.enabled},data.repositoryId)}>
+      {presence.enabled?'Stop sharing presence':'Share workstation presence'}</Button>
+    {presence.enabled && presence.status==='waiting' && <Text muted>Waiting for first presence report</Text>}
+    {presence.status==='unavailable' && <Text muted>Presence update unavailable. Retrying.</Text>}
+    {presence.rows.map(station=><Text key={station.id} size="xs" muted>{'Workstation '+station.id.slice(0,8)+' · '+new Date(station.at).toLocaleString()}</Text>)}
   </Stack>
 }
 
@@ -358,8 +393,9 @@ function matchesProject(data:DashboardSnapshot,project:OverviewProject) {
   return project.projectId===data.repositoryId && project.repository.toLowerCase()===repositoryOf(data)?.toLowerCase()
 }
 function newerRepository(data:DashboardSnapshot|null,report:Overview|null) {
-  return data && report && report.observedAt>data.revision && report.projects.some(p=>p.projectId===data.repositoryId &&
-    !matchesProject(data,p) && Object.values(p.sources).some(status=>status!=='unavailable'))
+  return data && report && report.projects.some(p=>p.projectId===data.repositoryId && (p.repository
+    ? report.observedAt>data.revision && !matchesProject(data,p) && Object.values(p.sources).some(status=>status!=='unavailable')
+    : report.observedAt>(data.discoveryAt ?? data.revision)))
 }
 function newerOverview(data:DashboardSnapshot,at:number) {
   return at > (data.discoveryAt ?? data.ledger?.observedAt ?? (data.observedRepository ? 0 : data.revision))
@@ -413,23 +449,25 @@ function taskHeading(task:DashboardTask, key:string, inspectLabel:string, state:
       <IconButton icon={read(expandedTask)===key?'collapse':'expand'} label={inspectLabel} tooltip={task.title}
         variant="ghost" size="xs" onPress={()=>set(expandedTask,read(expandedTask)===key?null:key)}/>
     </Row>
-    {assigned && <Row gap="sm" align="center" wrap>{badge}{detail && <Text size="xs" muted>{detail}</Text>}</Row>}
+    {assigned && <Row justify="between" gap="sm" align="center"><Box grow minWidth={0}><Text size="xs" muted>{detail}</Text></Box>{badge}</Row>}
   </Stack>
 }
-function pipeline(data: DashboardSnapshot, pending: boolean, allTasks:DashboardTask[], claims:OverviewProject['claims']) {
+function pipeline(data: DashboardSnapshot, pending: boolean, allTasks:DashboardTask[], claims:OverviewProject['claims'],work:RepositoryWork) {
   const selected = read(expandedTask)
-  const pages = Math.max(1, Math.ceil(allTasks.length / 6))
+  const pages = Math.max(1, Math.ceil(allTasks.length / 4))
   const page = Math.min(read(taskPage), pages - 1)
-  const tasks = allTasks.slice(page * 6, (page + 1) * 6)
+  const tasks = allTasks.slice(page * 4, (page + 1) * 4)
   const short: Record<string,string> = {COMPLETE:'Merged', REVIEWING:'Reviewing', IMPLEMENTING:'Implementing', CI_PENDING:'CI pending',
     READY_TO_MERGE:'Ready to merge', CLEANUP_PENDING:'Cleanup pending'}
   return <Stack gap="sm">
     <Heading level={2}>Live task pipeline</Heading>
-    {!tasks.length && <Text muted>{data.onboarded ? 'No tasks reported for this project.' : 'Select and connect a project to see its tasks.'}</Text>}
+    {work.open.length>0 && repositoryWork(work,!!allTasks.length)}
+    {!tasks.length && !work.sources.length && !work.loading && !work.unavailable && <Text muted>No tasks reported for this project.</Text>}
     {tasks.map(task => <Stack key={task.id} gap="xs">
       {taskHeading(task,task.id,'Inspect '+task.issue,
         short[task.state] ?? (task.state.includes('_') ? task.state.toLowerCase().replace(/_/g,' ') : task.state),
         stageTones[task.stage],claims.find(c=>'#'+c.issue===task.issue && c.expiresAt>Date.now())?.developer)}
+      {linkedPulls(work,task,selected===task.id)}
       {assignmentEffort(task,selected===task.id,data.status==='Paused')}
       {selected === task.id && taskCard(data.repositoryId,task,pending,data.issueRepository,data.tasks.some(t=>t.id===task.id && t.workspace===task.workspace) && data.canOpenWorkspace)}
     </Stack>)}
@@ -439,12 +477,13 @@ function pipeline(data: DashboardSnapshot, pending: boolean, allTasks:DashboardT
       <Button variant="ghost" size="xs" disabled={page + 1 >= pages} onPress={() => set(taskPage,page + 1)}>Next</Button>
     </Row>}
     {!!data.omittedTasks && <Text muted>{data.omittedTasks} additional tasks omitted from this view.</Text>}
+    {!work.open.length && repositoryWork(work,!!allTasks.length)}
   </Stack>
 }
 
 function policyRow(icon: string, label: string, value: string, tone: Tone) {
   return <Row justify="between" gap="sm">
-    <Row gap="sm">{glyph(icon,17)}<Text>{label}</Text></Row><Badge tone={tone}>{value}</Badge>
+    <Row gap="sm">{glyph(icon,13)}<Text muted size="xs">{label}</Text></Row><Text tone={tone} size="xs">{value}</Text>
   </Row>
 }
 
@@ -462,6 +501,8 @@ async function selectProject(id: string | null) {
   set(teamPage,0)
   set(sessionPage,0)
   set(error,'')
+  resetRepositoryView()
+  void refreshRepository(id)
   if (!id) return
   const project = read(inventory)?.projects.find(p=>p.id===id)
   const coordinator = read(snapshot)
@@ -507,7 +548,7 @@ function inventoryOverview(value: ProjectInventory) {
   </Stack>
 }
 
-type FeedRow = {key:string; title:string; detail:string; state:string; tone:Tone; issue?:string; owner?:string; priority?:number; task?:DashboardTask; projectId?:string; repository?:string; coordinatorPaused?:boolean}
+type FeedRow = {key:string; title:string; detail:string; state:string; tone:Tone; observedAt?:number; issue?:string; owner?:string; priority?:number; task?:DashboardTask; projectId?:string; repository?:string; coordinatorPaused?:boolean}
 function pageControls(page:number, pages:number, change:(page:number)=>void, group:string) {
   return pages > 1 && <Row gap="sm" align="center">
     <Button size="xs" disabled={!page} onPress={()=>change(page-1)}>{'Previous '+group}</Button>
@@ -515,15 +556,15 @@ function pageControls(page:number, pages:number, change:(page:number)=>void, gro
     <Button size="xs" disabled={page+1>=pages} onPress={()=>change(page+1)}>{'Next '+group}</Button>
   </Row>
 }
-function feed(rows:FeedRow[],pageAtom:typeof taskPage,group:string) {
-  const pageSize=group==='sessions'?3:6
+function feed(rows:FeedRow[],pageAtom:typeof taskPage,group:string,work?:RepositoryWork) {
+  const pageSize=group==='workstations'?2:group==='sessions'?3:4
   const pages=Math.max(1,Math.ceil(rows.length/pageSize))
   const page=Math.min(read(pageAtom),pages-1)
   const visible=rows.slice(page*pageSize,(page+1)*pageSize)
   const repositories=new Set(visible.map(row=>row.repository))
   const commonRepository=group==='issues' && repositories.size===1 ? visible[0]?.repository : undefined
   return <Stack gap="sm">
-    {commonRepository && <Text size="xs" muted>{commonRepository}</Text>}
+    {commonRepository && !(work?.sources.length===1 && work.open.length && work.sources[0].activity.repository===commonRepository) && <Text size="xs" muted>{commonRepository}</Text>}
     {visible.map((row,index)=><Stack key={row.key} gap="xs">
       {group==='issues' && index>0 && <Separator/>}
       {row.task ? taskHeading(row.task,row.key,'Inspect '+row.detail,row.state,row.tone,row.owner,commonRepository?undefined:row.repository) :
@@ -531,9 +572,11 @@ function feed(rows:FeedRow[],pageAtom:typeof taskPage,group:string) {
       {group==='workstations' && glyph('assets/workstation.png',19)}
       {row.issue && <Box shrink={false}><Text muted>{row.issue}</Text></Box>}
       <Box grow minWidth={0}><Text weight="semibold">{row.title}</Text>
-        {row.issue ? ((!commonRepository || row.owner) && <Text muted size="xs">{[commonRepository?'':row.repository,row.owner].filter(Boolean).join(' \u00b7 ')}</Text>) : <Text muted size="xs">{row.detail}</Text>}</Box>
+        {row.issue ? ((!commonRepository || row.owner) && <Text muted size="xs">{[commonRepository?'':row.repository,row.owner].filter(Boolean).join(' \u00b7 ')}</Text>) :
+          (row.detail || row.observedAt) && <Text muted size="xs">{row.detail}{row.detail && row.observedAt ? ' · ' : ''}{!!row.observedAt && <RelativeTime at={row.observedAt} format="short" muted/>}</Text>}</Box>
       <Badge tone={row.tone}>{row.state}</Badge>
     </Row>}
+    {work && row.task && linkedPulls(work,row.task,read(expandedTask)===row.key)}
     {row.task && assignmentEffort(row.task,read(expandedTask)===row.key,row.coordinatorPaused)}
     {row.task && read(expandedTask)===row.key && <Stack gap="xs">
       {row.task.agent && <Text>{'Agent · '+row.task.agent}</Text>}
@@ -562,7 +605,6 @@ function sessionList(rows:FeedRow[],partial?:boolean) {
   if (!rows.length && !partial) return null
   return <Stack gap="sm"><Separator/><Heading level={3}>Orca sessions</Heading>
     {partial && <Text muted>Session inventory is incomplete.</Text>}
-    {rows.some(row=>row.state==='Working') && <Text muted size="xs">Orca reports session activity. Effort estimates appear on assigned issues.</Text>}
     {feed(rows,sessionPage,'sessions')}</Stack>
 }
 function nativeProjectSessions(all:ProjectInventory|null,selected:string,tasks:DashboardTask[]) {
@@ -601,17 +643,20 @@ function aggregatePolicies(projects:Overview['projects'],partial:boolean) {
     {policyRow('assets/merge.png','Merge policy',mode,'neutral')}
   </Stack>
 }
-function aggregateDashboard(all:ProjectInventory|null,coordinator:DashboardSnapshot|null,selected:string|null) {
+function aggregateDashboard(all:ProjectInventory|null,coordinator:DashboardSnapshot|null,selected:string|null,project:Project|undefined) {
   const report=read(overview)
-  const projects=(report?.projects ?? []).filter(p=>(!selected || p.projectId===selected) &&
+  const projects=(read(overviewError)?[]:report?.projects ?? []).filter(p=>(!selected || p.projectId===selected) &&
+    (!all || eligibleRepository(all.projects.find(local=>local.id===p.projectId))) &&
     (p.projectId!==coordinator?.repositoryId || matchesProject(coordinator,p)))
   const repo=coordinator && repositoryOf(coordinator)
-  if (coordinator?.repositoryId && repo && (!selected || coordinator.repositoryId===selected)) {
+  if (coordinator?.repositoryId && repo && (!selected || coordinator.repositoryId===selected) &&
+      (!all || eligibleRepository(all.projects.find(p=>p.id===coordinator.repositoryId)))) {
     const index=projects.findIndex(p=>matchesProject(coordinator,p))
     const shared=projects[index]
     const at=report?.observedAt ?? 0
     const {ledger,stations}=observedTeam(coordinator,shared,at)
     const current:OverviewProject={projectId:coordinator.repositoryId,repository:repo,localInstallation:coordinator.localInstallation,policy:shared?.policy,
+      repositoryActivity:shared?.repositoryActivity,repositoryActivityStatus:shared?.repositoryActivityStatus,
       tasks:projectTasks(coordinator,shared,at),
       claims:ledger?.claims ?? [],stations,
       sources:{tasks:completeRows(coordinator,shared,at)?'current':'partial',
@@ -627,13 +672,18 @@ function aggregateDashboard(all:ProjectInventory|null,coordinator:DashboardSnaps
   const knownTasks=new Set(projects.flatMap(p=>p.tasks.map(t=>p.repository.toLowerCase()+'/'+t.issue)))
   const linked=new Set<string>()
   const reportedTasks:DashboardTask[]=[]
+  const observedByRepository=new Map<string,DashboardTask[]>()
   for (const project of projects) {
+    const repository=project.repository.toLowerCase()
+    const observed=observedByRepository.get(repository) ?? []
+    observedByRepository.set(repository,observed)
     for (const task of project.tasks) {
       const key=project.repository.toLowerCase()+'/'+task.issue
       if (task.workspace) linked.add(JSON.stringify([project.projectId,task.workspace]))
       if (issues.has(key)) continue
       issues.add(key)
       reportedTasks.push(task)
+      observed.push(task)
       const merged=isMerged(task)
       const owner=project.claims.find(c=>'#'+c.issue===task.issue && c.expiresAt>Date.now())?.developer
       pipelineRows.push({key,title:task.title,issue:task.issue,owner,task,projectId:project.projectId,repository:project.repository,
@@ -651,8 +701,14 @@ function aggregateDashboard(all:ProjectInventory|null,coordinator:DashboardSnaps
       station.claims++
       workstations.set(claim.installation,station)
       if (!knownTasks.has(key)) {
-        pipelineRows.push({key,title:'Claimed issue',issue:'#'+claim.issue,repository:project.repository,owner:claim.developer,
-          detail:'Autopilot \u00b7 '+claim.developer,state:'Claimed',tone:'accent'})
+        const issue='#'+claim.issue
+        const title=project.repositoryActivity?.issues.find(item=>item.number===claim.issue)?.title || 'Claimed issue'
+        const task:DashboardTask={id:key,issue,title,stage:'active',state:'Claimed',validation:'Active claim held by '+claim.developer,
+          actions:[],activity:[],dependencies:[],retries:0}
+        observed.push(task)
+        reportedTasks.push(task)
+        pipelineRows.push({key,title,issue,task,projectId:project.projectId,repository:project.repository,owner:claim.developer,
+          detail:'Autopilot · '+project.repository+' '+issue+' · '+claim.developer,state:'Claimed',tone:'accent'})
       }
     }
     for (const row of project.stations) {
@@ -669,34 +725,64 @@ function aggregateDashboard(all:ProjectInventory|null,coordinator:DashboardSnaps
   }).join(' \u00b7 ') : ''
   const team:FeedRow[]=[]
   if (coordinator || all) team.push({key:'local',title:'This workstation',detail:localActivity || (coordinator?.resources && (!selected || coordinator.repositoryId===selected) ?
-    coordinator.resources.assigned+' Autopilot roles assigned' : 'Local Orca connection'),state:'Connected',tone:'success'})
+    coordinator.resources.assigned+' Autopilot roles assigned' : ''),state:'Connected',tone:'success'})
   for (const [id,station] of workstations) {
     if (id===coordinator?.localInstallation || projects.some(p=>p.localInstallation===id)) continue
     const fresh=station.at>0 && Date.now()-station.at<30*60_000
     team.push({key:id,title:station.developer ?? 'Workstation '+id.slice(0,8),
-      detail:[station.at ? new Date(station.at).toLocaleString() : '',station.claims ? station.claims+(station.claims===1?' active claim':' active claims') : ''].filter(Boolean).join(' · '),
+      observedAt:station.at || undefined,detail:station.claims ? station.claims+(station.claims===1?' active claim':' active claims') : '',
       state:fresh ? station.assigned ? 'Active' : 'Idle' : station.claims ? 'Lease active' : 'Last observed',tone:fresh?'success':'neutral'})
   }
   const partial=report?.partial || projects.some(p=>p.sources.tasks!=='current') || !!read(overviewError)
   const rows=pipelineRows.sort((a,b)=>(a.priority ?? 2)-(b.priority ?? 2))
+  const sources=new Map<string,RepositorySource>()
+  for (const p of projects) {
+    const activity=p.repositoryActivity
+    if (!activity || read(overviewError) || activity.repository.toLowerCase()!==p.repository.toLowerCase()) continue
+    const key=activity.repository.toLowerCase()
+    const earlier=sources.get(key)
+    sources.set(key,{activity:earlier && earlier.activity.observedAt>activity.observedAt?earlier.activity:activity,
+      tasks:observedByRepository.get(key) ?? []})
+  }
+  const selection=selected && project && eligibleRepository(project)
+  const unavailable=projects.filter(p=>p.repositoryActivityStatus==='unavailable' || !p.repositoryActivity && p.repositoryActivityStatus==='partial')
+  const work=selection ? selectedWork(project,projects.map(p=>({repository:p.repository,tasks:observedByRepository.get(p.repository.toLowerCase()) ?? []}))) : collectRepositoryWork([...sources.values()],
+    unavailable.length?'Activity unavailable for '+unavailable.map(p=>p.repository).join(', '):undefined)
   return <Stack gap="md">
-    {metricTiles(taskTotals(reportedTasks),!partial,projects.length>0)}
-    <Box background="card" border padding="md" radius="lg" gap="sm"><Heading level={2}>Connected development team</Heading>
+    {metricStrip(reportedTasks,work,!partial || !!selection && !projects.length,projects.length>0 || !!work.sources.length)}
+    <Separator/><Stack gap="sm"><Heading level={2}>Connected development team</Heading>
     {feed(team,teamPage,'workstations')}
-    </Box>
-    <Box background="card" border padding="md" radius="lg" gap="sm"><Heading level={2}>Live task pipeline</Heading>
+    {contributors(work.sources.map(source=>source.activity))}
+    </Stack>
+    <Separator/><Stack gap="sm"><Heading level={2}>Live task pipeline</Heading>
     {read(overviewLoading) && <Spinner label="Loading task activity"/>}
     {read(overviewError) && <Text muted>{'Workflow overview unavailable · '+read(overviewError)}</Text>}
     {partial && report && <Text muted>Workflow activity is incomplete.</Text>}
-    {!rows.length && !read(overviewLoading) && <Text muted>No issue activity reported.</Text>}
-    {!selected && report && !projects.length && <Text muted>Select a local Git project and choose Finish setup to see its issue workflow. Teammates can share workstation presence from that project.</Text>}
-    {feed(rows,taskPage,'issues')}
+    {!rows.length && !work.sources.length && !work.unavailable && !work.loading && !read(overviewLoading) && <Text muted>No issue activity reported.</Text>}
+    {work.open.length>0 && repositoryWork(work,!!rows.length)}
+    {rows.length>0 && feed(rows,taskPage,'issues',work)}
+    {!work.open.length && repositoryWork(work,!!rows.length)}
     {!selected && coordinator?.repositoryId && ['Running','Paused','Blocked'].includes(coordinator.status) && all?.projects.some(p=>p.id===coordinator.repositoryId) &&
       <Button size="sm" onPress={()=>selectProject(coordinator.repositoryId)}>Open coordinator project</Button>}
-    </Box>
-    {aggregatePolicies(projects,!report || report.partial || !!read(overviewError))}
+    </Stack>
+    <Collapsible title="Workflow policies">{aggregatePolicies(projects,!report || report.partial || !!read(overviewError))}</Collapsible>
     {sessionList(sessions,all?.nativeSessionsPartial)}
   </Stack>
+}
+
+function selectedWork(project:Project|undefined, workflows:{repository?:string;tasks:DashboardTask[]}[]) {
+  if (!project || !eligibleRepository(project)) return collectRepositoryWork([])
+  const result=read(repositoryRead)
+  if (!result || result.projectId!==project.id) return collectRepositoryWork([])
+  const activity=result.activity
+  const report=read(overview)
+  const invalidated=report?.projects.some(p=>p.projectId===project.id && !p.repository)
+  if (invalidated && activity && report!.observedAt>=activity.observedAt)
+    return collectRepositoryWork([],'Repository identity changed. Refresh to read current work.')
+  if (activity && workflows.some(p=>p.repository) && !workflows.some(p=>p.repository?.toLowerCase()===activity.repository.toLowerCase()))
+    return collectRepositoryWork([],'Repository identity changed. Refresh to read current work.')
+  const workflow=workflows.find(p=>p.repository?.toLowerCase()===activity?.repository.toLowerCase())
+  return collectRepositoryWork(activity?[{activity,tasks:workflow?.tasks ?? []}]:[],result.failure && 'Repository work unavailable · '+result.failure,result.loading)
 }
 
 function projectOptions(projects: Project[]) {
@@ -789,25 +875,23 @@ export default function Panel() {
   const shared=data && report?.projects.find(p=>matchesProject(data,p))
   const at=report?.observedAt ?? 0
   const tasks=data?projectTasks(data,shared ?? undefined,at):[]
-  const totals=taskTotals(tasks)
+  const work=selectedWork(project,[{repository:data ? repositoryOf(data):undefined,tasks}])
   const measured=!!data && completeRows(data,shared ?? undefined,at)
   const team=data && observedTeam(data,shared ?? undefined,at)
   return <Box gap="md">
-    <Box border radius="lg" background="muted" padding="md" gap="md">
+    <Stack gap="sm">
     <Row justify="between" align="center">
-      <Row gap="sm" align="center"><Box width={36} height={36} align="center" justify="center" background="card" border radius="md">{glyph('assets/autopilot.png',28)}</Box>
-        <Stack gap="none"><Heading>Autopilot</Heading><Text muted>Team dashboard</Text></Stack></Row>
+      <Row gap="sm" align="center">{glyph('assets/autopilot.png',28)}<Heading>Autopilot</Heading></Row>
       <Row gap="xs"><IconButton icon="refresh" label="Refresh" variant="ghost" size="sm" disabled={read(inventoryLoading)}
-        onPress={async () => { await Promise.all([refreshInventory(),refreshOverview(),request()]) }}/>
+        onPress={async () => { await Promise.all([refreshInventory(),refreshOverview(),refreshRepository(read(selectedProject)),request()]) }}/>
       <Badge tone={data?.status === 'Running' ? 'success' : data?.status === 'Blocked' ? 'warning' : 'neutral'}>{data?.status ?? (selected ? 'Project' : 'All projects')}</Badge></Row>
     </Row>
     {failure && <Card title="Request failed"><Text>{failure}</Text></Card>}
     {projectPicker(all?.projects ?? [],selected)}
-    </Box>
-    {selected && <Heading level={2}>{project?.name ?? 'Project unavailable'}</Heading>}
+    </Stack>
     {read(inventoryError) && <Card title="Inventory unavailable"><Text>{read(inventoryError)}</Text></Card>}
     {!all && read(inventoryLoading) && <Spinner label="Loading project inventory"/>}
-    {!data && aggregateDashboard(all,current,selected)}
+    {!data && aggregateDashboard(all,current,selected,project)}
     {all && !selected && <Stack gap="xs"><Button size="sm" variant="ghost" onPress={()=>set(directoryOpen,!read(directoryOpen))}>
       {read(directoryOpen) ? 'Hide project directory' : 'Project directory'}</Button>
       {read(directoryOpen) && inventoryOverview(all)}</Stack>}
@@ -819,18 +903,19 @@ export default function Panel() {
     {!data && coordinator?.repositoryId && coordinator.controls.includes('emergencyStop') &&
       <Button disabled={stopPending} onPress={() => request({type:'emergencyStop',projectId:coordinator.repositoryId!})}>
         {'Emergency stop \u00b7 ' + (all?.projects.find(p=>p.id===coordinator.repositoryId)?.name ?? coordinator.repositoryId)}</Button>}
-    {data && <Stack gap="lg">
-      <Stack gap="xs"><Text size="xs" muted>Visible project tasks</Text>
-        {metricTiles(totals,measured,true)}
+    {data && <Stack gap="md">
+      {metricStrip(tasks,work,measured || !data.onboarded,true)}
+      <Separator/>
+      <Stack gap="sm">{team && workstationRows({...data,ledger:team.ledger},team.stations)}
+        {contributors(work.sources.map(source=>source.activity))}
       </Stack>
-      {team && <Box background="card" border padding="md" radius="lg">{workstationRows({...data,ledger:team.ledger,presence:data.presence && {...data.presence,rows:team.stations}})}</Box>}
-      <Box background="card" border padding="md" radius="lg">{pipeline(data,pending,tasks,team?.ledger?.status==='current'?team.ledger.claims:[])}</Box>
-      <Stack gap="md">
+      <Separator/>
+      {pipeline(data,pending,tasks,team?.ledger?.status==='current'?team.ledger.claims:[],work)}
+      <Collapsible title="Workflow policies"><Stack gap="xs">
         {policyRow('assets/shield.png','Protected default branch', protectedBranch ? 'Enabled' : stale ? 'Unknown' : protection?.detail === 'Disabled' ? 'Disabled' : 'Unknown', protectedBranch ? 'success' : 'neutral')}
         {policyRow('assets/lock.png','Distributed task ownership',team?.ledger?.status === 'current' ? 'Observed' : team?.ledger?.status === 'stale' ? 'Stale' : team?.ledger?.status === 'partial' ? 'Partial' : data.repositoryId ? 'Unknown' : 'Awaiting project',team?.ledger?.status === 'current' ? 'success' : 'neutral')}
         {policyRow('assets/merge.png','Quality-gated merging',queue && !stale ? 'Automatic' : data.mode === 'automatic' ? 'Unavailable' : modeLabels[data.mode],queue && !stale ? 'success' : 'neutral')}
-      </Stack>
-      <Separator/>
+      </Stack></Collapsible>
       {(data.controls.includes('finishOnboarding') || data.controls.includes('start')) &&
         <Text size="xs" muted>{data.readiness.find(item => item.label === (data.onboarded ? 'Automation' : 'Read-only onboarding'))?.detail}</Text>}
       {!!data.controls.length && <Row wrap>{data.controls.map(type => {
@@ -851,6 +936,7 @@ export default function Panel() {
       </Row>
       {nativeProjectSessions(all,project!.id,tasks)}
       {tab === 'settings' && <Stack gap="sm">
+      {presenceSettings(data)}
       {project && <Card title="Project inventory">{projectDetails(project)}</Card>}
       {data.issueRepository && studioReadiness(data.issueRepository,pending)}
       <Card title="Readiness and permissions"><Stack gap="xs">

@@ -94,6 +94,66 @@ test('a claim bound to a PR cannot create a replacement when the original no lon
 function owner(id: string): ClaimOwner {
   return {execution:id,installation:id,developer:'dev',branch:'autopilot-'+id}
 }
+test('overlapping issue claims racing across clients have one winner; a fresh snapshot still excludes the loser',async()=>{
+  const f=fixture()
+  const scopes=[['Src/Core','tests/Util.ts'],['src/core/one.ts']]
+  const heads:string[]=[]
+  const acquire=(index:number)=>f.client().acquire(index+1,owner(String(index)),60000,undefined,
+    async attempt=>{heads.push(attempt.head)},{allowedPaths:scopes[index]})
+  const race=await Promise.allSettled([acquire(0),acquire(1)])
+  assert.equal(race.filter(r=>r.status==='fulfilled').length,1)
+  assert.equal(heads.length,2)
+  assert.equal(heads[0],heads[1])
+  const loser=race.findIndex(r=>r.status==='rejected')
+  assert.match(String((race[loser] as PromiseRejectedResult).reason),/Coordination head changed/)
+  await assert.rejects(acquire(loser),/overlapping path/)
+  assert.equal(heads.length,2)
+  assert.equal(await f.client().readClaim(loser+1),null)
+})
+
+test('compares file and directory boundaries case-insensitively and retains scopes through renewal, expiry and release',async()=>{
+  const f=fixture(), a=f.client(), b=f.client()
+  const paths=['src/Core','tests/Utilities/one.ts']
+  const first=await a.acquire(1,owner('A'),60000,undefined,undefined,{allowedPaths:paths})
+  const acquire=(issue:number,path:string)=>b.acquire(issue,owner(String(issue)),60000,undefined,undefined,{allowedPaths:[path]})
+  const renewed=await a.renew(first,60000)
+  assert.deepEqual(renewed.allowedPaths,paths)
+  for (const path of ['SRC/core','src/Core/child','TESTS/utilities','tests/utilities/one.TS'])
+    await assert.rejects(acquire(2,path),/issue #1 with overlapping path/)
+  for (const [i,path] of ['src/corelib','src/corner','tests/utilities/two.ts','tests/utilities/one.tsx'].entries())
+    assert.equal((await acquire(i+2,path)).issue,i+2)
+  f.advance()
+  await assert.rejects(acquire(9,'src/core'),/issue #1/)
+  assert.deepEqual((await a.release(renewed)).allowedPaths,paths)
+  assert.equal((await acquire(9,'src/core')).issue,9)
+})
+
+test('active unscoped claims and enforced scopes exclude each other, including after expiry',async()=>{
+  const f=fixture(), a=f.client(), b=f.client()
+  const unscoped=await a.acquire(1,owner('legacy'),60000)
+  const scoped=()=>b.acquire(2,owner('new'),60000,undefined,undefined,{allowedPaths:['docs']})
+  await assert.rejects(scoped(),/issue #1.*no path scope/)
+  f.advance()
+  await assert.rejects(scoped(),/issue #1.*no path scope/)
+  await a.release(unscoped)
+  await scoped()
+  await assert.rejects(a.acquire(3,owner('default'),60000),/issue #2.*no path scope/)
+})
+
+test('missing, malformed, aliased and oversized scopes never enroll a claim attempt',async()=>{
+  const f=fixture(), a=f.client()
+  let attempts=0
+  for(const paths of [undefined, [], [''], ['../lib'], ['/lib'], ['C:/lib'], ['dir\\file'], ['dir/./x'], ['lib//x'],
+    ['lib/'], ['src/**'], ['file:stream'], ['src/.git/config'], ['lib.'], ['lib /x'], ['dir/LPT1.txt'], ['lib\nfile'],
+    ['x'.repeat(256)],Array(100).fill('x'.repeat(255))]) {
+    await assert.rejects(a.acquire(1,owner('new'),60000,undefined,async()=>{attempts++},{allowedPaths:paths}),/Allowed paths/)
+  }
+  assert.equal(attempts,0)
+  assert.equal(await a.readClaim(1),null)
+  const claim=await a.acquire(1,owner('old'),60000)
+  f.seed('claims/1.json',JSON.stringify({...claim,allowedPaths:['../elsewhere']}))
+  await assert.rejects(a.acquire(2,owner('new'),60000,undefined,undefined,{allowedPaths:['lib']}),/Invalid stored claim/)
+})
 test('two clients reading one head cannot both acquire an issue',async () => {
   const f = fixture()
   const race = await Promise.allSettled(['alice','bob'].map(id => f.client().acquire(7,{...owner(id),developer:id},60_000)))

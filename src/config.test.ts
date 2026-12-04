@@ -39,7 +39,7 @@ test('loads only pinned commit, trees and blob', async () => {
 test('defaults only after a complete tree establishes absence', async () => {
   for (const [path, sha] of [[tree, root], [sub, dir]]) {
     const result = await readConfig(repo, base, reader({ ...fixture(), [path]: { sha, truncated: false, tree: [] } }))
-    assert.deepEqual(result, { readyLabel: 'ai:ready', requiredChecks: [], sensitivePaths: [], maxRemediations: 3, agent: 'codex' })
+    assert.deepEqual(result, { readyLabel: 'ai:ready', requiredChecks: [], sensitivePaths: [], maxRemediations: 3, agent: 'codex', requireDisjointPaths:false })
   }
   await assert.rejects(readConfig(repo, base, reader({})), /GitHub request failed/)
 })
@@ -66,6 +66,20 @@ test('rejects unknown schema, overrides, malformed lists and unsafe bounds', () 
   }
   assert.equal(parseConfig({ maxRemediations: 0 }).maxRemediations, 0)
   assert.deepEqual(parseConfig({maxConcurrency:150, providerCaps:{codex:80}}),parseConfig({}))
+})
+
+test('path admission requires an explicit boolean in the pinned configuration', () => {
+  assert.equal(parseConfig({requireDisjointPaths:true}).requireDisjointPaths,true)
+  assert.deepEqual(parseConfig({requireDisjointPaths:false}),parseConfig({}))
+  for (const value of [null,1,'true',[]])
+    assert.throws(()=>parseConfig({requireDisjointPaths:value}),/requireDisjointPaths/)
+})
+
+test('only the story branch convention can be selected in pinned team configuration',()=>{
+  assert.equal(parseConfig({}).branchPrefix,undefined)
+  assert.equal(parseConfig({branchPrefix:'story/'}).branchPrefix,'story/')
+  for (const value of ['story','feature/','../story/','main',null,false])
+    assert.throws(()=>parseConfig({branchPrefix:value}),/branchPrefix/)
 })
 
 test('guarded queue policy pins all checks and requires explicitly named reviewers',()=>{

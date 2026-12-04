@@ -11,6 +11,8 @@ The worker-facing interface is `readConfig(repository, baseSha): Promise<TeamCon
 | workflowLabels | absent | Opt in to workflow status labels. An empty object selects suggested names. |
 | requiredChecks | [] | Additional required check names, each 1–255 characters. Repository-required checks remain mandatory. |
 | sensitivePaths | [] | Additional literal repository-relative files or directory prefixes. Use forward slashes. Built-in sensitive path protections remain mandatory. |
+| requireDisjointPaths | false | Set to true to require `Allowed paths` on every new issue claim and reserve those paths until release. |
+| branchPrefix | absent | Set to `"story/"` to name new PR branches `story/<issue>-<short-title>-<run-id>`. The default is `autopilot-<issue>-<run-id>`. |
 | maxRemediations | 3 | Integer 0–3. Zero disables automatic repair. |
 | agent | codex | codex or claude. |
 | roleAgents | {} | Set implementation, review or remediation independently to codex or claude. A fixed role takes precedence over the issue preference. |
@@ -30,6 +32,16 @@ Risk: medium
 ```
 
 Priority orders eligible tasks as urgent, high, normal (default), then low, with the lowest issue number first within a priority. Dispatch verifies dependencies, authorization and available memory. Agent preference applies to implementation when the provider is already named in trusted configuration. Allowed paths are case-sensitive literal repository-relative file or directory names. Every outgoing commit, including intermediate additions and deletions, must stay inside those paths. Sensitive path restrictions still apply. Risk accepts low, medium or high. High risk requires a manual GitHub merge. Changing metadata changes the designated issue digest.
+
+The story convention uses up to 32 lowercase ASCII letters, digits and hyphens from the designated issue title. An empty slug becomes `issue`. For example, issue 42 titled “Fix login” produces `story/42-fix-login-<run-id>`. Existing runs keep their pinned naming policy and stored branch names. Orca still creates local worktrees using the execution-specific `autopilot-` names.
+
+### Reserving paths for parallel issues
+
+Set `"requireDisjointPaths": true` in the pinned team configuration to enable reservations. Give each designated issue an `Allowed paths` line like the example above. Use at most 100 literal paths of up to 255 characters each. Use forward slashes and portable ASCII names. Absolute paths, globs, traversal, empty components, trailing dots or spaces, Windows device names and `.git` components are rejected. The complete claim must fit in 16 KiB. Correct invalid or missing metadata in the issue and renew its ready designation.
+
+Acquisition checks every active issue at one coordination-branch revision and writes the reservation only if GitHub still has that revision. Reservation comparisons ignore ASCII case across installations. For example, `src/core` excludes `SRC/Core` and `src/core/parser.ts`, while `src/core-ui` can run in parallel. Publication continues to use the designated spelling. An overlap leaves the issue queued for a fresh check while disjoint issues can proceed.
+
+Renewal and release preserve the recorded paths. An expired active claim continues to reserve its paths until the owner releases it or an operator confirms the old execution is fenced and releases it. A participating client waits when a new scoped claim encounters an active claim without paths, or when a new unscoped claim encounters an active scoped claim. Upgrade every writer before relying on these reservations. Older clients may reject the new ledger field or acquire work without enforcing the policy. The reservation covers declared repository paths and does not lock manual edits, symlink targets, or work outside the claim protocol.
 
 ## Guarded merge queue
 
@@ -60,3 +72,21 @@ Each Orca project keeps its own profile, even when two projects point to the sam
 During a mixed-version upgrade, an existing active claim carrying an older client's limit can temporarily defer new issue claims. Its upgraded owner removes the field on renewal or release. Expiry continues to require fenced recovery. Local agent counts are observational and can exceed 30.
 
 The dashboard can show All or any individual project while the coordinator works. To move scheduling to another project, stop the current coordinator first. Emergency stop identifies the project that owns the run.
+
+## Issue ownership and handoff
+
+Teams can reserve issues and assign eligible work to a specific GitHub user. Add an `issueOwnership` object to the trusted default-branch configuration. Omitting the object retains the existing ready-designation rules.
+
+```json
+{
+  "issueOwnership": {
+    "requiredLabel": "studio",
+    "blockedLabels": ["human-only", "reserved"],
+    "requireSoleAssignee": true
+  }
+}
+```
+
+All three fields are required. The issue must carry `requiredLabel`, and any listed `blockedLabels` entry prevents execution. Use an empty array when there are no reservation labels. With `requireSoleAssignee` enabled, the issue must have exactly one assignee whose login matches the workstation's authenticated GitHub account. Setting it to `false` applies only the ownership label rules. Ownership labels and logins match case-insensitively. The maintainer's ready designation and content digest are still required.
+
+For a handoff before acquisition, remove reservation labels and set the receiving developer as the sole assignee. Each workstation checks the current issue at intake and again before claiming, provisioning, launching, publishing and submitting PR actions. If work has started, reassignment gates subsequent actions but leaves the existing execution and claim in place. Stop the prior execution and reconcile its claim before another workstation takes over.

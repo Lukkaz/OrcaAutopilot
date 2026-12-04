@@ -1,5 +1,6 @@
 import { assert, mockHost, mount, test } from 'orca/testing'
 import type { DashboardAction, DashboardSnapshot, DashboardTask, OverviewProject, ProjectInventory } from './protocol'
+import type { RepositoryActivity } from './repository-activity'
 import * as panel from './panel'
 
 const projectSelect = {type:'Select' as const, label:'Orca project'}
@@ -20,6 +21,164 @@ const fresh: DashboardSnapshot = {
   onboarded: false, mode: 'observe', settingsEditable: false, status: 'Idle', readiness: [], permissions: [],
   modes: [], controls: [], tasks: [], activity: [], audit: []
 }
+
+function ordinary(repository='studio/tools'):RepositoryActivity {
+  const pull={number:144,title:'Restore Windows cache',url:'https://github.com/'+repository+'/pull/144',author:'mira',
+    head:'a'.repeat(40),base:'main',draft:false,merged:false,review:'APPROVED',reviewers:['dan'],checks:'SOME_SKIPPED',
+    checkNote:'1 skipped',issues:[12],overlaps:[145],pathsPartial:true}
+  return {repository,base:'main',observedAt:Date.now(),partial:false,
+    pulls:[pull,{...pull,number:100,url:'https://github.com/'+repository+'/pull/100',title:'Merged build fix',merged:true}],
+    issues:[{number:12,title:'Fix Windows cache',url:'',assignees:['mira'],labels:['working']},
+      {number:23,title:'Inspect runner image',url:'',assignees:['jules'],labels:['taken']},
+      {number:24,title:'Backlog',url:'',assignees:[],labels:['ready']}]}
+}
+
+test('All and an unonboarded selection show reviewed PRs and deduplicated studio counts without granting task controls',async()=>{
+  const activity=ordinary()
+  activity.pulls[0].baseStatus='conflict'
+  const project:OverviewProject={projectId:local.id,repository:activity.repository,tasks:[],claims:[],stations:[],
+    sources:{tasks:'current',claims:'current',stations:'current'},repositoryActivity:activity,repositoryActivityStatus:'current'}
+  const view=await mount(panel,{host:mockHost({requests:{
+    'dashboard.inventory':()=>inventory,'dashboard.get':()=>({...fresh,repositoryId:null}),
+    'dashboard.overview':()=>({observedAt:1,partial:false,projects:[project]}),
+    'dashboard.action':()=>fresh,'dashboard.repositoryActivity':({projectId})=>{assert.equal(projectId,local.id);return activity}
+  }})})
+  const verify=()=>{
+    assert.ok(view.find({type:'Grid',text:/0\s*Queued\s*1\s*Active\s*1\s*Review\s*1\s*Merged/}))
+    assert.ok(view.find({text:/Restore Windows cache/}))
+    assert.ok(view.find({text:'Merge conflict'}))
+    assert.ok(view.find({text:/@mira · 1 open PR/}))
+    assert.ok(view.find({text:/Approved · @dan.*Some checks skipped.*1 skipped.*aaaaaaa/}))
+    assert.ok(view.find({text:'PR #145'}))
+    assert.ok(view.find({text:'File overlap check incomplete'}))
+    assert.equal(view.find({text:'No issue activity reported.'}),null)
+    assert.equal(view.find({text:'Approve'}),null)
+  }
+  verify()
+  await chooseProject(view,'Example')
+  verify()
+  await view.select({type:'Tabs',label:'Repository work'},'issues')
+  assert.ok(view.find({text:'@jules'}))
+  assert.ok(view.find({text:'taken'}))
+  assert.deepEqual(view.errors,[])
+  assert.deepEqual(view.warnings,[])
+  await view.unmount()
+})
+
+test('a tracked issue owns its linked pull and partial metrics stay lower bounds',async()=>{
+  const activity=ordinary()
+  activity.partial=true
+  activity.pulls=activity.pulls.slice(0,1)
+  const task:DashboardTask={id:'tracked',issue:'#12',title:'Scheduled cache fix',stage:'active',state:'IMPLEMENTING',
+    retries:0,actions:[],dependencies:[],activity:[],validation:'Awaiting checkpoint'}
+  const view=await mount(panel,{host:mockHost({requests:{
+    'dashboard.get':()=>({...fresh,onboarded:true,observedRepository:activity.repository,tasks:[task]}),
+    'dashboard.overview':()=>({observedAt:1,partial:false,projects:[]}),
+    'dashboard.inventory':()=>inventory,'dashboard.repositoryActivity':()=>activity
+  }})})
+  await chooseProject(view,'Example')
+  assert.ok(view.find({text:'Scheduled cache fix'}))
+  assert.equal(view.findAll({type:'Link',text:'#144'}).length,1)
+  assert.ok(view.find({type:'Grid',text:/—\s*Queued\s*2\+\s*Active\s*—\s*Review/}))
+  assert.equal(view.find({type:'Tab',label:'Open PRs 1'}),null)
+  assert.ok(view.find({text:'Partial repository activity'}))
+  await view.unmount()
+})
+
+test('refresh discards old origin work immediately and fences late reads after switching away',async()=>{
+  const original=ordinary()
+  let inspect=async()=>original
+  let directory=inventory
+  const view=await mount(panel,{host:mockHost({requests:{
+    'dashboard.inventory':()=>directory,'dashboard.get':()=>fresh,'dashboard.overview':()=>({observedAt:1,partial:false,projects:[]}),
+    'dashboard.repositoryActivity':()=>inspect()
+  }})})
+  await chooseProject(view,'Example')
+  assert.ok(view.find({text:/Restore Windows cache/}))
+  let release!:(a:RepositoryActivity)=>void,start!:()=>void
+  const started=new Promise<void>(r=>{start=r})
+  inspect=()=>{start();return new Promise(r=>{release=r})}
+  const refresh=view.press({label:'Refresh'})
+  await started
+  const change=chooseProject(view,'All')
+  release(original)
+  await Promise.all([refresh,change])
+  assert.equal(view.find({text:/Restore Windows cache/}),null)
+  inspect=async()=>{throw new Error('Origin unavailable')}
+  await chooseProject(view,'Example')
+  assert.ok(view.find({text:/Origin unavailable/}))
+  assert.equal(view.find({text:/Restore Windows cache/}),null)
+  inspect=async()=>original
+  await view.press({label:'Refresh'})
+  await view.post('dashboard.changed',{...fresh,revision:Date.now(),onboarded:true,observedRepository:'studio/replacement'})
+  assert.equal(view.find({text:/Restore Windows cache/}),null)
+  directory={partial:false,projects:[{...local,hidden:true}]}
+  await view.post('dashboard.inventoryChanged',directory)
+  assert.equal(view.find({text:/Restore Windows cache/}),null)
+  assert.deepEqual(view.errors,[])
+  await view.unmount()
+})
+
+test('a newer overview identity failure hides stale coordinator titles and repository work in both views',async()=>{
+  const activity=ordinary()
+  activity.observedAt=10
+  const task:DashboardTask={id:'private',issue:'#9',title:'Private task',stage:'queue',state:'QUEUED',
+    retries:0,actions:[],dependencies:[],activity:[],validation:''}
+  const dashboard={...fresh,onboarded:true,observedRepository:activity.repository,tasks:[task],revision:20,discoveryAt:8}
+  let project:OverviewProject={projectId:local.id,repository:activity.repository,tasks:[task],stations:[],claims:[],
+    sources:{tasks:'current',claims:'current',stations:'current'},repositoryActivity:activity}
+  const view=await mount(panel,{host:mockHost({requests:{
+    'dashboard.inventory':()=>inventory,'dashboard.get':()=>dashboard,'dashboard.repositoryActivity':()=>activity,
+    'dashboard.overview':()=>({observedAt:15,partial:!project.repository,projects:[project]})
+  }})})
+  assert.ok(view.find({text:'Private task'}))
+  await chooseProject(view,'Example')
+  assert.ok(view.find({text:/Restore Windows cache/}))
+  project={projectId:local.id,repository:'',tasks:[],stations:[],claims:[],sources:{tasks:'unavailable',claims:'unavailable',stations:'unavailable'}}
+  await view.press({label:'Refresh'})
+  assert.equal(view.find({text:'Private task'}),null)
+  assert.equal(view.find({text:/Restore Windows cache/}),null)
+  await chooseProject(view,'All')
+  assert.equal(view.find({text:'Private task'}),null)
+  assert.equal(view.find({text:/Restore Windows cache/}),null)
+  await view.unmount()
+})
+
+test('inventory events pick up idle-scheduler PR updates and back off after failures',async()=>{
+  const originalNow=Date.now
+  let now=originalNow(),calls=0,overviews=0,fail=false
+  Date.now=()=>now
+  let view:Awaited<ReturnType<typeof mount>>|undefined
+  try {
+    const activity=ordinary()
+    const project:OverviewProject={projectId:local.id,repository:activity.repository,tasks:[],stations:[],claims:[],repositoryActivity:activity,
+      sources:{tasks:'current',claims:'current',stations:'current'}}
+    view=await mount(panel,{host:mockHost({requests:{
+      'dashboard.inventory':()=>inventory,'dashboard.get':()=>({...fresh,repositoryId:null}),
+      'dashboard.action':()=>fresh,'dashboard.overview':()=>{overviews++;return {observedAt:now,partial:false,projects:[project]}},
+      'dashboard.repositoryActivity':()=>{calls++;if(fail)throw new Error('Unavailable');return {...activity,pulls:activity.pulls.map(pr=>({...pr,title:'Revision '+calls}))}}
+    }})})
+    now+=30_000
+    await view.post('dashboard.inventoryChanged',inventory)
+    assert.equal(overviews,2)
+    await chooseProject(view,'Example')
+    assert.ok(view.find({text:/Revision 1/}))
+    now+=30_000
+    await view.post('dashboard.inventoryChanged',inventory)
+    assert.ok(view.find({text:/Revision 2/}))
+    fail=true
+    now+=30_000
+    await view.post('dashboard.inventoryChanged',inventory)
+    assert.equal(view.find({text:/Revision 2/}),null)
+    now+=299_999
+    await view.post('dashboard.inventoryChanged',inventory)
+    assert.equal(calls,3)
+    now++
+    fail=false
+    await view.post('dashboard.inventoryChanged',inventory)
+    assert.ok(view.find({text:/Revision 4/}))
+  } finally {Date.now=originalNow;await view?.unmount()}
+})
 
 test('inventory events refresh active estimates once per interval and back off on partial, idle and failed reads',async()=>{
   const originalNow=Date.now
@@ -92,7 +251,7 @@ test('remaining effort follows the current assignment across aggregate and selec
   function checkAssignmentHeader() {
     const titleRow=view.find({type:'Row',text:/Rebuild search index/})
     assert.ok(titleRow && !titleRow.text.includes('Implementing'))
-    assert.ok(view.find({type:'Row',text:/Implementing.*Mira · codex/}))
+    assert.ok(view.find({type:'Row',text:/Mira · codex.*Implementing/}))
   }
   checkAssignmentHeader()
   assert.ok(view.find({text:'1 active claim'}))
@@ -467,8 +626,11 @@ test('workstation reports show assigned agents, expire, and require explicit sha
   const view = await mount(panel,{host})
   assert.deepEqual(actions,[])
   await chooseProject(view,'Example')
-  assert.ok(view.find({text:/Idle at last report.*0 agents assigned/}))
-  assert.ok(view.find({text:'Offline or sharing stopped'}))
+  assert.ok(view.find({text:/0 agents assigned/}))
+  assert.ok(view.find({type:'Badge',text:'Idle'}))
+  await view.press({text:'Next workstations'})
+  assert.ok(view.find({text:/Offline or sharing stopped/}))
+  await view.press({text:'Settings'})
   await view.press({text:'Share workstation presence'})
   assert.deepEqual(actions,[{type:'setPresence',repository:target,enabled:true}])
 })
@@ -569,6 +731,7 @@ test('All combines owned issues with unlinked native sessions before onboarding'
   }})})
   assert.ok(view.find({text:'Review update'}))
   assert.ok(view.find({text:'Edit documentation'}))
+  await view.toggle({type:'Collapsible',label:'Workflow policies'})
   assert.ok(view.find({text:'Protected default branch'}))
   assert.ok(view.find({text:'Enabled'}))
   assert.ok(view.find({text:'Supervised'}))
@@ -589,6 +752,6 @@ test('All combines owned issues with unlinked native sessions before onboarding'
   assert.ok(view.find({text:'Live reviewer handoff'}))
   assert.equal(view.find({text:'Review update'}),null)
   await chooseProject(view,'Example')
-  assert.ok(view.find({text:'Visible project tasks'}))
+  assert.ok(view.find({label:'Inspect #1'}))
   await view.unmount()
 })

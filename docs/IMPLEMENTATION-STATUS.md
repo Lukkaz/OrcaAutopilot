@@ -1,5 +1,15 @@
 # Implementation status
 
+## Studio workflow in 0.1.9
+
+On Windows with Orca Desktop 1.4.287, the repository activity reader was exercised against an existing two-developer repository. It returned PRs by both developers from GitHub, including same-base file overlaps. The view can read a repository before enabling its scheduler. Issue assignments, workstation presence, Autopilot claims and submitted GitHub reviews have distinct meanings.
+
+The same repository reported conflicts against its default branch on three open PRs. The reader kept those conflicts distinct from successful head checks, a skipped job and missing human reviews. The narrow and wide panel scenarios were rendered with synthetic data suitable for sharing.
+
+The production publication adapter pushed a docs-only `story/40-…` branch from a temporary Git worktree. GitHub confirmed draft PR 41 against `main`, closing issue 40, at head `07d3387da936f70d197a2b527e838d707609866e`. The smoke test supplied the naming policy in memory. Both fixtures were closed, the claim was released, and the unmerged commit remains on its branch. [Disposable PR](https://github.com/Lukkaz/orcaautopilot-live-20261203/pull/41)
+
+Two independent Node processes used the production GitHub adapter on one machine with one GitHub account. Both tried to reserve overlapping paths at the same coordination revision. GitHub admitted one writer and a subsequent read still rejected the conflicting scope. A disjoint reservation succeeded while the first was active. Three disposable issues were closed and all test claims were released. Two physical machines with separate accounts remain a studio acceptance step. [Final ledger commit](https://github.com/Lukkaz/orcaautopilot-live-20261203/commit/75d367de2075edb5753546e81851c6d4533ebff5)
+
 ## Click-to-open project dropdown in 0.1.8
 
 The dashboard uses Orca’s native project dropdown. Opening it shows the alphabetical choices immediately. A separate command inside the menu searches the entire observed directory by partial name. On Windows with Orca 1.4.287, `npm run verify` passed 203 plugin tests, 17 script tests, three panel render checks and TypeScript. A 500-project fixture selected a project beyond the native menu limit and retained it as the displayed selection. [Desktop verification and change](https://github.com/Lukkaz/OrcaAutopilot/issues/6)

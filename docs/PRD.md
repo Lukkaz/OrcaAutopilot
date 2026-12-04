@@ -16,6 +16,8 @@ Task rows should identify the repository and issue, show the observed stage, and
 
 Workstation presence is opt-in for each repository. Report assigned or observed activity without a configurable slot ceiling, worker quota, or invented progress percentage. The project selector and native session inventory remain available before a developer connects a GitHub repository.
 
+The dashboard must include a team's existing GitHub issues and PRs, including branches created outside Autopilot. Identify each PR author, target branch, submitted review, exact-head check evidence and observed overlaps with other open PRs. Surface incomplete reads. An ordinary GitHub issue can appear on the dashboard before a maintainer designates it for execution. Each installation retains control of its own credentials and scheduler.
+
 For a running Autopilot assignment, show the agent's latest estimate of remaining effort and the age of the report. The agent sizes the work in comparable units, weighs unfinished work against completed work, and revises the plan when it discovers additional scope. A review and a remediation assignment each have their own plan. Keep an unknown estimate visibly unknown. Completion, CI and merge status continue to require independent evidence.
 
 | Operator need | Implemented control |

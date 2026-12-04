@@ -1,5 +1,5 @@
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { PipelineExecution, PipelineTask, ReviewFinding } from './pipeline'
+import { issueBranch, worktreeName, type PipelineExecution, type PipelineTask, type ReviewFinding } from './pipeline'
 import { checkPaths } from './policy'
 import { provider, metadata } from './metadata'
 import { execFile } from 'node:child_process'
@@ -13,6 +13,11 @@ import { randomUUID } from 'node:crypto'
 import { devNull } from 'node:os'
 
 function branchName(value: string | null) { return value?.replace(/^refs\/heads\//, '') }
+function authorBranch(task:PipelineTask) {
+  // Early runs stored only the flat branch. Story runs always record Orca's local branch.
+  if (!task.localBranch && task.branch?.startsWith('story/')) throw new Error('Missing recorded local worktree branch')
+  return task.localBranch ?? task.branch
+}
 export function createdBranch(value: string | null, requested: string) {
   const branch = branchName(value)
   if (!branch || branch.split('/').at(-1) !== requested) throw new Error('Unexpected branch of new Orca worktree')
@@ -190,7 +195,7 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
   }
   async function workspace(task: PipelineTask) {
     const w = await lookup(task.workspace)
-    if (branchName(w.branch) !== (task.localBranch ?? task.branch)) throw new Error('Workspace branch changed')
+    if (branchName(w.branch) !== authorBranch(task)) throw new Error('Workspace branch changed')
     return w
   }
   async function receipt(path: string, id: string) {
@@ -204,7 +209,7 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
       review?.workspace !== a.workspace || review?.terminal !== terminal || review?.head !== t.head || a.workspace === t.workspace))
       throw new Error('Assignment workspace or terminal mismatch')
     const w = await lookup(a.workspace)
-    const branch = a.role === 'author' ? t.localBranch ?? t.branch : review?.branch
+    const branch = a.role === 'author' ? authorBranch(t) : review?.branch
     if (branchName(w.branch) !== branch) throw new Error('Agent worktree identity changed')
     return {w, terminal, branch}
   }
@@ -212,7 +217,7 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
     const intent = t.reviewIntent
     if (!t.head || !t.branch || intent?.launching || (intent && intent.head !== t.head)) throw new Error('Review launch outcome or head is uncertain')
     const list = await host.call('workspace.list')
-    const prefix = t.branch + '-review-'
+    const prefix = worktreeName(c.id,t.number) + '-review-'
     const candidates = list.workspaces.filter(w => w.projectId === c.projectId && w.hostId === 'local' && w.kind === 'worktree' &&
       (intent ? w.branch?.split('/').at(-1) === prefix + intent.id : w.branch?.split('/').at(-1)?.startsWith(prefix) &&
         !t.reviewWorkspaces?.some(r => r.workspace === w.id)))
@@ -259,7 +264,8 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
       const project = projects.find(p => p.id === c.projectId && p.hostId === (c.hostId ?? 'local'))
       if (!project || project.kind !== 'git' || project.hostId !== 'local')
         throw new Error('Git execution requires a local Git project')
-      if (!t.branch || !/^[\w-]+$/.test(t.branch)) throw new Error('Expected an execution-specific branch')
+      if (t.branch !== issueBranch(c,t)) throw new Error('Expected the execution-specific issue branch')
+      const name = worktreeName(c.id,t.number)
       const origin = await verifyOrigin(project.path, c.repository)
       await run('git', ['check-ref-format', 'refs/heads/' + c.base], project.path)
       const remote = await run('git', ['ls-remote', '--exit-code', origin, 'refs/heads/' + c.base], project.path)
@@ -269,10 +275,10 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
       await run('git', ['fetch', '--no-tags', origin, oid], project.path)
       checkStop()
       const result = await host.call('workspace.create', {
-        projectId: c.projectId, hostId: project.hostId, name: t.branch, baseBranch: oid, setup: 'skip', open: false
+        projectId: c.projectId, hostId: project.hostId, name, baseBranch: oid, setup: 'skip', open: false
       })
       const w = await lookup(result.workspaceId)
-      const localBranch = createdBranch(w.branch, t.branch)
+      const localBranch = createdBranch(w.branch,name)
       if (w.projectId !== c.projectId || await head(w.path, localBranch) !== oid) throw new Error('New worktree base differs from the remote base')
       await capturePanes(t,w.id)
       return {workspace: w.id, branch: t.branch, localBranch, baseSha: oid}
@@ -280,7 +286,7 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
     async launch(c, t, role, checkpoint = async () => {}) {
       let w = await workspace(t)
       if (w.projectId !== c.projectId) throw new Error('Wrong project for assignment')
-      let localBranch = t.localBranch ?? t.branch
+      let localBranch = authorBranch(t)
       const id = role === 'review' && t.reviewIntent ? t.reviewIntent.id : randomUUID()
       let reviewWorkspace: NonNullable<PipelineTask['reviewWorkspaces']>[number] | undefined
       let prompt: string
@@ -297,7 +303,7 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
         const existing = t.reviewIntent?.workspace
         t.reviewIntent ??= {id,head:t.head}
         await checkpoint()
-        const name = t.branch + '-review-' + id
+        const name = worktreeName(c.id,t.number) + '-review-' + id
         checkStop()
         const result = existing ? {workspaceId:(await recoverReview(c,t)).id} :
           await host.call('workspace.create', {projectId:c.projectId, hostId:'local', name, baseBranch:t.head, setup:'skip', open:false})
@@ -443,9 +449,10 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
       return {state:'done', ...report}
     },
     async publish(c, t, beforePush) {
+      if (t.branch !== issueBranch(c,t)) throw new Error('Expected the execution-specific issue branch')
       const w = await workspace(t)
       const origin = await verifyOrigin(w.path, c.repository)
-      const oid = await head(w.path, t.localBranch ?? t.branch)
+      const oid = await head(w.path,authorBranch(t))
       if (t.authoredHead !== oid) throw new Error('Local head differs from the completed implementation receipt')
       if (!t.baseSha || !/^[a-f0-9]{40}$/.test(t.baseSha)) throw new Error('Missing verified worktree base')
       await verifyHistory(w.path,t.baseSha,oid,c.sensitivePaths ?? [],metadata(t.body ?? '').allowedPaths ?? t.allowedPaths)
@@ -459,7 +466,7 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
     async cleanup(c, t, checkpoint = async () => {}, beforeRemove) {
       if (!t.workspace || !t.approvedHead || t.approvedHead !== t.head) throw new Error('Missing approved cleanup identity')
       const reviews = t.reviewWorkspaces ?? []
-      const owned = [...reviews, {workspace:t.workspace, branch:t.localBranch ?? t.branch, head:t.approvedHead}]
+      const owned = [...reviews, {workspace:t.workspace, branch:authorBranch(t), head:t.approvedHead}]
       if (new Set(owned.map(r => r.workspace)).size !== owned.length) throw new Error('Duplicate worktree identity')
       const journal = t.cleanupJournal ??= {}
       async function absent(id:string) {

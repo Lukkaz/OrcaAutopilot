@@ -118,7 +118,7 @@ async function setup(temp: string) {
     const file = join(git(workspaces[1].path,'rev-parse','--absolute-git-dir'),'autopilot-' + task.assignment!.id + '.json')
     await writeFile(file,JSON.stringify({...good,head,assignment:task.assignment!.id}))
   }
-  return {task,config,state,execution,launch,writeReceipt,removed,workspaces,orca,prompts}
+  return {task,config,state,execution,launch,writeReceipt,removed,workspaces,orca,host,prompts}
 }
 test('accepts only a submitted native terminal launch receipt bound to this project and path', () => {
   const workspace = {id:'w',projectId:'project',path:'/a/b'}
@@ -155,6 +155,8 @@ test('refuses reuse of the writer workspace for independent review', () => local
   await assert.rejects(f.launch,/reused/)
 }))
 test('checkpoints the nonce before provisioning and recovers exactly one verified review worktree before launch', () => localReview(async f => {
+  Object.assign(f.config,{branchPrefix:'story/'})
+  f.task.branch='story/1-example-local'
   let intent:PipelineTask['reviewIntent']
   await assert.rejects(() => f.execution.launch(f.config,f.task,'review',async () => {
     intent = structuredClone(f.task.reviewIntent)
@@ -163,6 +165,7 @@ test('checkpoints the nonce before provisioning and recovers exactly one verifie
     assert.equal(intent?.head,f.task.head)
   }),/restart after create/)
   assert.equal(intent?.workspace,'r')
+  assert.equal(f.workspaces[1].branch,'user/autopilot-1-local-review-'+intent?.id)
   assert.equal(f.prompts.length,0)
   f.task.reviewIntent = intent
   f.state.foreign = true
@@ -256,7 +259,26 @@ test('waiting author requires a completed matching receipt and committed descend
   f.task.authoredHead = f.task.baseSha
   await assert.rejects(() => f.execution.publish!(f.config,f.task),/differs from the completed implementation/)
 }))
-test('publishes a prefixed local branch to the unprefixed claimed branch in a local bare repository', () => localReview(async f => {
+test('provisions a flat author worktree for a story ref and records the branch Orca actually created',()=>localReview(async f=>{
+  const project=f.workspaces[0].path
+  git(project,'remote','set-url','origin','git@github.com:owner/repo.git')
+  // Serve ls-remote and fetch from this disposable local repository.
+  git(project,'config','ssh.variant','ssh')
+  git(project,'config','core.sshCommand','git upload-pack . #')
+  const host={call(method:string,args:Record<string,string>) {
+    if (method==='project.list') return {projects:[{id:'p',hostId:'local',kind:'git',path:project}]}
+    if (method==='workspace.create') assert.equal(args.name,'autopilot-2-local')
+    return f.host.call(method,args)
+  }}
+  const config={...f.config,branchPrefix:'story/' as const}
+  const task={...f.task,number:2,branch:'story/2-example-local'}
+  const execution=createExecution({...f.orca,host} as unknown as OrcaWorkerApi)
+  const created=await execution.create(config,task)
+  assert.deepEqual(created,{workspace:'r',branch:task.branch,localBranch:'user/autopilot-2-local',baseSha:f.task.head})
+}))
+for (const prefix of [undefined,'story/'] as const) test('publishes the exact claimed ref in a local bare repository with '+(prefix ?? 'default naming'), () => localReview(async f => {
+  const config={...f.config,branchPrefix:prefix}
+  if (prefix) f.task.branch='story/1-example-local'
   const path = f.workspaces[0].path
   const target = join(path,'..','remote.git')
   git(path,'init','-q','--bare',target)
@@ -275,12 +297,14 @@ test('publishes a prefixed local branch to the unprefixed claimed branch in a lo
     assert.equal(destination,'origin')
     return pushCommit(cwd,target,spec)
   })
-  await assert.rejects(() => isolated.publish!(f.config,f.task,async () => {throw new Error('Claim expired')}),/Claim expired/)
+  await assert.rejects(() => isolated.publish!(config,f.task,async () => {throw new Error('Claim expired')}),/Claim expired/)
   assert.equal(git(target,'for-each-ref','--format=%(refname)','refs/heads'),'')
-  assert.equal(await isolated.publish!(f.config,f.task),f.task.authoredHead)
+  assert.equal(await isolated.publish!(config,f.task),f.task.authoredHead)
   assert.equal(git(target,'for-each-ref','--format=%(refname)','refs/heads'),'refs/heads/' + f.task.branch)
+  assert.equal(git(target,'rev-parse','refs/heads/'+f.task.branch),f.task.authoredHead)
+  if (prefix) await assert.rejects(isolated.publish!(config,{...f.task,localBranch:undefined}),/Missing recorded local worktree branch/)
   git(path,'config','url.https://example.test/unrelated.git.pushInsteadOf','https://github.com/owner/repo.git')
-  await assert.rejects(() => isolated.publish!(f.config,f.task),/rewrites the push destination/)
+  await assert.rejects(() => isolated.publish!(config,f.task),/rewrites the push destination/)
 }))
 test('a working author outlives startup grace while an idle author without a receipt blocks', () => localReview(async f => {
   await f.execution.launch(f.config,f.task,'implement')

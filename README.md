@@ -1,13 +1,13 @@
 # Orca Autopilot
 
-Autopilot for Orca takes a maintainer-designated GitHub issue through an execution lease, an isolated coding session, a draft pull request, independent review, CI and supervised merge. It runs as a native Orca panel and trusted worker. GitHub holds shared claims and repository policy. Orca holds local execution and recovery state.
+Autopilot gives a development team one Orca dashboard for GitHub issues, coding agents and pull requests. See who owns work, which PR needs review, whether checks ran on its current commit, and where two open PRs touch the same files. For designated issues, Autopilot can claim the work, launch an isolated agent, open a draft PR, dispatch an independent reviewer and follow CI through merge and cleanup.
 
 ## Install
 
-Use Orca 1.4.287 or later with Git, an authenticated GitHub CLI and an installed Codex or Claude Code account. Each teammate needs read access to the private source repository.
+Use Orca Desktop 1.4.287 or later. The plugin is public. To read team activity, sign in to GitHub CLI on the Orca host with an account that can read your work repository. Running assignments also requires Git, repository write access and an authenticated Codex or Claude Code installation.
 
 ```sh
-orca plugin install Lukkaz/OrcaAutopilot@main
+orca plugin install Lukkaz/OrcaAutopilot
 ```
 
 Inspect the access list and run the approval command printed by Orca. On Linux outside an Orca terminal, use `orca-ide` in place of `orca`. A complete extracted release ZIP also installs with `orca plugin install .` from its root. [Team setup](docs/TEAM-SETUP.md)
@@ -18,7 +18,20 @@ To get the latest merged changes later, run:
 orca plugin update lukkaz.autopilot
 ```
 
-Open the **Autopilot** sidebar. **All** opens on the connected development team and issue pipeline across repositories you have set up. Expand an issue to inspect its evidence or open the PR. Native Orca sessions appear below the pipeline. Use the project dropdown to focus on one project, or expand the directory for workspace counts. To automate a local GitHub checkout, select it and finish setup. Open **Tasks** and use **Create issue** for a new task, enter its number under **Designate an issue ready**, review the full title and body, and confirm that exact revision. The task CLI also supports designation. Click **Start** to authorize the shared coordination branch and scheduling. Each developer uses their own credentials. Supervised runs can hand the verified PR to a human on GitHub. Autonomous admission requires a locally enabled, policy-protected merge queue. [Operator tools](docs/OPERATOR-TOOLS.md) / [Configuration](docs/CONFIGURATION.md)
+### See the work
+
+Open **Autopilot** and select a local GitHub project. The dashboard reads open issues, open pull requests and recent merges, including work opened by teammates outside Orca. Click a PR for the GitHub review. A shared-file warning links the other PRs touching those files. **All** combines projects you have connected. Both developers use their own GitHub identities. A workstation appears through its shared presence or an active claim.
+
+<img src="docs/images/studio-sidebar.png" alt="Autopilot sidebar showing two developers with open PRs that touch the same files" width="300">
+
+*The native sidebar rendered with a sample two-developer project.*
+
+### Run two agents on separate tasks
+
+1. Both developers install Autopilot and open the same repository in their respective copies of Orca. Select the project and choose **Finish setup**.
+2. Have a maintainer review `.autopilot/config.json` with the CI checks the repository actually runs. For separate file ownership, enable `requireDisjointPaths` and put literal **Allowed paths** in each issue. Use `issueOwnership` if your team uses labels and assignees to reserve work.
+3. From **Tasks**, designate the exact issue revision. **Start** authorizes the shared claim branch and scheduler. Each machine rechecks ownership before it publishes. A conflicting assignment waits for the claim to be released.
+4. Review the PR at its current head. In a studio that requires the other developer to merge, use **Supervised** and complete the reviewed PR on GitHub. Autonomous queue admission requires an explicitly enabled, policy-protected GitHub merge queue. [Operator tools](docs/OPERATOR-TOOLS.md) · [Configuration](docs/CONFIGURATION.md)
 
 In the sidebar's **Settings**, use **Inspect studio readiness** to compare the checked-in configuration with GitHub's effective rules. A new run requires configured CI jobs and the coding agents selected by policy. Workstation presence is opt-in per repository. For a two-person rollout, choose **Supervised**, designate one issue, and have the second developer review and merge the verified head on GitHub. [Team setup](docs/TEAM-SETUP.md)
 

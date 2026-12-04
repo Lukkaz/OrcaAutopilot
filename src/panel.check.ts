@@ -1,7 +1,15 @@
 import { defineCheck } from 'orca/testing'
 import type { DashboardTask, Overview } from './protocol'
+import type { RepositoryActivity } from './repository-activity'
 
 const observedAt=Date.now()
+const repository='studio/build-tools'
+const activity:RepositoryActivity={repository,base:'main',observedAt,partial:false,
+  pulls:[{number:144,title:'Restore build cache on Windows',url:'https://github.com/'+repository+'/pull/144',author:'mira',
+    head:'a'.repeat(40),base:'main',draft:false,merged:false,review:'REVIEW_REQUIRED',checks:'SUCCESS',issues:[82],overlaps:[145]},
+    {number:145,title:'Update runner image',url:'https://github.com/'+repository+'/pull/145',author:'dan',
+      head:'b'.repeat(40),base:'main',draft:false,merged:false,review:'NONE',checks:'PENDING',issues:[],overlaps:[144]}],
+  issues:[{number:82,title:'Restore Windows cache',url:'https://github.com/'+repository+'/issues/82',assignees:['mira'],labels:['taken']}]}
 const issues:DashboardTask[]=[
   {id:'issue-42',issue:'#42',title:'Resume interrupted builds',stage:'active',state:'IMPLEMENTING',role:'author',agent:'codex',
     effort:{completedUnits:5,remainingUnits:3,percentRemaining:38,observedAt:observedAt-2*60_000},
@@ -26,7 +34,16 @@ export default defineCheck({
       working:1,waiting:0,partial:false}],partial:false},
     'dashboard.get':{revision:observedAt,repositoryId:null,repositories:[],onboarded:false,mode:'observe',
       settingsEditable:false,status:'Idle',readiness:[],permissions:[],modes:[],controls:[],tasks:[],activity:[],audit:[]},
-    'dashboard.overview':preview
+    'dashboard.overview':preview,
+    'dashboard.repositoryActivity':activity
+  }},
+  studioRepository:{requests:{
+    'dashboard.inventory':{projects:[{id:'tools',name:'Build tools',kind:'git',local:true,hidden:false,workspaces:3,
+      working:1,waiting:0,partial:false}],partial:false},
+    'dashboard.get':{revision:observedAt,repositoryId:null,repositories:[],onboarded:false,mode:'observe',settingsEditable:false,status:'Idle',
+      readiness:[],permissions:[],modes:[],controls:[],tasks:[],activity:[],audit:[]},
+    'dashboard.overview':{...preview,projects:[{...preview.projects[0],tasks:[],claims:[],stations:[],repositoryActivity:activity,repositoryActivityStatus:'current'}]},
+    'dashboard.repositoryActivity':activity
   }},
   allProjects: {results:{
     'project.list': {projects:[

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.9
+
+- The team dashboard shows GitHub activity from developers working outside Autopilot. Open a repository to see its PR authors, target branches, head checks, review state, linked issues and shared-file warnings.
+- Reworked the native sidebar around team activity and review handoffs. Opening a project reads its GitHub work before scheduler setup.
+- A conflicting base branch is visible even when a PR has passing checks. Repository contributors appear alongside workstation reports.
+- Repositories using `story/` branches can opt into an issue-numbered branch per execution. Existing repositories retain their branch names.
+- Teams can reserve disjoint file paths across participating installations and require a specific ownership label and sole assignee. Opt in through the reviewed default-branch configuration. [Configuration](docs/CONFIGURATION.md)
+
 ## 0.1.8
 
 - Click anywhere on the project dropdown to open its alphabetical list. Type the start of a name to highlight a project, then press Enter. **Search all projects…** also finds partial names and words in any order across the full directory.

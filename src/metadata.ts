@@ -8,6 +8,23 @@ export interface IssueMetadata {
   allowedPaths?: string[]
 }
 
+function literalPath(path: unknown): path is string {
+  return typeof path === 'string' && path.length <= 255 && path.split('/').every(part =>
+    /^[\w. -]+$/.test(part) && part.trim() === part && part !== '.' && part !== '..')
+}
+
+// Scoped leases must name the same path on every participating host.
+export function validClaimPaths(paths: unknown): paths is string[] {
+  return Array.isArray(paths) && paths.length > 0 && paths.length <= 100 &&
+    Array.from(paths).every(path => literalPath(path) && path.split('/').every(part =>
+      !part.endsWith('.') && !/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9]) *(?:\.|$)/i.test(part) && part.toLowerCase() !== '.git'))
+}
+
+export function requireClaimPaths(paths: unknown): string[] {
+  if (!validClaimPaths(paths)) throw new Error('Set Allowed paths in the issue to portable, literal repository-relative paths and renew the ready designation')
+  return [...paths]
+}
+
 export function metadata(body: string): IssueMetadata {
   const result: IssueMetadata = {}
   const seen = new Set<string>()
@@ -22,8 +39,7 @@ export function metadata(body: string): IssueMetadata {
     else if (key === 'agent preference' && (value === 'codex' || value === 'claude')) result.agentPreference = value
     else if (key === 'allowed paths') {
       const paths = value.split(',').map(s => s.trim())
-      if (paths.length > 100 || paths.some(p => p.length > 255 || !p.split('/').every(part =>
-        /^[\w. -]+$/.test(part) && part.trim() === part && part !== '.' && part !== '..'))) throw new Error('Invalid allowed paths')
+      if (paths.length > 100 || !paths.every(literalPath)) throw new Error('Invalid allowed paths. Use comma-separated literal repository-relative paths.')
       result.allowedPaths = paths
     } else throw new Error('Invalid issue metadata: ' + key)
   }

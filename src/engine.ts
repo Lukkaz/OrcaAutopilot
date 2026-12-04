@@ -1,5 +1,5 @@
-import { stageDue, stageSample, taskEffort, type StageAttempt } from './shared-stage'
-import { checkPublication } from './publication'
+import { stageDue, stageSample, taskEffort, type StageAttempt, type StageSample } from './shared-stage'
+import { checkPublication, readPublishedHead } from './publication'
 import { readAuthority, validateAuthority, type AuthorityPin } from './authority'
 import { workflowState } from './workflow'
 import { ciEvidence, pollWithCI } from './ci'
@@ -7,10 +7,10 @@ import { reconcileWorkflowLabels, labelPlan } from './labels'
 import type { OrcaWorkerApi, JsonValue } from 'orca/worker'
 import { randomUUID } from 'node:crypto'
 import { freemem } from 'node:os'
-import { metadata, provider } from './metadata'
-import { GitHub, acquisitionExcluded, checksPassed, type AcquisitionAttempt, type Claim } from './github'
+import { metadata, provider, requireClaimPaths } from './metadata'
+import { GitHub, ScopeContention, acquisitionExcluded, checksPassed, type AcquisitionAttempt, type Claim } from './github'
 import { createExecution } from './execution'
-import { RetryableRead, safeRead, checkMergeConflict, PipelineController, type PipelineRun, type PipelineTask, type PipelineConfig } from './pipeline'
+import { RetryableRead, safeRead, checkMergeConflict, issueBranch, worktreeName, PipelineController, type PipelineRun, type PipelineTask, type PipelineConfig } from './pipeline'
 import { githubRead, command, verifyDesignation } from './policy'
 import { readConfig } from './config'
 import { ingest, nextScan, type IntakeClock } from './intake'
@@ -82,7 +82,10 @@ export async function externalCompletion(repository:string, issue:number, claim:
   return {completedPr:pr.number,url:'https://github.com/' + repository + '/pull/' + pr.number}
 }
 
-export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: string, checkpoint:()=>void = () => {}) {
+class ClaimRenewalHeld extends Error {}
+const authorityReads = {readAuthority,verifyDesignation}
+export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: string, checkpoint:()=>void = () => {},
+  {readAuthority,verifyDesignation} = authorityReads) {
   const prefix = 'engine.v1.' + projectId + '.' + repository.toLowerCase().replace('/','.')
   const get = async <T>(key: string) => (await orca.storage.get(prefix + '.' + key)) as unknown as T | null
   const set = (key: string, value: unknown) => orca.storage.set(prefix + '.' + key, JSON.parse(JSON.stringify(value)) as JsonValue)
@@ -91,7 +94,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
   const execution = createExecution(orca,undefined,undefined,checkpoint)
   async function context(config: PipelineConfig) {
     const ctx = await get<Context>('context')
-    if (!ctx || ctx.runId !== config.id) throw new Error('Run metadata requires recovery')
+    if (!ctx || ctx.runId !== config.id || ctx.policy?.branchPrefix !== config.branchPrefix) throw new Error('Run metadata requires recovery')
     return ctx
   }
   function matchesTask(claim:Claim|null, t:PipelineTask, ctx:Context): claim is Claim {
@@ -123,6 +126,26 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
     if (!isDeepStrictEqual(verified,ctx)) await set('context',verified)
     return {...ctx,...verified}
   }
+  async function renew(c:PipelineConfig,t:PipelineTask,ctx:Context,claim:Claim,pr=t.pr,sample?:StageSample) {
+    let merged = false
+    // A merged PR can close the issue while the scheduler is still waiting to observe the merge.
+    if (ctx.policy.issueOwnership && ['checks','approval','merge','cleanup'].includes(t.phase) &&
+        (!t.pending || t.pending === 'cleanup') && pr === t.pr && t.pr && t.pr === claim.pr &&
+        t.head && /^[a-f0-9]{40}$/.test(t.head) && t.head === t.approvedHead) {
+      const linked = await safeRead('Verify merged PR',() => gh.findPr(claim.branch,ctx.base))
+      merged = linked?.number === t.pr && linked.state === 'MERGED' && linked.headRefOid === t.head
+    }
+    const pin = await safeRead('Verify repository authority',() => authorized(c,undefined,merged))
+    if (pin.policy.issueOwnership && !merged) {
+      try { await safeRead('Verify issue ownership',() => verifyDesignation(repository,t.number,t,pin)) }
+      catch (error) {
+        if (error instanceof RetryableRead) throw error
+        throw new ClaimRenewalHeld('Claim renewal held for issue #' + t.number + '. ' + String(error) +
+          '. Restore the issue designation and assignment, or stop the prior execution and reconcile its claim for handoff.')
+      }
+    }
+    return gh.renew(claim,ttl,pr,sample)
+  }
   async function heartbeat(c: PipelineConfig, t: PipelineTask) {
     const ctx = await context(c)
     const id = c.id + '-' + t.number
@@ -133,9 +156,8 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
       if (!matchesTask(claim,t,ctx)) throw new Error('Local task claim identity changed')
       claim = await safeRead('Verify claim',() => gh.verify(claim!))
       if (claim.maxConcurrency !== undefined || Date.now() + ttl / 2 >= claim.expiresAt || (t.pr && claim.pr !== t.pr)) {
-        await safeRead('Verify repository authority',() => authorized(c))
         const sample = stageSample(c,t)
-        const renewed = await gh.renew(claim,ttl,t.pr,sample)
+        const renewed = await renew(c,t,ctx,claim,t.pr,sample)
         await set(key,renewed)
         await set('progress.'+t.number,{execution:id,generation:claim.generation,time:Date.now(),sent:JSON.stringify(sample)})
       }
@@ -145,6 +167,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
     const snapshot = await safeRead('Read claim',() => gh.claimSnapshot(t.number))
     const remote = snapshot.claim
     if (remote?.execution === id && remote.installation === ctx.installation && remote.developer === ctx.viewer && remote.branch === t.branch) {
+      if (ctx.policy.issueOwnership) await safeRead('Verify ready designation',() => verifyDesignation(repository,t.number,t,ctx))
       claim = await safeRead('Reconcile own claim',() => gh.verify(remote))
       await set(key,claim)
       await set(mark,false)
@@ -163,12 +186,15 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
         () => gh.findPr(remote.branch,ctx.base)))
       if (result) return result
     }
-    await safeRead('Verify ready designation',() => verifyDesignation(repository,t.number,t,ctx.policy.readyLabel))
+    await safeRead('Verify ready designation',() => verifyDesignation(repository,t.number,t,ctx))
     try {
-      claim = await gh.acquire(t.number,{ execution:id, installation:ctx.installation, developer:ctx.viewer, branch:t.branch! },ttl,undefined,attempt => set(mark,attempt))
+      if (t.branch !== issueBranch(c,t)) throw new Error('Issue branch differs from the configured naming convention')
+      const scope = ctx.policy.requireDisjointPaths ? {allowedPaths:metadata(t.body ?? '').allowedPaths} : undefined
+      claim = await gh.acquire(t.number,{ execution:id, installation:ctx.installation, developer:ctx.viewer, branch:t.branch! },
+        ttl,undefined,attempt => set(mark,attempt),scope)
     } catch (error) {
       const msg = error instanceof Error ? error.message : ''
-      if (msg === 'Waiting for older client claim policy' || msg === 'Coordination head changed before acquisition' || msg === 'Claim held or recovery requires confirmed prior execution shutdown') {
+      if (error instanceof ScopeContention || msg === 'Waiting for older client claim policy' || msg === 'Coordination head changed before acquisition' || msg === 'Claim held or recovery requires confirmed prior execution shutdown') {
         await set(mark,false)
         throw new RetryableRead('Acquire issue #' + t.number,msg,true)
       }
@@ -197,13 +223,16 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
       const failures = prior?.generation===claim.generation && prior.execution===claim.execution ? prior.failures ?? 0 : 0
       const attempt = {execution:claim.execution,generation:claim.generation,time:now}
       // Store the attempt first so an ambiguous write also observes the reporting cooldown.
-      await set(stageKey,{...attempt,failures:Math.min(5,failures+1)})
+      const pending = {...attempt,failures:Math.min(5,failures+1)}
+      await set(stageKey,pending)
       try {
-        await authorized(run.config)
-        const renewed = await gh.renew(claim,ttl,task.pr,sample)
+        const renewed = await renew(run.config,task,ctx,claim,task.pr,sample)
         await set(key,renewed)
         await set(stageKey,{...attempt,sent:JSON.stringify(sample)})
-      } catch { orca.log('Task stage report deferred for issue #'+task.number) }
+      } catch (error) {
+        if (error instanceof ClaimRenewalHeld) await set(stageKey,{...pending,hold:error.message})
+        orca.log(error instanceof ClaimRenewalHeld ? error.message : 'Task stage report deferred for issue #'+task.number)
+      }
     }
   }
   async function cleanupClaim(c:PipelineConfig,t:PipelineTask) {
@@ -262,22 +291,23 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
     },
     async create(c,t) {
       const ctx = await authorized(c)
-      await verifyDesignation(repository,t.number,t,ctx.policy.readyLabel)
+      await verifyDesignation(repository,t.number,t,ctx)
       await owned(t,ctx)
       return execution.create(c,t)
     },
     async launch(c,t,role,checkpoint) {
       const ctx = await authorized(c)
-      await verifyDesignation(repository,t.number,t,ctx.policy.readyLabel)
+      await verifyDesignation(repository,t.number,t,ctx)
       await owned(t,ctx)
       return execution.launch(c,t,role,checkpoint)
     },
     async publish(c,t) {
       return execution.publish!(c,t,async () => {
         const ctx = await authorized(c)
-        await verifyDesignation(repository,t.number,t,ctx.policy.readyLabel)
+        await verifyDesignation(repository,t.number,t,ctx)
         const claim = await owned(t,ctx)
-        await checkPublication(claim,t.baseSha ?? '',t.pr ? t.head : undefined,t.authoredHead ?? '',() => gh.verify(claim),runGh)
+        await checkPublication(claim,t.baseSha ?? '',t.pr ? t.head : undefined,t.authoredHead ?? '',() => gh.verify(claim),runGh,
+          {id:ctx.runId,title:t.title,branchPrefix:ctx.policy.branchPrefix})
       })
     },
     cleanup
@@ -287,10 +317,8 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
     async pull(c,t) {
       const ctx = await authorized(c)
       const claim = await owned(t,ctx)
-      await verifyDesignation(repository,t.number,t,ctx.policy.readyLabel)
-      const remote = await githubRead<{object:{sha:string}}>(repository,'git/ref/heads/' + claim.branch)
-      const head = remote.object.sha
-      if (!/^[a-f0-9]{40}$/.test(head) || head !== t.authoredHead) throw new Error('Published branch differs from the authored commit')
+      await verifyDesignation(repository,t.number,t,ctx)
+      const head = await readPublishedHead(claim,t.authoredHead)
       const pr = await gh.createPr(claim,ctx.base,t.title,[
         'Closes #' + t.number, 'Execution: ' + claim.execution, 'Commit: ' + head,
         '## Requirements and acceptance criteria',(t.body ?? '').split(/\r?\n/).map(line => '    ' + line).join('\n'),
@@ -300,7 +328,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
         '## Limitations, security and migrations','Independent review pending.'
       ].join('\n\n'))
       if (pr.state !== 'OPEN' || pr.headRefOid !== head) throw new Error('PR no longer matches the published head')
-      await set('claim.' + t.number, await gh.renew(claim,ttl,pr.number))
+      await set('claim.' + t.number, await renew(c,t,ctx,claim,pr.number))
       return {number:pr.number,url:pr.url,head}
     },
     async inspect(c,t) {
@@ -316,7 +344,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
       const failed = failedChecks.length > 0
       const passed = checksPassed(pr,ctx.policy.requiredChecks)
       if (passed && !failed && pr.state==='OPEN' && pr.isDraft && t.approvedHead===pr.headRefOid) {
-        await verifyDesignation(repository,t.number,t,(await authorized(c)).policy.readyLabel)
+        await verifyDesignation(repository,t.number,t,await authorized(c))
         await gh.readyForReview(claim,ctx.base,pr.headRefOid,ctx.policy.requiredChecks)
       }
       await set('ci.' + t.number,{head:pr.headRefOid,detail})
@@ -334,7 +362,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
         await gh.verify(claim)
         const linked = await gh.findPr(claim.branch,ctx.base)
         if (claim.pr!==pr || linked?.number!==pr || linked.headRefOid!==head) throw new Error('Claimed PR or approved head changed')
-        await verifyDesignation(repository,t.number,t,ctx.policy.readyLabel)
+        await verifyDesignation(repository,t.number,t,ctx)
       }
       checkpoint()
       return mergeEligible(repository,pr,head,verify,{
@@ -369,7 +397,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
       await gh.initializeCoordination()
       await set('context',{runId:id,installation,...live,supervised:options.supervised === true && !!policy.guardedQueue,policy})
       const run: PipelineRun = {config:{id,repository,projectId,base,sensitivePaths:policy.sensitivePaths,agent:policy.agent,
-        roleAgents:policy.roleAgents,
+        roleAgents:policy.roleAgents,branchPrefix:policy.branchPrefix,
         maxRemediations:policy.maxRemediations,assisted:options.autonomous!==true},
         status:'running',tasks:previous?.tasks ?? []}
       await set('run',run)
@@ -384,6 +412,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
       if (run && task.pending === 'review' && action === 'retry') {
         const pin = await authorized(run.config)
         await owned(task,pin)
+        if (pin.policy.issueOwnership) await verifyDesignation(repository,task.number,task,pin)
         await execution.recoverReview!(run.config,task)
         delete task.pending
         delete task.reason
@@ -413,6 +442,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
       if (action === 'approve') {
         const pin = await authorized(run!.config)
         const claim = await owned(task,pin)
+        if (pin.policy.issueOwnership) await verifyDesignation(repository,task.number,task,pin)
         verifyApprovalTarget(task,claim,expectedHead,await gh.findPr(claim.branch,pin.base))
         await controller.action(number,'approve')
       } else if (action === 'queue') await controller.action(number,'resume')
@@ -461,9 +491,19 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
         if (!clock || Date.now() >= clock.next) {
           let failed = true
           try {
-            const current = (await authorized(run.config)).policy
+            const pin = await authorized(run.config)
+            const current = pin.policy
             const candidates = await gh.readyIssues(current.readyLabel)
-            failed = await ingest(run,candidates,t => verifyDesignation(repository,t.number,t,current.readyLabel),async n => {
+            failed = await ingest(run,candidates,async t => {
+              await verifyDesignation(repository,t.number,t,pin)
+              if (current.requireDisjointPaths) {
+                try { requireClaimPaths(metadata(t.body).allowedPaths) }
+                catch (error) {
+                  orca.log('Issue #' + t.number + ' needs corrected metadata and a renewed ready designation. ' + String(error))
+                  throw error
+                }
+              }
+            },async n => {
               const i = await githubRead<{state:string;state_reason:string;pull_request?:unknown}>(repository,'issues/' + n)
               return !i.pull_request && i.state === 'closed' && i.state_reason === 'completed'
             })
@@ -484,8 +524,13 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
           const recovery = publicationRecovery(t.authoredHead!,t.pr,match.split(/\s+/)[0],pr,t.pr ? t.head : t.baseSha)
           if (recovery === 'hold') continue
           if (pr && recovery === 'adopt') {
-            await authorized(run.config)
-            await set('claim.' + t.number,await gh.renew(claim,ttl,pr.number))
+            try { await set('claim.' + t.number,await renew(run.config,t,ctx,claim,pr.number)) }
+            catch (error) {
+              if (!(error instanceof ClaimRenewalHeld)) throw error
+              t.reason = error.message
+              await set('run',run)
+              continue
+            }
             Object.assign(t,{pr:pr.number,url:pr.url,head:pr.headRefOid,phase:'review'})
             delete t.pending
             delete t.reason
@@ -496,7 +541,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
             continue
           }
           if (await get<boolean>(marker)) continue
-          try { await verifyDesignation(repository,t.number,t,ctx.policy.readyLabel) } catch { continue }
+          try { await verifyDesignation(repository,t.number,t,await authorized(run.config)) } catch { continue }
           await set(marker,true)
           t.phase = 'pull'
           delete t.pending
@@ -507,10 +552,11 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
         }
         for (const t of run.tasks.filter(t => t.pending === 'queued' && !t.workspace)) {
           const ctx = await context(run.config)
-          const claim = await owned(t,ctx)
+          await owned(t,ctx)
+          const name = worktreeName(ctx.runId,t.number)
           const {workspaces,truncated} = await orca.host.call('workspace.list',{})
           const candidates = workspaces.filter(w => w.projectId === projectId && w.kind === 'worktree' &&
-            w.hostId === 'local' && w.branch?.split('/').pop() === claim.branch)
+            w.hostId === 'local' && w.branch?.split('/').pop() === name)
           if (truncated || candidates.length !== 1) continue
           const ws = candidates[0]
           const localBranch = await command('git',['branch','--show-current'],ws.path)
@@ -518,6 +564,9 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
               await command('git',['rev-parse','HEAD'],ws.path) !== ctx.sha ||
               await command('git',['status','--porcelain'],ws.path) ||
               (await orca.host.call('agents.list',{workspaceId:ws.id})).agents.length) continue
+          if (ctx.policy.issueOwnership) {
+            try { await verifyDesignation(repository,t.number,t,await authorized(run.config)) } catch { continue }
+          }
           Object.assign(t,{workspace:ws.id,localBranch,baseSha:ctx.sha,phase:'implement'})
           delete t.pending
           delete t.reason
@@ -548,13 +597,18 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
       if (run && (run.config.projectId !== projectId || run.config.repository !== repository)) throw new Error('Run identity changed')
       const ctx = await get<Context>('context')
       return Promise.all((run?.tasks ?? []).map(async t => {
-        const ci = t.pr ? await get<{head:string;detail:string}>('ci.' + t.number) : null
+        const [ci,progress] = await Promise.all([
+          t.pr ? get<{head:string;detail:string}>('ci.' + t.number) : null,
+          ctx?.policy.issueOwnership && !['complete','cancelled'].includes(t.phase)
+            ? get<StageAttempt & {hold?:string}>('progress.' + t.number) : null
+        ])
+        const hold = progress?.execution === run!.config.id+'-'+t.number ? progress.hold : undefined
         const effort = run?.status==='running' ? taskEffort(t) : undefined
         return {id:String(t.number),issue:'#' + t.number,title:t.title,stage:stages[t.phase],
         ...(effort ? {effort} : {}),
         ...(['working','reviewing'].includes(t.phase) && t.assignment ? {role:t.assignment.role} : {}),
         state:t.paused ? 'Paused / ' + workflowState(t) : workflowState(t),agent:provider(run!.config,t,['review','reviewing'].includes(t.phase) ? 'review' : t.attempts ? 'remediation' : 'implementation'),...(t.workspace ? {workspace:t.workspace} : {}),...(t.pr && t.url ? {pr:t.url} : {}),dependencies:t.dependsOn.map(n => '#' + n),
-        validation:[t.reason,ci && ci.head === t.head ? ci.detail : null,t.approvedHead ? 'Review recorded for ' + t.approvedHead : null].filter(Boolean).join(' | ') || 'Awaiting evidence',
+        validation:[t.reason,hold && !t.reason?.includes(hold) ? hold : null,ci && ci.head === t.head ? ci.detail : null,t.approvedHead ? 'Review recorded for ' + t.approvedHead : null].filter(Boolean).join(' | ') || 'Awaiting evidence',
         retries:t.attempts,activity:t.activity,actions:actions(t,ctx?.supervised),...(t.head ? {head:t.head} : {})}
       }))
     }

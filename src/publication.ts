@@ -1,4 +1,6 @@
 import type { Claim, GhRunner } from './github'
+import { issueBranch, type PipelineConfig } from './pipeline'
+import { githubRead } from './policy'
 
 const refQuery = 'query($owner:String!,$name:String!,$ref:String!){repository(owner:$owner,name:$name){defaultBranchRef{name} ref(qualifiedName:$ref){target{oid}}}}'
 type Ref = { data: { repository: { defaultBranchRef: {name:string}; ref: {target:{oid:string}} | null } }; errors?: unknown }
@@ -6,11 +8,13 @@ type Ref = { data: { repository: { defaultBranchRef: {name:string}; ref: {target
 /** Establish a branch at the verified base before asking whether this exact ref is protected. */
 export async function checkPublication(
   claim: Claim, base: string, previous: string | undefined, head: string,
-  verify: () => Promise<unknown>, run: GhRunner
+  verify: () => Promise<unknown>, run: GhRunner, naming?:Pick<PipelineConfig,'id'|'branchPrefix'> & {title:string}
 ) {
   const sha = /^[0-9a-f]{40}$/
+  const legacy = /^autopilot-[0-9]+-[a-f0-9-]+$/.test(claim.branch)
   if (!sha.test(base) || !sha.test(head) || (previous !== undefined && !sha.test(previous)) ||
-      !/^autopilot-[0-9]+-[a-f0-9-]+$/.test(claim.branch)) throw new Error('Invalid publication target')
+      (!legacy && naming?.branchPrefix !== 'story/') || (naming && (claim.execution !== naming.id + '-' + claim.issue ||
+        claim.branch !== issueBranch(naming,{number:claim.issue,title:naming.title})))) throw new Error('Invalid publication target')
   const [owner,name] = claim.repository.split('/')
   const ref = 'refs/heads/' + claim.branch
   const api = ['api','--hostname','github.com']
@@ -32,4 +36,13 @@ export async function checkPublication(
     throw new Error('Target branch is protected, changed, or cannot be verified')
   }
   await verify()
+}
+
+export async function readPublishedHead(claim:Claim, expected:string | undefined, read = githubRead) {
+  const remote = await read<{ref:string;object:{type:string;sha:string}}>(claim.repository,
+    'git/ref/heads/' + claim.branch.split('/').map(encodeURIComponent).join('/'))
+  if (remote?.ref !== 'refs/heads/' + claim.branch || remote.object?.type !== 'commit' ||
+      !/^[a-f0-9]{40}$/.test(remote.object.sha) || remote.object.sha !== expected)
+    throw new Error('Published branch differs from the authored commit')
+  return remote.object.sha
 }

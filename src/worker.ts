@@ -3,13 +3,15 @@ import { readTeamProgress } from './team-progress'
 import { observedTasks, readOverview, teamSources, type TeamProgress } from './overview'
 import { inspectStudio } from './studio'
 import { readProjectInventory, type ProjectInventory } from './project-inventory'
+import { readRepositoryActivity, type RepositoryActivity } from './repository-activity'
 import { presenceInterval, syncPresence } from './presence'
 import { createHash, randomUUID } from 'node:crypto'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import type { AutomationMode, NewIssue, TaskRepository, DashboardAction, DashboardSnapshot, DashboardTask, Station } from './protocol'
 import { GitHub } from './github'
 import { availableAgents, boundDashboard, memory, readLedger } from './worker-observability'
-import type { RoleAgents } from './metadata'
+import { metadata, requireClaimPaths, type RoleAgents } from './metadata'
+import type { IssueOwnership } from './issue-ownership'
 import type { PipelineRun } from './pipeline'
 import { engineFor } from './engine'
 import { prepareDesignation, designate } from './designate'
@@ -72,11 +74,12 @@ async function projects(orca: OrcaWorkerApi) {
 }
 
 type Adapters = {
+  repositoryActivity?: (repo:string)=>Promise<RepositoryActivity>
   sharedProgress?: (repo:string) => Promise<TeamProgress>
   presence?: (nodeId: string, own?: Station) => Promise<Station[]>
   origin(path: string): Promise<string>
   github(repo: string): Pick<GitHub, 'inspect' | 'readyIssues'>
-  policy(repo: string, base: string): Promise<{ readyLabel: string; guardedQueue: boolean; requiredChecks: string[]; preferredAgent: string; roleAgents?: RoleAgents }>
+  policy(repo: string, base: string): Promise<{ readyLabel: string; issueOwnership?: IssueOwnership; requireDisjointPaths?:boolean; guardedQueue: boolean; requiredChecks: string[]; preferredAgent: string; roleAgents?: RoleAgents }>
   ledger: (repo: string) => ReturnType<typeof readLedger>
   cliAgents: typeof availableAgents
   identity(repo: string): Promise<string>
@@ -104,6 +107,7 @@ function reportInspection(view: DashboardSnapshot, info: Awaited<ReturnType<GitH
   return write && active && hasLabel
 }
 const defaults: Adapters = {
+  repositoryActivity: repo => readRepositoryActivity(repo),
   sharedProgress: repo => readTeamProgress(repo,args=>command('gh',args)),
   presence: (id,own) => syncPresence(args=>command('gh',args),id,own),
   async origin(path: string) {
@@ -113,7 +117,8 @@ const defaults: Adapters = {
   async policy(repo, base) {
     const head = await githubRead<{ sha: string }>(repo, 'commits/' + encodeURIComponent(base))
     const policy = await readConfig(repo, head.sha)
-    return { readyLabel: policy.readyLabel, guardedQueue: Boolean(policy.guardedQueue), requiredChecks: policy.requiredChecks, preferredAgent: policy.agent, roleAgents: policy.roleAgents }
+    return { readyLabel: policy.readyLabel, issueOwnership:policy.issueOwnership, requireDisjointPaths:policy.requireDisjointPaths,
+      guardedQueue: Boolean(policy.guardedQueue), requiredChecks: policy.requiredChecks, preferredAgent: policy.agent, roleAgents: policy.roleAgents }
   },
   async identity(repo) {
     const data = JSON.parse(await command('gh', ['api', '--hostname', 'github.com', 'repos/' + repo]))
@@ -180,15 +185,16 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
   }
 
   const jitter = (ms: number) => Math.round(ms * (0.85 + Math.random() * 0.3))
-  async function readyTasks(repo: string, readyLabel: string) {
+  async function readyTasks(repo: string, policy:{readyLabel:string;issueOwnership?:IssueOwnership;requireDisjointPaths?:boolean}, viewer:string) {
     const gh = adapters.github(repo)
     const tasks: DashboardTask[] = []
-    for (const issue of await gh.readyIssues(readyLabel)) {
+    for (const issue of await gh.readyIssues(policy.readyLabel)) {
       const task: DashboardTask = { id: String(issue.number), issue: '#' + issue.number, title: issue.title,
         stage: 'queue', state: 'Ready', validation: 'Maintainer designation verified', retries: 0,
         dependencies: [], activity: [], actions: [] }
       try {
-        await adapters.verify(repo, issue.number, { title: issue.title, body: issue.body ?? '' }, readyLabel)
+        await adapters.verify(repo, issue.number, { title: issue.title, body: issue.body ?? '' }, {policy,viewer})
+        if (policy.requireDisjointPaths) requireClaimPaths(metadata(issue.body ?? '').allowedPaths)
         task.dependencies = dependencies(issue.body ?? '').map(n => '#' + n)
       } catch (error) {
         task.stage = 'blocked'
@@ -204,9 +210,10 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     const gh = adapters.github(repo)
     const info = await gh.inspect()
     if (info.repo.nameWithOwner.toLowerCase() !== repo || !info.viewer) throw new Error('GitHub identity could not be verified against origin.')
-    const { readyLabel, guardedQueue, requiredChecks, preferredAgent, roleAgents } = await adapters.policy(repo, info.repo.defaultBranchRef?.name || 'HEAD')
+    const policy = await adapters.policy(repo, info.repo.defaultBranchRef?.name || 'HEAD')
+    const { readyLabel, guardedQueue, requiredChecks, preferredAgent, roleAgents } = policy
     const [tasks,team,cliAgents,nodeId] = await Promise.all([
-      onboarded ? readyTasks(repo,readyLabel).catch(()=>undefined) : [],
+      onboarded ? readyTasks(repo,policy,info.viewer).catch(()=>undefined) : [],
       onboarded ? teamSources(repo,{claims:adapters.ledger,progress:adapters.sharedProgress}) : undefined,
       adapters.cliAgents().catch(() => undefined), adapters.identity(repo)
     ])
@@ -225,10 +232,19 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     const view: DashboardSnapshot = {
       revision: lastRevision, repositories: [], repositoryId: s.project || null, onboarded: false,
       mode: s.mode, settingsEditable: false, status: s.status, readiness: [], permissions: [], controls: [], modes: [],
-      tasks: [], activity: [], audit: s.audit
+      tasks: [], activity: [], audit: []
     }
     view.canOpenWorkspace = orca.grantedCapabilities.includes('workspace:write')
     const check = (label: string, ready: boolean, detail: string) => view.readiness.push({ label, ready, detail })
+    let originAtStart: string | undefined
+    async function finish(complete=false, repository?:string): Promise<DashboardSnapshot> {
+      if (originAtStart && await selected(s).catch(()=>undefined) !== originAtStart) {
+        return {revision:view.revision,repositoryId:view.repositoryId,repositories:view.repositories,
+          status:view.status,mode:view.mode,onboarded:false,settingsEditable:false,modes:[],controls:[],
+          tasks:[],activity:[],audit:[],permissions:[],readiness:[{label:'Discovery',ready:false,detail:'Project origin changed. Refresh to reconnect.'}]}
+      }
+      return boundDashboard(view,complete,repository)
+    }
     let completeTaskSources = false
     try {
       const available = await projects(orca)
@@ -239,8 +255,10 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         return boundDashboard(view)
       }
       const repo = await adapters.origin(project.path)
+      originAtStart = repo
       check('GitHub origin', true, repo)
       view.onboarded = s.consent === repo
+      if (view.onboarded) view.audit = s.audit
       if (view.onboarded && repo.length<=160) view.observedRepository = repo
       if (view.onboarded && ['Running','Paused','Blocked'].includes(s.status)) view.controls.push('emergencyStop')
       if (view.onboarded && s.status === 'Running') view.controls.push('pause')
@@ -302,7 +320,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       if (entry.error) check('Discovery', false, entry.error + ' · Next retry after ' + new Date(entry.retryAt).toLocaleTimeString())
       if (entry.pending) check('GitHub discovery', true, 'Checking repository in the background.')
       if (entry.checkedAt) check('Last GitHub scan', true, new Date(entry.checkedAt).toLocaleString())
-      if (!result) return boundDashboard(view,false,s.consent)
+      if (!result) return finish(false,s.consent)
       if (view.resources) {
         view.resources.cliAgents = result.cliAgents
         view.resources.preferredAgent = result.preferredAgent
@@ -347,7 +365,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       if (!view.onboarded) {
         check('Read-only onboarding', true, 'Finish setup authorizes discovery of ready issues for this repository.')
         if (!entry.error && !entry.pending && !['Running','Paused','Blocked'].includes(s.status)) view.controls.push('finishOnboarding')
-        return boundDashboard(view)
+        return finish()
       }
       view.tasks = observedTasks(tracked,result.tasks ?? [],result.progress?.tasks ?? [],result.ledger?.claims ?? [],view.localInstallation)
         .map(t => ({...t,id:taskKey(s.project,repo,t.id)}))
@@ -360,7 +378,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       if (journal && result.tasks && launchReady && (s.mode !== 'automatic' || eligible) && !entry.error && !entry.pending && writable && consented && !['Running','Blocked'].includes(s.status)) view.controls.push('start')
 
     } catch (error) { check('Discovery', false, message(error)) }
-    return boundDashboard(view,completeTaskSources,s.consent)
+    return finish(completeTaskSources,s.consent)
   }
 
   async function action(input: DashboardAction, requestedScope?:string) {
@@ -537,6 +555,34 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     if (!workspaces.some(w => w.id === task.workspace && w.projectId === state.project)) throw new Error('Task workspace no longer belongs to this project.')
     return orca.host.call('workspace.open', { workspaceId: task.workspace })
   }))
+  // The sidebar and the cross-repository overview often ask for the same observation together.
+  const activityReads = new Map<string,{until:number; result:Promise<RepositoryActivity>}>()
+  function repositoryActivity(repo:string) {
+    const now = Date.now()
+    const existing = activityReads.get(repo)
+    if (existing && existing.until > now) return existing.result
+    for (const [key,entry] of activityReads) if (entry.until <= now) activityReads.delete(key)
+    if (!adapters.repositoryActivity) throw new Error('Repository activity is unavailable.')
+    const entry = {until:Infinity,result:adapters.repositoryActivity(repo).then(activity=>{
+      if (activity.repository.toLowerCase() !== repo) throw new Error('GitHub returned a different repository.')
+      return activity
+    })}
+    activityReads.set(repo, entry)
+    entry.result.then(()=>{ entry.until = Date.now()+30_000 },()=>{ entry.until = Date.now()+15_000 })
+    return entry.result
+  }
+
+  orca.panels.handle('dashboard.repositoryActivity', async ({projectId}) => {
+    const lookup = async () => {
+      const project = (await projects(orca)).find(item=>item.id===projectId)
+      if (!project) throw new Error('Repository activity requires a visible local Git project.')
+      return adapters.origin(project.path)
+    }
+    const repo = await lookup()
+    const activity = await repositoryActivity(repo)
+    if (await lookup() !== repo) throw new Error('Project origin changed. Refresh to read its current activity.')
+    return activity
+  })
   let overviewRead: ReturnType<typeof readOverview> | undefined
   orca.panels.handle('dashboard.overview', () => {
     overviewRead ??= (async () => {
@@ -544,6 +590,8 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       const state = decode(await orca.storage.get(KEY))
       const directory = await orca.host.call('project.list')
       return readOverview([state,...state.others], directory, {
+        currentDirectory: ()=>orca.host.call('project.list'),
+        activity: adapters.repositoryActivity ? repositoryActivity : undefined,
         origin: adapters.origin,
         progress: adapters.sharedProgress,
         async installation(project,repo) {
@@ -556,7 +604,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
           const info = await adapters.github(repo).inspect()
           if (info.repo.nameWithOwner.toLowerCase() !== repo || !info.repo.defaultBranchRef) throw new Error('Repository changed')
           const policy = await adapters.policy(repo,info.repo.defaultBranchRef.name)
-          return {tasks:await readyTasks(repo,policy.readyLabel),base:info.repo.defaultBranchRef.name,
+          return {tasks:await readyTasks(repo,policy,info.viewer),base:info.repo.defaultBranchRef.name,
             branchProtection:info.protection.available ? info.protection.value ? 'enabled' : 'disabled' : 'unknown'}
         },
         claims: adapters.ledger,

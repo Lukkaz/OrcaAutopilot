@@ -2,11 +2,13 @@ import { parseSharedStage, type StageSample } from './shared-stage.ts'
 import { createHash } from 'node:crypto'
 import { Buffer } from 'node:buffer'
 import type { MergeIntent } from './merge'
+import { requireClaimPaths, validClaimPaths } from './metadata.ts'
 import { parseWorkflowLabels, type WorkflowLabels } from './labels.ts'
 export type GhRunner = (args: string[]) => Promise<string>
 export const coordinationBranch = 'autopilot/coordination'
 
 export interface AcquisitionAttempt { head:string; generation:number }
+export class ScopeContention extends Error {}
 export function acquisitionExcluded(attempt:AcquisitionAttempt, head:string, claim:Claim|null, execution:string) {
   // A different head closes the original CAS. The next generation can only have one winner.
   return head !== attempt.head && (!claim || claim.generation < attempt.generation ||
@@ -28,6 +30,7 @@ export interface Claim extends ClaimOwner {
   expiresAt: number
   state: 'active' | 'released'
   maxConcurrency?: number
+  allowedPaths?: string[]
   pr?: number
 }
 export interface ReadyIssue {
@@ -65,7 +68,7 @@ async function observe<T>(read: Promise<T>): Promise<Observation<T>> {
   catch (error) { return { available: false, reason: String(error).slice(0, 500) } }
 }
 const oidPattern = /^[a-f0-9]{40}$/
-const claimFields = new Set(['installation','developer','execution','branch','repository','issue','generation','claimedAt','heartbeatAt','expiresAt','state','pr','maxConcurrency'])
+const claimFields = new Set(['installation','developer','execution','branch','repository','issue','generation','claimedAt','heartbeatAt','expiresAt','state','pr','maxConcurrency','allowedPaths'])
 const pullFields = 'number,url,headRefOid,state,isDraft'
 export function checksPassed(pr: PullChecks, required: string[]) {
   return required.length>0 && required.every(name=>pr.statusCheckRollup.some(x=>(x.name ?? x.context)===name)) &&
@@ -89,6 +92,7 @@ function parseClaim(blob: {isTruncated?: boolean; text?: string}, repository: st
   if (!c || Object.keys(c).some(key=>!claimFields.has(key)) || !validOwner(c) || c.repository!==repository.toLowerCase() || c.issue!==issue || !integer(c.generation) ||
     !integer(c.claimedAt) || !integer(c.heartbeatAt) || !integer(c.expiresAt) || c.heartbeatAt<c.claimedAt || c.expiresAt<=c.heartbeatAt ||
     (c.maxConcurrency!==undefined && (!integer(c.maxConcurrency) || c.maxConcurrency>30)) ||
+    (c.allowedPaths!==undefined && !validClaimPaths(c.allowedPaths)) ||
     (c.pr!==undefined && !integer(c.pr)) || !['active','released'].includes(c.state)) throw new Error('Invalid stored claim')
   return c
 }
@@ -240,7 +244,7 @@ export class GitHub {
     const result = JSON.parse(await this.graphql(lookupTree,{owner,name,expr:head+':claims'}))
     const repo=result.data?.repository
     if (result.errors || !repo || !('object' in repo)) throw new Error('Incomplete claim directory lookup')
-    const active=new Set<number>()
+    const active=new Map<number, Claim>()
     let legacyLimit: number | undefined
     if (repo.object===null) return {active,legacyLimit}
     if (repo.object.__typename!=='Tree' || !oidPattern.test(repo.object.oid)) throw new Error('Invalid claim directory')
@@ -266,7 +270,7 @@ export class GitHub {
         if (blob?.oid!==entry.sha || blob.byteSize!==entry.size) throw new Error('Incomplete claim blob')
         const claim=parseClaim(blob,this.repository,entry.issue)
         if (claim.state==='active') {
-          active.add(entry.issue)
+          active.set(entry.issue,claim)
           if (claim.maxConcurrency !== undefined) legacyLimit=Math.min(legacyLimit ?? claim.maxConcurrency,claim.maxConcurrency)
         }
       }
@@ -274,8 +278,9 @@ export class GitHub {
     return {active,legacyLimit}
   }
   async acquire(issue: number, owner: ClaimOwner, ttlMs: number, recovered?: Claim,
-    beforeCommit?:(attempt:AcquisitionAttempt)=>Promise<void>) {
+    beforeCommit?:(attempt:AcquisitionAttempt)=>Promise<void>, scope?: {allowedPaths?:string[]}) {
     if (!validOwner(owner)) throw new Error('Invalid claim identity')
+    const paths = scope && requireClaimPaths(scope.allowedPaths)
     const {claim, oid, now} = await this.claimSnapshot(issue)
     if (claim && (claim.execution === owner.execution || claim.branch === owner.branch)) throw new Error('Use a new execution and branch for each acquisition')
     if (claim?.state === 'active' && (claim.expiresAt > now || !recovered || !sameOwner(claim,recovered) || claim.expiresAt !== recovered.expiresAt))
@@ -283,10 +288,26 @@ export class GitHub {
     const {active,legacyLimit}=await this.activeIssues(oid)
     if (active.has(issue)!==(claim?.state==='active')) throw new Error('Inconsistent claim snapshot')
     if (!active.has(issue) && legacyLimit !== undefined && active.size>=legacyLimit) throw new Error('Waiting for older client claim policy')
+    const requested = paths?.map(path => path.toLowerCase())
+    for (const peer of active.values()) {
+      // Expiry alone does not establish that the peer stopped. Same-issue recovery was fenced above.
+      if (peer.issue === issue || (!requested && !peer.allowedPaths)) continue
+      if (!requested || !peer.allowedPaths)
+        throw new ScopeContention('Waiting for release of issue #' + peer.issue + ' because one claim has no path scope')
+      for (const path of peer.allowedPaths) {
+        const held = path.toLowerCase()
+        if (requested.some(p => p === held || p.startsWith(held + '/') || held.startsWith(p + '/')))
+          throw new ScopeContention('Waiting for release of issue #' + peer.issue + ' with overlapping path ' + path)
+      }
+    }
     const generation = (claim?.generation ?? 0)+1
     const attempt = {head:oid,generation}
-    const proposed:Claim = {...owner,repository:this.repository.toLowerCase(),issue,generation,
-      claimedAt:now,heartbeatAt:now,expiresAt:this.expiry(now,ttlMs),state:'active'}
+    const {installation,developer,execution,branch} = owner
+    const proposed:Claim = {installation,developer,execution,branch,repository:this.repository.toLowerCase(),issue,generation,
+      ...(paths ? {allowedPaths:paths} : {}),claimedAt:now,heartbeatAt:now,expiresAt:this.expiry(now,ttlMs),state:'active'}
+    // Leave room for a later PR binding and reject locally before journaling a possible remote write.
+    if (paths && Buffer.byteLength(JSON.stringify({...proposed,pr:Number.MAX_SAFE_INTEGER})) > 16384)
+      throw new Error('Shorten Allowed paths to fit the 16 KiB claim and renew the ready designation')
     await beforeCommit?.(attempt)
     try {
       return await this.commit(proposed,oid)
