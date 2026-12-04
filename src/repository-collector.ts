@@ -6,6 +6,7 @@ import { basename, dirname, isAbsolute, join, normalize } from 'node:path'
 import { createInterface } from 'node:readline'
 import { command, requiredTool } from './policy'
 import { githubOrigin } from './project-origin'
+import type { RepositoryCollectionResult } from './protocol'
 
 export interface RepositoryCollectionInput {
   projectId:string
@@ -15,13 +16,6 @@ export interface RepositoryCollectionInput {
   viewerId:string
   enabledAt:number
   expectedCheckout?:string
-}
-export interface RepositoryCollectionResult {
-  scanned:number
-  remoteDeleted:number
-  localDeleted:number
-  retained:number
-  partial:boolean
 }
 
 type Git = (cwd:string, args:string[], stdin?:string, isolated?:boolean, confirm?:()=>Promise<boolean>)=>Promise<string>
