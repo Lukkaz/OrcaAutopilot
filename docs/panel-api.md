@@ -6,7 +6,7 @@ For an active task, the owner can commit a bounded stage report under `progress/
 
 The panel calls `dashboard.get` without an argument for read-only discovery. Every field in `DashboardSnapshot` in `src/protocol.ts` is required unless marked optional. Empty collections represent no observed entries. Record unavailable discovery and its cause in readiness.
 
-`dashboard.inventory` lists Orca project IDs and names across Git repositories, folders and hosts. It joins workspaces by project ID and counts native agents reported as working or waiting (including blocked). A missing count is null. The panel receives fresh results via `dashboard.inventoryChanged`.
+`dashboard.inventory` lists Orca project IDs and names across Git repositories, folders and hosts. It joins workspaces by project ID and counts native agents reported as working or waiting (including blocked). A missing count is null. Every 30 seconds the worker posts an empty `dashboard.inventoryWake` event. A mounted panel checks its native visibility atom before requesting inventory and refreshing due observations. Hidden panels can resume on the first tick after reveal, even after a long absence.
 
 On opening the panel and on `workspace.changed`, the picker uses `dashboard.workspaceProject` to resolve the focused workspace to its exact project ID. A standalone folder with no project opens **All**. A manual choice survives updates within the same active project. Returning from Orca Tasks can restore the previously expanded row. Following workspace focus preserves the running coordinator and its repository.
 

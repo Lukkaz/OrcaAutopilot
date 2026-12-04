@@ -1056,7 +1056,6 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     return links
   }
   let lastInventory:ProjectInventory|undefined
-  let inventoryRequested = false
   let readingInventory: Promise<ProjectInventory> | undefined
   function inventory() {
     readingInventory ??= readProjectInventory(orca,localName,adapters.readLinks ? cachedLinks : undefined)
@@ -1065,19 +1064,9 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
   }
   orca.panels.handle('dashboard.workspaceProject',({workspaceId})=>readWorkspaceProject(orca,workspaceId))
   orca.panels.handle('dashboard.inventory', () => {
-    inventoryRequested = true
     lastPanelRead=Date.now()
     return inventory()
   })
-  async function postInventory() {
-    if (!inventoryRequested || !panelWatching() || closed) return
-    let next: ProjectInventory
-    try { next = await inventory() }
-    catch {
-      next = {partial:true,directoryPartial:true,nativeSessions:[],nativeSessionsPartial:true,projects:[]}
-    }
-    if (!closed) orca.panels.post('dashboard.inventoryChanged',next)
-  }
   orca.panels.handle('dashboard.get', async input => {
     lastPanelRead=Date.now()
     return snapshot(await load(),true,input?.refresh===true)
@@ -1359,7 +1348,8 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     void collection?.poll(()=>closed || epoch!==cleanupEpoch)
       .catch(()=>orca.log('Branch cleanup will retry.'))
     void poll().catch(error => orca.log(message(error)))
-    void postInventory().catch(error => orca.log(message(error)))
+    // Only a visible panel answers. No workspace enumeration is needed to wake one.
+    if (!closed) orca.panels.post('dashboard.inventoryWake',null)
   }, 30_000)
   return { poll, async discoverySettled() { await cache?.pending; await Promise.all([...reports.values()].map(entry=>entry.pending)); await tail }, async close() { closed = true; clearInterval(timer); await collection?.close(); await Promise.all([...reports.values()].map(entry=>entry.pending)); await tail } }
 }

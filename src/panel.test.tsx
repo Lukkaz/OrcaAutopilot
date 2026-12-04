@@ -1,4 +1,5 @@
 import { assert, mockHost, mount, mountWorker, test } from 'orca/testing'
+import { mock } from 'node:test'
 import { register } from './worker'
 import type { DashboardAction, DashboardSnapshot, DashboardTask, OperatorIntent, OverviewProject, ProjectInventory, TaskRepository } from './protocol'
 import type { RepositoryActivity } from './repository-activity'
@@ -110,10 +111,10 @@ test('a hidden mount defers discovery and a quiet selected project waits five mi
       'dashboard.repositoryActivity':()=>{calls.work++;return activity}
     }})
     view=await mount(panel,{host,visible:false})
-    await view.post('dashboard.inventoryChanged',directory)
+    await view.post('dashboard.inventoryWake',null)
     assert.deepEqual(calls,{overview:0,work:0,get:0,back:0})
     await view.setVisible(true)
-    await view.post('dashboard.inventoryChanged',directory)
+    await view.post('dashboard.inventoryWake',null)
     assert.deepEqual(calls,{overview:1,work:1,get:1,back:1})
     now+=299_999
     await view.post('dashboard.inventoryChanged',directory)
@@ -224,6 +225,65 @@ test('scoped worker overview supplies peer stations while one full repository re
   } finally {await view?.unmount();await worker.deactivate()}
 })
 
+test('a visible panel resumes worker inventory and scoped observations after seven hidden minutes',async()=>{
+  const unexpected=():never=>{throw Error('Unexpected adapter call')}
+  const calls={inventory:0,overview:0,activity:0}
+  const host=mockHost({capabilities:['workspace:read','agent:read','storage:own'],results:{
+    'project.list':{truncated:false,projects:[{id:'one',name:'Example',kind:'git',hostId:'local',path:'selected'}]},
+    'workspace.list':{truncated:false,workspaces:[{id:'w',name:'work',path:'selected',kind:'worktree',branch:'release',
+      project:'Example',projectId:'one',hostId:'local'}]},
+    'agents.list':{agents:[]}
+  }})
+  const clock=mock.timers
+  clock.enable({apis:['Date','setInterval'],now:Date.now()})
+  let runtime!:ReturnType<typeof register>
+  const worker=await mountWorker({default(orca){runtime=register(orca,{
+    origin:async()=>'studio/tools',observationIdentity:async()=>({nodeId:'R',account:'V',visibility:'private',writable:true}),
+    repositoryActivity:async()=>{calls.activity++;return ordinary()},
+    github:unexpected,policy:unexpected,engine:unexpected,identity:unexpected,cliAgents:unexpected,ledger:unexpected,
+    prepare:unexpected,designate:unexpected,createIssue:unexpected,verify:unexpected
+  })},deactivate:()=>runtime.close()},{host})
+  let view:Awaited<ReturnType<typeof mount>>|undefined
+  let enter!:()=>void,release!:()=>void,holdInventory=false
+  const entered=new Promise<void>(r=>{enter=r}),pending=new Promise<void>(r=>{release=r})
+  try {
+    view=await mount(panel,{host:mockHost({requests:{
+      'dashboard.workspaceProject':()=>'one','dashboard.get':()=>fresh,
+      'dashboard.inventory':async()=>{
+        calls.inventory++
+        if (holdInventory) {enter();await pending}
+        return worker.request('dashboard.inventory')
+      },
+      'dashboard.overview':input=>{calls.overview++;assert.equal(input?.projectId,'one');return worker.request('dashboard.overview',input)},
+      'dashboard.repositoryActivity':input=>worker.request('dashboard.repositoryActivity',input)
+    }})})
+    async function beat() {
+      const start=worker.posts.length
+      clock.tick(30_000)
+      const wake=worker.posts.slice(start).find(p=>p.event==='dashboard.inventoryWake')
+      assert.ok(wake)
+      await view!.post('dashboard.inventoryWake',null)
+    }
+    assert.deepEqual(calls,{inventory:1,overview:1,activity:1})
+    const workspaceReads=()=>host.callsOf('agents.list').length
+    assert.equal(workspaceReads(),1)
+    await view.setVisible(false)
+    for(let i=0;i<14;i++) await beat()
+    assert.deepEqual(calls,{inventory:1,overview:1,activity:1})
+    assert.equal(workspaceReads(),1)
+    await view.setVisible(true)
+    holdInventory=true
+    const waking=beat()
+    await entered
+    const duplicate=view.post('dashboard.inventoryWake',null)
+    release()
+    await Promise.all([waking,duplicate])
+    assert.deepEqual(calls,{inventory:2,overview:2,activity:2})
+    assert.equal(workspaceReads(),2)
+    assert.ok(view.find({type:'ListItem',text:/Restore Windows cache/}))
+  } finally {release();await view?.unmount();await worker.deactivate();clock.reset()}
+})
+
 test('unmount fences an unfinished refresh before it can request a continuation',async()=>{
   const activity=ordinary()
   const issuePage={viewerId:'viewer',repositoryId:'origin',total:7,after:'five'}
@@ -245,6 +305,42 @@ test('unmount fences an unfinished refresh before it can request a continuation'
   release()
   await refreshing
   assert.equal(pages,1)
+})
+
+test('a late wake inventory resumes the current scope and cannot scan a project after unmount',async()=>{
+  const clock=Date.now
+  let now=clock()
+  Date.now=()=>now
+  let resolveInventory:(()=>void)|undefined
+  let hold=false,works=0
+  const scopes:unknown[]=[]
+  let view:Awaited<ReturnType<typeof mount>>|undefined
+  try {
+    view=await mount(panel,{host:mockHost({requests:{
+      'dashboard.workspaceProject':()=>local.id,'dashboard.get':()=>fresh,
+      'dashboard.inventory':async()=>{if (hold) await new Promise<void>(r=>{resolveInventory=r});return inventory},
+      'dashboard.overview':input=>{scopes.push(input);return {observedAt:now,partial:false,projects:[]}},
+      'dashboard.repositoryActivity':()=>{works++;return ordinary()}
+    }})})
+    hold=true
+    now+=420_000
+    const wake=view.post('dashboard.inventoryWake',null)
+    await new Promise(r=>setTimeout(r,0))
+    const switching=view.select(projectSelect,'all')
+    await new Promise(r=>setTimeout(r,0))
+    resolveInventory!()
+    await Promise.all([switching,wake])
+    assert.deepEqual(scopes,[{projectId:'one'},{}])
+    assert.equal(works,1)
+    now+=420_000
+    const closing=view.post('dashboard.inventoryWake',null)
+    await new Promise(r=>setTimeout(r,0))
+    await view.unmount()
+    view=undefined
+    resolveInventory!()
+    await closing
+    assert.deepEqual(scopes,[{projectId:'one'},{}])
+  } finally {resolveInventory?.();Date.now=clock;await view?.unmount()}
 })
 
 test('inventory heartbeats repaint goal minutes and checklist expiry without extending cached evidence',async()=>{
@@ -279,6 +375,39 @@ test('inventory heartbeats repaint goal minutes and checklist expiry without ext
     await tick(720_000,true)
     assert.equal(view.find({type:'Progress',label:/whole issue/}),null)
     await tick(721_000,false)
+  } finally {Date.now=clock;await view?.unmount()}
+})
+
+test('an exact PR head updates the calendar estimate and expires stage evidence when the goal issue is outside the first window',async()=>{
+  const clock=Date.now
+  const at=clock()
+  let now=at
+  Date.now=()=>now
+  let view:Awaited<ReturnType<typeof mount>>|undefined
+  try {
+    const activity=ordinary()
+    activity.issues=[]
+    Object.assign(activity.pulls[0],{headRefName:'release',headRepository:activity.repository,branchIssue:52,
+      goalForecast:{eta:at+90_000,percentComplete:38,samples:7}})
+    const directory:ProjectInventory={...inventory,nativeSessions:[{projectId:'one',workspaceId:'w',workspaceName:'Work',title:'Work',
+      terminalId:'t',local:true,branch:'release',state:'working',provider:'codex'}]}
+    let reads=0
+    view=await mount(panel,{host:mockHost({requests:{
+      'dashboard.get':()=>fresh,'dashboard.inventory':()=>directory,'dashboard.workspaceProject':()=>local.id,
+      'dashboard.repositoryActivity':()=>{reads++;return activity},'dashboard.overview':()=>({observedAt:now,partial:false,projects:[]})
+    }})})
+    assert.ok(view.find({text:'ETA 2 min left'}))
+    now+=30_000
+    await view.post('dashboard.inventoryChanged',directory)
+    assert.ok(view.find({text:'ETA 1 min left'}))
+    assert.equal(reads,1)
+    now=at+12*60_000-1
+    await view.post('dashboard.inventoryChanged',directory)
+    assert.ok(view.find({type:'Text',text:'PR #144'}))
+    now++
+    await view.post('dashboard.inventoryChanged',directory)
+    assert.equal(view.find({type:'Text',text:'PR #144'}),null)
+    assert.equal(reads,2)
   } finally {Date.now=clock;await view?.unmount()}
 })
 

@@ -13,7 +13,7 @@ import { projectActiveBranches, compactTeamRoster, resetBranchPage, type RosterS
 import { inspectTimelineAgent, resetTimelineActions, timelineList, timelineRows } from './all-timeline'
 import { contributors } from './contributors'
 import { collectRepositoryWork, linkedPulls, repositoryWork, resetRepositoryView, restoreRepositoryView, syncIssueSource, type RepositorySource, type RepositoryWork } from './repository-work'
-import { matchesTasksReturn } from './tasks-navigation'
+import { matchesTasksReturn, type TasksReturnResult } from './tasks-navigation'
 
 type RepositoryRead = {projectId:string; activity?:RepositoryActivity; failure?:string; loading:boolean}
 // Reads (including event handlers) always see the newest observation. An atom
@@ -48,7 +48,8 @@ function samePayload(previous:unknown, next:unknown):boolean {
 }
 function eligibleRepository(p:Project | undefined) { return !!p && p.local && !p.hidden && p.kind==='git' }
 function hasGoalEvidence(activity:RepositoryActivity) {
-  return !!activity.closedIssues?.length || activity.issues.some(issue=>issue.subIssues)
+  return !!activity.closedIssues?.length || activity.issues.some(issue=>issue.subIssues || issue.goalEta) ||
+    activity.pulls.some(p=>p.branchIssue)
 }
 function goalEvidenceFresh(activity:RepositoryActivity,now:number) {
   return activity.observedAt<=now && now-activity.observedAt<branchFreshFor
@@ -206,27 +207,41 @@ function freshnessChanged(from:number, now:number) {
       (eta && (crossed(eta) || crossed(effort.observedAt+5*60_000)))))
   const claimsChanged=(claims:OverviewProject['claims'])=>claims.some(claim=>crossed(claim.expiresAt) ||
     crossed(claim.heartbeatAt) || crossed(claim.heartbeatAt+15*60_000))
-  function issueTimesChanged(activity?:RepositoryActivity) {
+  function issueTimesChanged(activity:RepositoryActivity|undefined,projectId:string) {
     if (!activity || read(drawer) || !hasGoalEvidence(activity)) return false
     const fresh=goalEvidenceFresh(activity,now)
     const expiry=goalEvidenceFresh(activity,from)!==fresh
     if (!expiry && !fresh) return false
     const changed=new Set<number>()
+    const changedHeads=new Map<string,number>()
+    const minuteChanged=(finish:number|undefined)=>finish!==undefined && finish>from &&
+      Math.ceil((finish-from)/60_000)!==Math.ceil((finish-now)/60_000)
+    const repository=activity.repository.toLowerCase()
     if (expiry) for (const issue of activity.closedIssues ?? []) changed.add(issue.number)
     for (const issue of activity.issues) {
-      if (!issue.subIssues) continue
-      const finish=issue.goalEta
-      if (expiry || issue.subIssues.eta && crossed(issue.subIssues.eta) || typeof finish==='number' && finish>from &&
-          Math.ceil((finish-from)/60_000)!==Math.ceil((finish-now)/60_000)) changed.add(issue.number)
+      if (expiry && (issue.subIssues || issue.goalEta) || issue.subIssues?.eta && crossed(issue.subIssues.eta) ||
+          minuteChanged(issue.goalEta)) changed.add(issue.number)
     }
-    if (!changed.size) return false
-    const repository=activity.repository.toLowerCase()
+    for (const pr of activity.pulls) {
+      if (pr.merged || !pr.branchIssue || !pr.headRefName || pr.headRepository!==repository) continue
+      if (expiry || minuteChanged(pr.goalForecast?.eta) || changed.has(pr.branchIssue)) changedHeads.set(pr.headRefName,pr.branchIssue)
+    }
+    if (!changed.size && !changedHeads.size) return false
+    function headChanged(branch:string,issue?:number) {
+      const goal=changedHeads.get(branch)
+      return goal!==undefined && (!issue || issue===goal)
+    }
     for (const session of read(inventory)?.nativeSessions ?? []) {
-      if ((!selected || selected===session.projectId) && session.local && session.branch && session.state!=='done' &&
-          session.linkedIssue?.repository.toLowerCase()===repository && changed.has(session.linkedIssue.number)) return true
+      if (!session.local || !session.branch || session.state==='done' || selected && selected!==session.projectId) continue
+      const linked=session.linkedIssue
+      if (linked && linked.repository.toLowerCase()!==repository) continue
+      if (linked && changed.has(linked.number)) return true
+      if ((projectId===session.projectId || read(overview)?.projects.some(p=>p.projectId===session.projectId &&
+          p.repository.toLowerCase()===repository)) && headChanged(session.branch,linked?.number)) return true
     }
     function sharedChanged(claims:OverviewProject['claims'],stations:OverviewProject['stations']) {
-      return claims.some(c=>changed.has(c.issue)) || stations.some(s=>s.branches?.some(b=>b.issue && changed.has(b.issue)))
+      return claims.some(c=>changed.has(c.issue) || c.branch && headChanged(c.branch,c.issue)) ||
+        stations.some(s=>s.branches?.some(b=>b.issue && changed.has(b.issue) || headChanged(b.branch,b.issue)))
     }
     for (const project of read(overview)?.projects ?? []) {
       if ((!selected || selected===project.projectId) && project.repository.toLowerCase()===repository && sharedChanged(project.claims,project.stations)) return true
@@ -239,11 +254,11 @@ function freshnessChanged(from:number, now:number) {
       (crossed(b.forecast.finishAt) || crossed(b.forecast.observedAt+branchFreshFor))))))
   const selected=read(selectedProject)
   const data=read(snapshot)
-  if (selected && read(repositoryRead)?.projectId===selected && issueTimesChanged(read(repositoryRead)?.activity)) return true
+  if (selected && read(repositoryRead)?.projectId===selected && issueTimesChanged(read(repositoryRead)?.activity,selected)) return true
   if (data && (!selected || data.repositoryId===selected) && (tasksChanged(data.tasks) ||
       claimsChanged(data.ledger?.claims ?? []) || stationsChanged(data.presence?.rows ?? []))) return true
   return read(overview)?.projects.some(p=>(!selected || p.projectId===selected) &&
-    (tasksChanged(p.tasks) || claimsChanged(p.claims) || stationsChanged(p.stations) || issueTimesChanged(p.repositoryActivity)))
+    (tasksChanged(p.tasks) || claimsChanged(p.claims) || stationsChanged(p.stations) || issueTimesChanged(p.repositoryActivity,p.projectId)))
 }
 function inventoryUpdate(value: ProjectInventory) {
   inventoryVersion++
@@ -265,11 +280,18 @@ function inventoryUpdate(value: ProjectInventory) {
   syncFocusedProject?.()
   reconcileOperatorSelection()
 }
-async function refreshInventory() {
-  if (read(inventoryLoading)) return
+let inventoryPending:Promise<void>|undefined
+function refreshInventory(announce=true) {
+  if (!panelVisible()) return
+  if (inventoryPending) return inventoryPending
+  const pending=readInventory(announce).finally(()=>{if (inventoryPending===pending) inventoryPending=undefined})
+  inventoryPending=pending
+  return pending
+}
+async function readInventory(announce:boolean) {
   const version = inventoryVersion
   const generation = panelVersion
-  set(inventoryLoading,true)
+  if (announce) set(inventoryLoading,true)
   try {
     const value = await plugin.request('dashboard.inventory')
     if (version === inventoryVersion) inventoryUpdate(value)
@@ -278,7 +300,7 @@ async function refreshInventory() {
       inventoryUpdate({partial:true,directoryPartial:true,projects:[]})
       set(inventoryError,cause instanceof Error ? cause.message : String(cause))
     }
-  } finally { if (generation===panelVersion) set(inventoryLoading,false) }
+  } finally { if (announce && generation===panelVersion) set(inventoryLoading,false) }
 }
 function refreshManually() {
   if (!panelVisible()) return
@@ -622,6 +644,7 @@ export function setup(ctx: PanelContext) {
   readingRepository=false
   readingOverview=false
   observationsStarted=false
+  inventoryPending=undefined
   manualRefresh=undefined
   overviewScope=undefined
   loadedOverviewScope=undefined
@@ -644,29 +667,44 @@ export function setup(ctx: PanelContext) {
   resetTimelineActions()
   set(projectMenu,null)
   set(drawer,null)
-  ctx.subscriptions.push(plugin.on('operator.open',openOperator),plugin.on('dashboard.changed', receive), plugin.on('dashboard.inventoryChanged',value=>{
-    inventoryUpdate(value)
-    if (!panelVisible()) return
+  function refreshDue() {
+    if (ctx.signal.aborted || ctx!==operatorPanel || !panelVisible()) return
     if (!observationsStarted) { start();return }
     const now=Date.now()
     const interval=refreshInterval(now)
     if (!readingOverview && (overviewScope!==read(selectedProject) || now-lastOverviewRequest >= (read(overviewError)?idleRefreshMs:interval))) void refreshOverview()
     const selected=read(selectedProject)
     const latest=read(repositoryRead)
-    if (selected && eligibleRepository(value.projects.find(p=>p.id===selected)) && !readingRepository &&
+    if (selected && eligibleRepository(read(inventory)?.projects.find(p=>p.id===selected)) && !readingRepository &&
         (!latest || latest.loading || now-lastRepositoryRead >= (latest.failure ? idleRefreshMs : interval))) void refreshRepository(selected)
-  }))
+  }
+  let waking=false
+  async function wake() {
+    if (waking || ctx.signal.aborted || ctx!==operatorPanel || !panelVisible()) return
+    if (!observationsStarted) { start();return }
+    waking=true
+    try { await refreshInventory(false); refreshDue() }
+    finally { waking=false }
+  }
+  ctx.subscriptions.push(plugin.on('operator.open',openOperator),plugin.on('dashboard.changed', receive),
+    plugin.on('dashboard.inventoryWake',wake),plugin.on('dashboard.inventoryChanged',value=>{
+      inventoryUpdate(value)
+      refreshDue()
+    }))
   resetOperatorSelection()
   set(taskPage,0)
   const version=++returnVersion
-  const directory=refreshInventory()
-  const focus=followWorkspace(ctx,version)
+  let focus:Promise<void>|undefined
+  let returning:Promise<TasksReturnResult|null>|undefined
   let starting=false
   function start() {
     if (starting || observationsStarted || !panelVisible()) return
     starting=true
+    const directory=refreshInventory()
+    focus ??= followWorkspace(ctx,version)
+    returning ??= plugin.request('dashboard.takeTasksReturn').catch(()=>null)
     void request()
-    void Promise.all([plugin.request('dashboard.takeTasksReturn').catch(()=>null),directory,focus]).then(([back])=>{
+    void Promise.all([returning,directory,focus]).then(([back])=>{
       if (ctx.signal.aborted || operatorPanel!==ctx) return
       starting=false
       if (!panelVisible()) return

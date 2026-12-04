@@ -175,6 +175,7 @@ declare module 'orca' {
   interface PluginPanelEvents {
     'operator.open': OperatorIntent
     'dashboard.inventoryChanged': ProjectInventory
+    'dashboard.inventoryWake': null
     'dashboard.changed': DashboardSnapshot
   }
 }
