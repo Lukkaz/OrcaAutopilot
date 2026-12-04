@@ -1,7 +1,8 @@
+import {createPageBrowser,pageSize,type PageWindow} from './repository-page-browser'
 import {itemPager} from './item-pager'
 import { atom, Badge, Box, Button, host, Link, List, ListItem, plugin, read, Row, set, Stack, Tab, Tabs, Text, type Tone } from 'orca'
 import type { DashboardTask } from './protocol'
-import type { IssuePageResult, RepositoryActivity } from './repository-activity'
+import type { IssuePageResult, MergedPageResult, RepositoryActivity } from './repository-activity'
 import { itemUrl, type TasksReturn } from './tasks-navigation'
 import { latestTime } from './activity-time'
 
@@ -13,47 +14,47 @@ const page = atom(0)
 const expandedItem=atom<string|null>(null)
 const linkedPage=atom<{key:string;page:number}|null>(null)
 const tasksNavigation=atom<{key:string;pending:boolean;error?:string}|null>(null)
-const pageSize=5
-type IssueChunk = {offset:number; requestedAfter:string|null; after:string|null; issues:Issue[]}
-type IssueBrowser = {key:string; first:IssueChunk; total:number; chunks:IssueChunk[]; pending?:boolean; error?:string}
-const issueBrowser=atom<IssueBrowser|null>(null)
-
-function issueSourceKey(projectId:string,activity:RepositoryActivity) {
-  const info=activity.issuePage
-  return JSON.stringify([projectId,activity.repository,info?.viewerId,info?.repositoryId])
+function movePage(next:number) {set(expandedItem,null);set(page,next)}
+function anchorNumber() {
+  const row=read(expandedItem)
+  return row ? JSON.parse(row)[2] as number : undefined
 }
-function issueAt(chunks:IssueChunk[],index:number) {
-  const chunk=chunks.find(c=>index>=c.offset && index<c.offset+c.issues.length)
-  return chunk && {issue:chunk.issues[index-chunk.offset],chunk}
+function issueWindow(activity:RepositoryActivity):PageWindow<Issue>|undefined {
+  return activity.issuePage && {repository:activity.repository,info:activity.issuePage,items:activity.issues}
 }
-function firstWindow(activity:RepositoryActivity):IssueChunk {
-  return {offset:0,requestedAfter:null,after:activity.issuePage!.after,issues:activity.issues}
+function mergedWindow(activity:RepositoryActivity):PageWindow<Pull>|undefined {
+  return activity.mergedPage && {repository:activity.repository,info:activity.mergedPage,items:activity.pulls.filter(pr=>pr.merged)}
 }
+const issueBrowser=createPageBrowser('issue',issueWindow,async input=>{
+  const result=await plugin.request('dashboard.issuePage',input)
+  return {repository:result.repository,info:result.issuePage,items:result.issues}
+},()=>read(tab)==='issues',()=>read(page),movePage,anchorNumber)
+const mergedBrowser=createPageBrowser('merged PR',mergedWindow,async input=>{
+  const result=await plugin.request('dashboard.mergedPage',input)
+  return {repository:result.repository,info:result.mergedPage,items:result.pulls}
+},()=>read(tab)==='merged',()=>read(page),movePage,anchorNumber)
 function rowKey(group:string,repository:string,item:{number:number;head?:string}) {
   return JSON.stringify(item.head===undefined ? [group,repository,item.number] : [group,repository,item.number,item.head])
 }
-export function restoreRepositoryView(target:TasksReturn,activity?:RepositoryActivity,continuation?:IssuePageResult) {
-  if (activity?.issuePage && target.issueWindow && continuation) {
-    const {offset,after,viewerId,repositoryId}=target.issueWindow
-    const index=continuation.issues.findIndex(i=>i.number===target.number)
-    if (target.repository===activity.repository && continuation.repository===activity.repository &&
-        [activity.issuePage,continuation.issuePage].every(info=>info.viewerId===viewerId && info.repositoryId===repositoryId) &&
-        index>=0 && offset+continuation.issues.length<=activity.issuePage.total && !activity.issues.some(i=>i.number===target.number)) {
-      set(issueBrowser,{key:issueSourceKey(target.projectId,activity),first:firstWindow(activity),total:activity.issuePage.total,chunks:[{offset,requestedAfter:after,
-        after:continuation.issuePage.after,issues:continuation.issues}]})
-    } else {
-      set(tab,'issues')
-      set(page,0)
-      set(expandedItem,rowKey('issues',target.repository,target))
-      return
-    }
+export function restoreRepositoryView(target:TasksReturn,activity?:RepositoryActivity,continuation?:IssuePageResult,merged?:MergedPageResult) {
+  const issues=activity && issueWindow(activity), pulls=activity && mergedWindow(activity)
+  const issueLocation=target.issueWindow, mergedLocation=target.mergedWindow
+  if (issueLocation && (target.repository!==issues?.repository || !issues || !continuation || !issueBrowser.restore(target.projectId,issues,issueLocation,
+      {repository:continuation.repository,info:continuation.issuePage,items:continuation.issues},i=>i.number===target.number)) ||
+      mergedLocation && (target.repository!==pulls?.repository || !pulls || !merged || !mergedBrowser.restore(target.projectId,pulls,mergedLocation,
+        {repository:merged.repository,info:merged.mergedPage,items:merged.pulls},p=>p.number===target.number && p.head===target.head))) {
+    set(tab,target.group)
+    set(page,0)
+    set(expandedItem,rowKey(target.group,target.repository,target))
+    return
   }
   set(tab,target.group)
   set(page,target.page)
   set(expandedItem,rowKey(target.group,target.repository,target))
 }
 export function resetRepositoryView() {
-  set(issueBrowser,null)
+  issueBrowser.cancel(true)
+  mergedBrowser.cancel(true)
   set(tasksNavigation,null)
   set(expandedItem,null)
   set(tab,null)
@@ -84,7 +85,7 @@ function tasksHandoff(key:string, repository:string, number:number, group:TasksR
     const request={key,pending:true}
     set(tasksNavigation,request)
     try {
-      const target=projectId ? {projectId,repository,number,group,page:read(page),...(head ? {head} : {}),...(issueWindow ? {issueWindow} : {})} : undefined
+      const target=projectId ? {projectId,repository,number,group,page:read(page),...(head ? {head} : {}),...(issueWindow ? group==='merged' ? {mergedWindow:issueWindow} : {issueWindow} : {})} : undefined
       await plugin.request('dashboard.openTasks',target)
       if (read(tasksNavigation)===request) set(tasksNavigation,null)
     } catch (error) {
@@ -132,7 +133,7 @@ function itemHeading(key:string, group:string, open:boolean, title:string, owner
   </ListItem>
 }
 
-function pullRow({activity,pr,tracked}:PullRow, showRepository:boolean, group:string, projectId?:string|null) {
+function pullRow({activity,pr,tracked}:PullRow, showRepository:boolean, group:string, projectId?:string|null, location?:TasksReturn['issueWindow']) {
   const {repository}=activity
   const key=rowKey(group,repository,pr)
   const open=read(expandedItem)===key
@@ -148,7 +149,7 @@ function pullRow({activity,pr,tracked}:PullRow, showRepository:boolean, group:st
   return <>
     {itemHeading(key,group,open,'#'+pr.number+' '+pr.title,showRepository?author+' · '+repository:author,signal,tone)}
     {open && <ListItem key={key+'-details'}>{group==='open' || group==='merged'
-      ? tasksHandoff(key,repository,pr.number,group,projectId,pr.head)
+      ? tasksHandoff(key,repository,pr.number,group,projectId,pr.head,location)
       : <Stack gap="xs">
       <Text size="xs" muted>{[repository,author,'Base '+pr.base].join(' · ')}</Text>
       <Text size="xs">{'Head '+pr.head}</Text>
@@ -237,153 +238,72 @@ export function linkedPulls(work:RepositoryWork, task:DashboardTask, expanded:bo
     </Row>}
   </Stack>
 }
-export async function syncIssueSource(projectId:string,activity?:RepositoryActivity,refresh=false,isVisible=()=>true) {
-  const saved=read(issueBrowser)
-  const info=activity?.issuePage
-  const windowChanged=refresh && saved && activity && (saved.first.after!==info?.after || saved.total!==info?.total ||
-    saved.first.issues.map(i=>i.number).join(',')!==activity.issues.map(i=>i.number).join(','))
-  if (saved && (!activity || !info || saved.key!==issueSourceKey(projectId,activity) || windowChanged)) {
-    set(issueBrowser,null)
-    if (read(tab)==='issues') {
-      set(expandedItem,null)
-      set(page,0)
-    }
-    return
-  }
-  if (!refresh || !isVisible() || !activity || !info || !saved || saved.pending || read(tab)!=='issues') return
-  const start=read(page)*pageSize
-  const visible=saved.chunks.find(c=>c.requestedAfter && start<c.offset+c.issues.length && c.offset<start+pageSize)
-  if (visible?.requestedAfter) {
-    // Refresh only the continuation currently visible. A new first-page item
-    // must not displace the user's open disclosure near the end of the list.
-    await plugin.request('dashboard.issuePage',{projectId,repository:activity.repository,
-      repositoryId:info.repositoryId,viewerId:info.viewerId,after:visible.requestedAfter}).then(result=>{
-      if (!isVisible() || read(issueBrowser)!==saved || read(tab)!=='issues' || read(page)*pageSize!==start ||
-          result.repository!==activity.repository || result.issuePage.viewerId!==info.viewerId ||
-          result.issuePage.repositoryId!==info.repositoryId || result.issuePage.total!==info.total) return
-      if (!saved.error && result.issuePage.after===visible.after && JSON.stringify(visible.issues)===JSON.stringify(result.issues)) return
-      const chunks=saved.chunks.filter(c=>c!==visible && (c.offset<visible.offset || result.issuePage.after===visible.after))
-      chunks.push({...visible,issues:result.issues,after:result.issuePage.after})
-      set(issueBrowser,{...saved,chunks,error:undefined})
-    }).catch(()=>{
-      if (isVisible() && read(issueBrowser)===saved && read(page)*pageSize===start && read(tab)==='issues' && !saved.error)
-        set(issueBrowser,{...saved,error:'Could not refresh this issue page. Refresh the project to try again.'})
-    })
-  }
+export function syncRepositoryPages(projectId:string,activity?:RepositoryActivity,refresh=false,isVisible=()=>true,previous?:RepositoryActivity) {
+  const issues=issueBrowser.sync(projectId,activity,refresh,isVisible)
+  const merged=mergedBrowser.sync(projectId,activity,refresh,isVisible,true,previous)
+  return issues ?? merged
 }
-
-async function loadIssueSlice(projectId:string,activity:RepositoryActivity,next:number,visible:()=>boolean) {
-  const info=activity.issuePage!
-  const key=issueSourceKey(projectId,activity)
-  const saved=read(issueBrowser)
-  if (saved?.key===key && saved.pending) return
-  const priorState=saved?.key===key ? saved : undefined
-  const chunks=priorState?.chunks.slice() ?? []
-  const first=priorState?.first ?? firstWindow(activity)
-  const total=priorState?.total ?? info.total
-  const ticket={key,first,total,chunks:chunks.slice(),pending:true}
-  set(issueBrowser,ticket)
-  try {
-    let reads=0
-    const targetStart=next*pageSize, end=Math.min(total,targetStart+pageSize)
-    for (let i=targetStart;i<end;i++) {
-      while (!issueAt([first,...chunks],i)) {
-        if (!visible() || read(issueBrowser)!==ticket || read(tab)!=='issues') {
-          if (read(issueBrowser)===ticket) set(issueBrowser,priorState ?? null)
-          return
-        }
-        // Returning from native Tasks can leave a gap before a restored cursor.
-        // Each press advances that gap by at most three GitHub requests.
-        if (++reads>3) {
-          if (read(issueBrowser)===ticket) set(issueBrowser,{key,first,total,chunks,error:'More issues are available. Select the page button again to continue.'})
-          return
-        }
-        const prior=[first,...chunks].filter(c=>c.offset+c.issues.length<=i)
-          .sort((a,b)=>b.offset+b.issues.length-a.offset-a.issues.length)[0]
-        if (!prior?.after) throw Error('unavailable cursor')
-        const result=await plugin.request('dashboard.issuePage',{projectId,repository:activity.repository,
-          repositoryId:info.repositoryId,viewerId:info.viewerId,after:prior.after})
-        if (read(issueBrowser)!==ticket) return
-        if (result.repository!==activity.repository || result.issuePage.repositoryId!==info.repositoryId ||
-            result.issuePage.viewerId!==info.viewerId || result.issuePage.total!==total ||
-            !result.issues.length || result.issuePage.after===prior.after) throw Error('changed issue list')
-        const offset=prior.offset+prior.issues.length
-        if (result.issuePage.after===null ? offset+result.issues.length!==total : offset+result.issues.length>=total)
-          throw Error('changed issue count')
-        const seen=new Set([first,...chunks].filter(c=>c.offset+c.issues.length<=offset).flatMap(c=>c.issues.map(issue=>issue.number)))
-        for (const issue of result.issues) {
-          if (seen.has(issue.number)) throw Error('changed issue order')
-          seen.add(issue.number)
-        }
-        chunks.push({offset,requestedAfter:prior.after,after:result.issuePage.after,issues:result.issues})
-      }
-    }
-    if (read(issueBrowser)!==ticket || read(tab)!=='issues') return
-    set(issueBrowser,{key,first,total,chunks})
-    set(expandedItem,null)
-    set(page,next)
-  } catch {
-    if (read(issueBrowser)===ticket) set(issueBrowser,{key,first,total,chunks,error:'Could not load that issue page. Try again or refresh the project.'})
-  }
+function exactTotal(loaded:number,...values:(number|undefined)[]) {
+  return values.find((n):n is number=>typeof n==='number' && Number.isSafeInteger(n) && n>=loaded)
 }
-
+export function mergedTotal(activity:RepositoryActivity,loaded:number) {
+  return exactTotal(loaded,activity.mergedPullTotal,activity.mergedPage?.total)
+}
+function pageable<T>(w:PageWindow<T>|undefined,total:number|undefined) {
+  if (w && w.info.total===total && w.info.repositoryId && w.info.viewerId &&
+      (total===w.items.length ? w.info.after===null : typeof w.info.after==='string' && w.info.after)) return w
+}
 export function repositoryWork(work:RepositoryWork, projectId?:string|null, visible=()=>true) {
   const {sources,unavailable,loading,open,issues,merged}=work
   const selected=projectId && sources.length===1 ? sources[0].activity : undefined
   const reported=selected?.issuePage
-  const exactIssueTotal=[selected?.openIssueTotal,reported?.total].find((n):n is number=>
-    typeof n==='number' && Number.isSafeInteger(n) && n>=issues.length)
-  const canPage=reported && reported.total===exactIssueTotal && !!reported.repositoryId && !!reported.viewerId &&
-    (reported.total===issues.length ? reported.after===null : typeof reported.after==='string' && !!reported.after)
-  const activity=canPage ? selected : undefined
-  const info=activity?.issuePage
-  const incompleteIssues=!!selected && !canPage && (exactIssueTotal!==undefined
+  const exactIssueTotal=exactTotal(issues.length,selected?.openIssueTotal,reported?.total)
+  const exactMerged=selected ? mergedTotal(selected,merged.length) : undefined
+  const exactOpen=exactTotal(open.length,selected?.openPullTotal)
+  const iw=selected && pageable(issueWindow(selected),exactIssueTotal)
+  const mw=selected && pageable(mergedWindow(selected),exactMerged)
+  const issueView=projectId && iw ? issueBrowser.view(projectId,iw) : undefined
+  const mergedView=projectId && mw ? mergedBrowser.view(projectId,mw) : undefined
+  const incompleteIssues=!!selected && !iw && (exactIssueTotal!==undefined
     ? exactIssueTotal>issues.length : selected.issuePageUnavailable || !!reported)
   const shownIssueTotal=exactIssueTotal ?? (incompleteIssues ? undefined : issues.length)
-  const last=read(issueBrowser)
-  const saved=projectId && activity && last?.key===issueSourceKey(projectId,activity) ? last : null
-  const chunks:IssueChunk[]=activity && info ? [saved?.first ?? firstWindow(activity),...(saved?.chunks ?? [])] : []
-  const issueCount=saved?.total ?? info?.total ?? issues.length
+  const issueCount=issueView?.total ?? issues.length
   const groups=[
     {key:'open',name:'Open PRs',count:open.length,empty:'No open pull requests to show.',missing:'Open pull requests unavailable.'},
     {key:'issues',name:'Issues',count:issueCount,empty:'No open issues to show.',missing:'Open issues unavailable.'},
-    {key:'merged',name:'Merged',count:merged.length,empty:'No merged pull requests to show.',missing:'Merged pull requests unavailable.'}
+    {key:'merged',name:'Merged',count:mergedView?.total ?? merged.length,empty:'No merged pull requests to show.',missing:'Merged pull requests unavailable.'}
   ] as const
   const missing=new Set(sources.flatMap(source=>source.activity.unavailableGroups ?? []))
   const group=groups.find(g=>g.key===read(tab)) ?? groups.find(g=>g.count>0) ?? groups[0]
   const pages=Math.max(1,Math.ceil(group.count/pageSize))
   const expanded=read(expandedItem)
   const rows=group.key==='issues' ? issues : group.key==='merged' ? merged : open
-  const issueChunk=group.key==='issues' && expanded && activity ? chunks.find(c=>c.issues.some(i=>rowKey('issues',activity.repository,i)===expanded)) : undefined
-  const index=issueChunk && activity ? issueChunk.offset+issueChunk.issues.findIndex(i=>rowKey('issues',activity.repository,i)===expanded) :
-    expanded ? rows.findIndex(row=>rowKey(group.key,row.activity.repository,'pr' in row ? row.pr : row.issue)===expanded) : -1
+  const browser=group.key==='issues' ? issueView : group.key==='merged' ? mergedView : undefined
+  const index=expanded ? browser && selected ? browser.indexOf(i=>rowKey(group.key,selected.repository,i)===expanded) :
+    rows.findIndex(row=>rowKey(group.key,row.activity.repository,'pr' in row ? row.pr : row.issue)===expanded) : -1
   const current=index>=0 ? Math.floor(index/pageSize) : Math.min(read(page),pages-1)
   function changePage(next:number,category:string) {
-    const inflight=read(issueBrowser)
-    if (next===0 || category!=='issues') set(issueBrowser,null)
-    else if (inflight?.pending) set(issueBrowser,{...inflight,pending:false})
-    if (category==='issues' && projectId && activity && info &&
-        Array.from({length:Math.min(pageSize,issueCount-next*pageSize)},(_,i)=>i+next*pageSize).some(i=>!issueAt(chunks,i))) {
-      set(tab,'issues')
-      return loadIssueSlice(projectId,activity,next,visible)
-    }
-    set(tab,category); set(expandedItem,null); set(page,next)
+    issueBrowser.cancel(category!=='issues' || !next)
+    mergedBrowser.cancel(category!=='merged' || !next)
+    set(tab,category)
+    const target=category==='issues' ? issueView : category==='merged' ? mergedView : undefined
+    if (target && Array.from({length:Math.min(pageSize,target.total-next*pageSize)},(_,i)=>i+next*pageSize).some(i=>!target.at(i)))
+      return target.load(next,visible)
+    movePage(next)
   }
   const start=current*pageSize
   const many=sources.length>1
-  const countFor=(g:typeof group)=>g.key==='issues' ? shownIssueTotal : g.count
+  const countFor=(g:typeof group)=>g.key==='issues' ? shownIssueTotal : !selected ? g.count : g.key==='merged' ? exactMerged : exactOpen
   function tabLabel(g:typeof group) {
     const count=countFor(g)
-    const known=sources.length>0 && (!missing.has(g.key) || (g.key==='issues' && exactIssueTotal!==undefined))
+    const known=sources.length>0 && (!missing.has(g.key) || (g.key==='issues' ? exactIssueTotal!==undefined : selected && count!==undefined))
     return known && count!==undefined ? g.name+' '+count : g.name
   }
-  const issueItems=group.key==='issues' && activity && info ? Array.from({length:Math.min(pageSize,issueCount-start)},(_,i)=>{
-    const found=issueAt(chunks,start+i)
+  const pagedItems=browser && selected ? Array.from({length:Math.min(pageSize,group.count-start)},(_,i)=>{
+    const found=browser.at(start+i)
     if (!found) return null
-    const {issue,chunk}=found
-    const issueWindow=chunk.requestedAfter ? {after:chunk.requestedAfter,offset:chunk.offset,
-      repositoryId:info.repositoryId,viewerId:info.viewerId} : undefined
-    return issueRow({activity,issue},false,projectId,issueWindow)
+    if ('head' in found.item) return pullRow({activity:selected,pr:found.item,tracked:new Set()},false,'merged',projectId,found.location)
+    return issueRow({activity:selected,issue:found.item},false,projectId,found.location)
   }) : undefined
   return <Stack gap="sm">
       <Row justify="center">
@@ -402,15 +322,19 @@ export function repositoryWork(work:RepositoryWork, projectId?:string|null, visi
       {unavailable?.includes('Install GitHub CLI') && <Link href="https://cli.github.com/">Install GitHub CLI</Link>}
       {unavailable?.includes('Install Git on') && <Link href="https://git-scm.com/downloads">Install Git</Link>}
       {!loading && !unavailable && missing.has(group.key) && <Text muted size="sm">{group.missing}</Text>}
-      {!group.count && !loading && !unavailable && !missing.has(group.key) && !(group.key==='issues' && incompleteIssues) && <Text muted size="sm">{sources.length ? group.empty : 'Repository activity unavailable.'}</Text>}
+      {!group.count && !loading && !unavailable && !missing.has(group.key) && !(group.key==='issues' && incompleteIssues) && !(selected && group.key!=='issues' && countFor(group)!==0) && <Text muted size="sm">{sources.length ? group.empty : 'Repository activity unavailable.'}</Text>}
       {group.count>0 && <List label={group.name+' results'}>
-        {group.key==='issues' ? (issueItems ?? issues.slice(start,start+pageSize).map(row=>issueRow(row,many,projectId))) :
-          (group.key==='merged'?merged:open).slice(start,start+pageSize).map(row=>pullRow(row,many,group.key,projectId))}
+        {pagedItems ?? (group.key==='issues' ? issues.slice(start,start+pageSize).map(row=>issueRow(row,many,projectId)) :
+          (group.key==='merged'?merged:open).slice(start,start+pageSize).map(row=>pullRow(row,many,group.key,projectId)))}
       </List>}
       {group.key==='issues' && incompleteIssues && current+1===pages && !unavailable && !missing.has('issues') && <Text muted size="xs">{shownIssueTotal===undefined
           ? 'GitHub’s open-issue total is unavailable. Refresh the project to try again.'
           : 'Loaded '+issues.length+' of '+shownIssueTotal+' open issues. Refresh the project to load more.'}</Text>}
-      {group.key==='issues' && saved?.error && <Text size="xs" tone="warning">{saved.error}</Text>}
-      {itemPager(current,pages,next=>changePage(next,group.key),group.key==='issues' && saved?.pending)}
+      {group.key==='merged' && selected && !mergedView && exactMerged!==undefined && exactMerged>merged.length && current+1===pages &&
+        <Text muted size="xs">{'Loaded '+merged.length+' of '+exactMerged+' merged pull requests. Refresh the project to load more.'}</Text>}
+      {group.key==='open' && exactOpen!==undefined && exactOpen>open.length && current+1===pages &&
+        <Text muted size="xs">{'Showing the latest '+open.length+' of '+exactOpen+' open pull requests.'}</Text>}
+      {browser?.error && <Text size="xs" tone="warning">{browser.error}</Text>}
+      {itemPager(current,pages,next=>changePage(next,group.key),browser?.pending)}
   </Stack>
 }

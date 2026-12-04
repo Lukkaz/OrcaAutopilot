@@ -12,7 +12,7 @@ import {branchFreshFor} from './forecast-display'
 import { projectActiveBranches, compactTeamRoster, resetBranchPage, type RosterStation } from './agent-roster'
 import { inspectTimelineAgent, resetTimelineActions, timelineList, timelineRows } from './all-timeline'
 import { contributors } from './contributors'
-import { collectRepositoryWork, linkedPulls, repositoryWork, resetRepositoryView, restoreRepositoryView, syncIssueSource, type RepositorySource, type RepositoryWork } from './repository-work'
+import { collectRepositoryWork, mergedTotal, linkedPulls, repositoryWork, resetRepositoryView, restoreRepositoryView, syncRepositoryPages, type RepositorySource, type RepositoryWork } from './repository-work'
 import { matchesTasksReturn, type TasksReturnResult } from './tasks-navigation'
 
 type RepositoryRead = {projectId:string; activity?:RepositoryActivity; failure?:string; loading:boolean}
@@ -64,7 +64,7 @@ function identityExpired(projectId:string,activity:RepositoryActivity|undefined,
 function panelVisible() {
   return !!operatorPanel && !operatorPanel.signal.aborted && read(operatorPanel.visible)
 }
-function issueListVisible() { return panelVisible() && !read(drawer) }
+function repositoryListVisible() { return panelVisible() && !read(drawer) }
 async function refreshRepository(id:string|null, invalidate=false, fresh=false) {
   const project=read(inventory)?.projects.find(p=>p.id===id)
   const previous=read(repositoryRead)
@@ -88,10 +88,11 @@ async function refreshRepository(id:string|null, invalidate=false, fresh=false) 
     if (version!==repositoryVersion || read(selectedProject)!==id) return
     const prior=previous?.activity
     if (prior && (prior.repository!==result.repository || prior.issuePage && result.issuePage &&
-      (prior.issuePage.viewerId!==result.issuePage.viewerId || prior.issuePage.repositoryId!==result.issuePage.repositoryId))) {
+      (prior.issuePage.viewerId!==result.issuePage.viewerId || prior.issuePage.repositoryId!==result.issuePage.repositoryId) ||
+      prior.mergedPage && result.mergedPage && (prior.mergedPage.viewerId!==result.mergedPage.viewerId || prior.mergedPage.repositoryId!==result.mergedPage.repositoryId))) {
       resetRepositoryView()
     }
-    await syncIssueSource(id,result,fresh,issueListVisible)
+    await syncRepositoryPages(id,result,fresh,repositoryListVisible,prior)
     if (version!==repositoryVersion || read(selectedProject)!==id) return
     const cached=read(repositoryRead)?.activity
     const report=read(overview)
@@ -100,7 +101,7 @@ async function refreshRepository(id:string|null, invalidate=false, fresh=false) 
       identityExpired(id,cached,report)!==identityExpired(id,result,report))
   } catch (cause) {
     if (version===repositoryVersion && read(selectedProject)===id) {
-      syncIssueSource(id)
+      syncRepositoryPages(id)
       const failed={projectId:id,loading:false,failure:cause instanceof Error?cause.message:String(cause)}
       if (!samePayload(read(repositoryRead),failed)) repositoryStore.replace(failed)
     }
@@ -711,7 +712,7 @@ export function setup(ctx: PanelContext) {
       observationsStarted=true
       const restored=back && version===returnVersion && Date.now()<back.expiresAt &&
         eligibleRepository(read(inventory)?.projects.find(p=>p.id===back.target.projectId)) &&
-        matchesTasksReturn(back.activity,back.target,back.issueContinuation)
+        matchesTasksReturn(back.activity,back.target,back.issueContinuation,back.mergedContinuation)
       if (!back || !restored) {
         void refreshOverview()
         void refreshRepository(read(selectedProject))
@@ -736,7 +737,7 @@ export function setup(ctx: PanelContext) {
       repositoryVersion++
       readingRepository=false
       repositoryStore.replace({projectId:target.projectId,activity,loading:false})
-      restoreRepositoryView(target,activity,back.issueContinuation)
+      restoreRepositoryView(target,activity,back.issueContinuation,back.mergedContinuation)
     })
   }
   start()
@@ -841,6 +842,13 @@ function metricStrip(tasks:DashboardTask[], work:RepositoryWork, complete:boolea
         <Text size="xs" muted>{name}</Text><Heading>{value}</Heading>
         <Text size="xs" muted>{pending+' waiting \u00b7 '+(merging ?? '\u2014')+' in merge queue'}</Text>
       </Box>
+    }
+    if (name==='Merged') {
+      const activity=work.sources[0]?.activity
+      const observed=new Set(work.merged.map(row=>row.pr.number)).size
+      const exact=activity && mergedTotal(activity,observed)
+      return <Box key={name} gap="xs" minWidth={0}><Text size="xs" muted>{name}</Text>
+        <Heading>{visible && exact!==undefined ? String(exact) : visible && observed ? observed+'+' : '\u2014'}</Heading></Box>
     }
     const value=!visible ? '—' : partial ? count ? count+'+' : '—' : String(count)
     return <Box key={name} gap="xs" minWidth={0}>
@@ -1161,7 +1169,7 @@ function pipeline(data: DashboardSnapshot, pending: boolean, allTasks:DashboardT
       <Button variant="ghost" size="xs" disabled={page + 1 >= pages} onPress={() => set(taskPage,page + 1)}>Next</Button>
     </Row>}
     {!!data.omittedTasks && <Text muted>{data.omittedTasks} additional tasks omitted from this view.</Text>}
-    {repositoryWork(work,data.repositoryId,issueListVisible)}
+    {repositoryWork(work,data.repositoryId,repositoryListVisible)}
   </Stack>
 }
 
@@ -1416,7 +1424,7 @@ function aggregateDashboard(all:ProjectInventory|null,coordinator:DashboardSnaps
     {read(overviewLoading) && !rows.length && !work.sources.length && <Spinner label="Loading task activity"/>}
     {read(overviewError) && <Text muted>{'Workflow overview unavailable · '+read(overviewError)}</Text>}
     {rows.length>0 && issueRows(rows,work)}
-    {repositoryWork(work,selected,issueListVisible)}
+    {repositoryWork(work,selected,repositoryListVisible)}
     </Stack>
     {aggregatePolicies(projects,!projects.length || !!read(overviewError))}
   </Stack>

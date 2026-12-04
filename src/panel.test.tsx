@@ -46,7 +46,7 @@ function ordinary(repository='studio/tools'):RepositoryActivity {
   const pull={number:144,title:'Restore Windows cache',url:'https://github.com/'+repository+'/pull/144',author:'mira',
     head:'a'.repeat(40),base:'main',draft:false,merged:false,review:'APPROVED',reviewers:['dan'],checks:'SOME_SKIPPED',
     checkNote:'1 skipped',issues:[12],overlaps:[145],pathsPartial:true}
-  return {repository,base:'main',observedAt:Date.now(),partial:false,mergeQueueDepth:0,
+  return {repository,base:'main',observedAt:Date.now(),partial:false,mergeQueueDepth:0,openPullTotal:1,mergedPullTotal:1,
     pulls:[pull,{...pull,number:100,url:'https://github.com/'+repository+'/pull/100',title:'Merged build fix',merged:true}],
     issues:[{number:12,title:'Fix Windows cache',url:'',assignees:['mira'],labels:['working']},
       {number:23,title:'Inspect runner image',url:'',assignees:['jules'],labels:['taken']},
@@ -540,6 +540,7 @@ test('a tracked issue owns its linked pull and partial metrics stay lower bounds
   const activity=ordinary()
   activity.partial=true
   activity.pulls=activity.pulls.slice(0,1)
+  activity.mergedPullTotal=0
   const task:DashboardTask={id:'tracked',issue:'#12',title:'Scheduled cache fix',stage:'active',state:'IMPLEMENTING',
     retries:0,actions:[],dependencies:[],activity:[],validation:'Awaiting checkpoint'}
   const view=await mount(panel,{host:mockHost({requests:{
@@ -556,6 +557,25 @@ test('a tracked issue owns its linked pull and partial metrics stay lower bounds
   assert.deepEqual(view.findAll({type:'Tab'}).map(option=>option.label),['Open PRs 1','Issues 3','Merged 0'])
   assert.ok(view.find({type:'ListItem',text:/^#144 Restore Windows cache/}))
   assert.equal(view.find({text:'Partial repository activity'}),null)
+  await view.unmount()
+})
+
+test('project Merged metric uses the repository total independently of bounded history and completed local tasks',async()=>{
+  const activity=ordinary()
+  activity.mergedPullTotal=143
+  activity.openPullTotal=51
+  activity.partial=true
+  const complete:DashboardTask={id:'done',issue:'#100',title:'Merged work',stage:'complete',state:'COMPLETE',
+    pr:activity.pulls[1].url,retries:0,actions:[],dependencies:[],activity:[],validation:''}
+  const view=await mount(panel,{host:mockHost({requests:{
+    'dashboard.get':()=>({...fresh,onboarded:true,observedRepository:activity.repository,tasks:[complete,{...complete,id:'also-done',issue:'#44'}]}),
+    'dashboard.overview':()=>({observedAt:1,partial:false,projects:[]}),
+    'dashboard.inventory':()=>inventory,'dashboard.repositoryActivity':()=>activity
+  }})})
+  await chooseProject(view,'Example')
+  assert.ok(view.find({type:'Grid',text:/Merged\s*143$/}))
+  assert.ok(view.find({type:'Tab',label:'Merged 143'}))
+  assert.ok(view.find({type:'Tab',label:'Open PRs 51'}))
   await view.unmount()
 })
 

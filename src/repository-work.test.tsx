@@ -1,8 +1,9 @@
 import { Button, Stack } from 'orca'
+
 import { assert, mockHost, mount, test } from 'orca/testing'
 import type { DashboardTask } from './protocol'
 import type { RepositoryActivity } from './repository-activity'
-import { collectRepositoryWork, linkedPulls, repositoryWork, restoreRepositoryView, syncIssueSource } from './repository-work'
+import { collectRepositoryWork, linkedPulls, repositoryWork, restoreRepositoryView, syncRepositoryPages } from './repository-work'
 
 const filter={type:'Tabs',label:'Repository work'}
 function projectIssues(total=94) {
@@ -128,7 +129,7 @@ test('background refresh keeps an expanded deep issue anchored when the first wi
   const {app,window,draw}=projectIssues()
   const target={projectId:'p',repository:app.repository,group:'issues' as const,number:14,page:16,
     issueWindow:{offset:80,after:'cursor80',repositoryId:'repo-1',viewerId:'viewer-2'}}
-  const v=await mount({default:()=><Stack>{draw()}<Button onPress={()=>syncIssueSource('p',app)}>Refresh sample</Button></Stack>,
+  const v=await mount({default:()=><Stack>{draw()}<Button onPress={()=>syncRepositoryPages('p',app)}>Refresh sample</Button></Stack>,
     setup:()=>restoreRepositoryView(target,app,window(80))})
   app.issues=[window(80).issues[0],...app.issues.slice(0,-1)]
   app.issuePage={...app.issuePage!,total:95,after:'new cursor'}
@@ -400,4 +401,90 @@ test('tracked issues disclose their own paginated PR evidence',async()=>{
   assert.equal(view.find({type:'Link'}),null)
   assert.deepEqual(view.errors,[])
   await view.unmount()
+})
+
+test('selected merged history pages five rows at a time and keeps its disclosure when another PR merges',async()=>{
+  const app=activity('team/app')
+  const mergedPulls=Array.from({length:33},(_,i)=>({...pull,number:33-i,merged:true,title:'Archive '+(33-i)}))
+  const info={repositoryId:'repo',viewerId:'viewer',total:33}
+  const first=()=>({...app,pulls:[...mergedPulls.slice(0,20),...(mergedPulls.length===33?[{...pull,number:34}]:[])],
+    openPullTotal:mergedPulls.length===33?1:0,mergedPullTotal:mergedPulls.length,
+    mergedPage:{...info,total:mergedPulls.length,after:'end-'+mergedPulls[19].number}})
+  let current=first()
+  const requests:string[]=[]
+  const v=await mount({default:()=><Stack>{repositoryWork(collectRepositoryWork([{activity:current,tasks:[]}]),'p')}
+    <Button onPress={async()=>{
+      const previous=current
+      mergedPulls.unshift({...pull,number:34,merged:true,title:'New merge'})
+      current=first()
+      await syncRepositoryPages('p',current,false,()=>true,previous)
+    }}>External merge</Button></Stack>},{host:mockHost({requests:{'dashboard.mergedPage':input=>{
+      assert.deepEqual(input,{projectId:'p',repository:'team/app',repositoryId:'repo',viewerId:'viewer',after:'end-14'})
+      requests.push(input.after)
+      return {repository:'team/app',pulls:mergedPulls.slice(20),mergedPage:{...info,after:null}}
+    }}})})
+  await v.select(filter,'merged')
+  for(let i=0;i<3;i++) await v.press({text:'Next items'})
+  assert.equal(requests.length,0)
+  await v.press({text:'Next items'})
+  assert.deepEqual(requests,['end-14'])
+  assert.deepEqual(v.findAll({type:'ListItem'}).map(r=>r.text.split(' ')[0]),['#13','#12','#11','#10','#9'])
+  const inspected={type:'ListItem' as const,text:/^#9 Archive/}
+  await v.press(inspected)
+  await v.press({text:'External merge'})
+  assert.equal(v.valueOf(filter),'merged')
+  assert.ok(v.find({type:'Tab',label:'Merged 34'}))
+  assert.ok(v.find({type:'Tab',label:'Open PRs 0'}))
+  assert.ok(v.find({text:'6 / 7'}))
+  assert.ok(v.find(inspected)?.props.current)
+  assert.ok(v.find({text:'View on GitHub'}))
+  await v.press({text:'Next items'})
+  assert.deepEqual(v.findAll({type:'ListItem'}).map(r=>r.text.split(' ')[0]),['#4','#3','#2','#1'])
+  assert.ok(v.find({text:'Next items'})?.disabled)
+  await v.unmount()
+})
+
+test('selected partial PR feeds never present bounded rows as authoritative repository totals',async()=>{
+  const app=activity('team/app')
+  const v=await mount(()=>repositoryWork(collectRepositoryWork([{activity:app,tasks:[]}]),'p'))
+  assert.ok(v.find({type:'Tab',label:'Open PRs'}))
+  assert.ok(v.find({type:'Tab',label:'Merged'}))
+  app.openPullTotal=65
+  app.mergedPullTotal=98
+  await v.rerender()
+  assert.ok(v.find({type:'Tab',label:'Open PRs 65'}))
+  await v.select(filter,'merged')
+  assert.ok(v.find({type:'Tab',label:'Merged 98'}))
+  assert.ok(v.find({text:'Loaded 1 of 98 merged pull requests. Refresh the project to load more.'}))
+  await v.unmount()
+})
+
+
+test('a delayed merged continuation cannot expose the prior account after the selected project refreshes',async()=>{
+  const app=activity('team/app')
+  app.pulls=Array.from({length:20},(_,i)=>({...pull,number:31-i,merged:true}))
+  app.mergedPage={repositoryId:'a',viewerId:'before',total:31,after:'cursor'}
+  const before={...app.mergedPage}
+  let started!:()=>void, finish!:()=>void
+  const entered=new Promise<void>(r=>{started=r})
+  const v=await mount({default:()=><Stack>{repositoryWork(collectRepositoryWork([{activity:app,tasks:[]}]),'p')}
+    <Button onPress={()=>{
+      app.mergedPage={...before,viewerId:'after'}
+      syncRepositoryPages('p',app)
+    }}>Account changed</Button></Stack>},{host:mockHost({requests:{'dashboard.mergedPage':()=>new Promise(resolve=>{
+    started()
+    finish=()=>resolve({repository:app.repository,pulls:Array.from({length:11},(_,i)=>({...pull,title:'Previous account',number:11-i,merged:true})),
+      mergedPage:{...before,after:null}})
+  })}})})
+  await v.select(filter,'merged')
+  for(let i=1;i<4;i++) await v.press({text:'Next items'})
+  const pending=v.press({text:'Next items'})
+  await entered
+  const switched=v.press({text:'Account changed'})
+  finish()
+  await Promise.all([pending,switched])
+  assert.equal(v.valueOf(filter),'merged')
+  assert.ok(v.find({text:'1 / 7'}))
+  assert.equal(v.find({type:'ListItem',text:/Previous account/}),null)
+  await v.unmount()
 })
