@@ -96,7 +96,9 @@ jobs:
           fi
           test "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" = "$GITHUB_SHA"
           if ! gh release view "$tag" --json id >/dev/null; then
-            gh release create "$tag" --verify-tag --draft --title "Autopilot $VERSION" --generate-notes
+            gh release create "$tag" --verify-tag --draft --title "Autopilot $VERSION" \
+              --notes "See the [changelog](https://github.com/$GH_REPO/blob/$GITHUB_SHA/CHANGELOG.md) and [Orca installation and update commands](https://github.com/$GH_REPO/blob/$GITHUB_SHA/docs/TEAM-SETUP.md#install-on-each-machine)." \
+              --generate-notes
           fi
           draft=$(gh release view "$tag" --json isDraft --jq .isDraft)
           if [ "$draft" = true ]; then
