@@ -194,6 +194,8 @@ export function boundDashboard(view: DashboardSnapshot, completeTaskSources = tr
     bytes += size
     view.tasks.push(item)
   }
+  const visibleIds=new Set(view.tasks.map(task=>task.id))
+  view.workTasksComplete=completeTaskSources && tasks.every(task=>task.stage==='complete' || visibleIds.has(task.id))
   view.omittedTasks = tasks.length - view.tasks.length
   return JSON.parse(JSON.stringify(view)) as DashboardSnapshot
 }

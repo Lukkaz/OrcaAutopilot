@@ -1,12 +1,13 @@
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { IssuePageRequest, IssuePageResult, RepositoryActivity } from './repository-activity'
+import type { IssuePageRequest, IssuePageResult, MergedPageResult, RepositoryActivity } from './repository-activity'
 import { itemUrl, matchesTasksReturn, type TasksReturn } from './tasks-navigation'
 
 const returnLifetime = 10 * 60_000
 
 function validTarget(target: TasksReturn) {
-  const window=target.issueWindow
-  if (window && (target.group!=='issues' || target.surface==='all' || typeof window.after!=='string' ||
+  if (target.issueWindow && target.mergedWindow) return false
+  const window=target.issueWindow ?? target.mergedWindow
+  if (window && (target.group!==(target.issueWindow?'issues':'merged') || target.surface==='all' || typeof window.after!=='string' ||
       !/^[!-~]{1,1024}$/.test(window.after) || !Number.isSafeInteger(window.offset) || window.offset<1 ||
       typeof window.viewerId!=='string' || typeof window.repositoryId!=='string')) return false
   return (target.surface===undefined || target.surface==='all') && typeof target.projectId==='string' && !!target.projectId && typeof target.repository==='string' &&
@@ -16,7 +17,7 @@ function validTarget(target: TasksReturn) {
 }
 
 export function registerTasksNavigation(orca: OrcaWorkerApi, readActivity:(target:TasksReturn)=>Promise<RepositoryActivity>,
-    readPage?:(input:IssuePageRequest)=>Promise<IssuePageResult>) {
+    readPage?:(input:IssuePageRequest)=>Promise<IssuePageResult>, readMergedPage?:(input:IssuePageRequest)=>Promise<MergedPageResult>) {
   // The worker outlives the sidebar. Keep only the most recent return, scoped to its desktop workspace.
   let pending: {target: TasksReturn; workspace: string; expiresAt: number} | undefined
   let generation=0
@@ -48,10 +49,14 @@ export function registerTasksNavigation(orca: OrcaWorkerApi, readActivity:(targe
     const issueContinuation=window && activity.issuePage?.repositoryId===window.repositoryId &&
       activity.issuePage.viewerId===window.viewerId ? await readPage?.({projectId:target.projectId,repository:target.repository,
         after:window.after,repositoryId:window.repositoryId,viewerId:window.viewerId}) : undefined
-    if (version!==generation || !matchesTasksReturn(activity,target,issueContinuation)) return null
+    const merged=target.mergedWindow
+    const mergedContinuation=merged && activity.mergedPage?.repositoryId===merged.repositoryId &&
+      activity.mergedPage.viewerId===merged.viewerId ? await readMergedPage?.({projectId:target.projectId,repository:target.repository,
+        after:merged.after,repositoryId:merged.repositoryId,viewerId:merged.viewerId}) : undefined
+    if (version!==generation || !matchesTasksReturn(activity,target,issueContinuation,mergedContinuation)) return null
     const current=await orca.host.call('workspace.readContext')
     return version===generation && Date.now()<expiresAt && current?.workspaceId===candidate.workspace
-      ? {target,activity,expiresAt,...(issueContinuation ? {issueContinuation} : {})} : null
+      ? {target,activity,expiresAt,...(issueContinuation ? {issueContinuation} : {}),...(mergedContinuation ? {mergedContinuation} : {})} : null
   })
   return openTasks
 }

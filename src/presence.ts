@@ -35,6 +35,10 @@ function workingBranches(rows:Branch[]) {
   return rows.filter(row=>!row.state).map(({branch,provider})=>({branch,provider}))
 }
 
+function validWorkingAgents(value:unknown,branches:Branch[]):value is number {
+  return typeof value==='number' && Number.isSafeInteger(value) && value>=branches.filter(b=>!b.state).length
+}
+
 // Separate files bound each writer's commit and keep legacy readers' two files unchanged in format.
 const branchesPath=(id:string)=>'.orca-autopilot-branches-v1/'+id+'.json'
 
@@ -43,8 +47,9 @@ export function recentPresence(at:number, now=Date.now()) {
 }
 
 export function currentNames(rows:ReportedStation[], now=Date.now()):ReportedStation[] {
-  return rows.map(({name,branches,branchesPartial,...row})=>workstationName(name) && recentPresence(row.at,now)
-    ? {...row,name,...(validBranches(branches) ? {branches,...(branchesPartial ? {branchesPartial} : {})} : {})} : row)
+  return rows.map(({name,branches,branchesPartial,workingAgents,...row})=>workstationName(name) && recentPresence(row.at,now)
+    ? {...row,name,...(validBranches(branches) ? {branches,...(branchesPartial ? {branchesPartial} : {}),
+        ...(validWorkingAgents(workingAgents,branches) ? {workingAgents} : {})} : {})} : row)
 }
 function validStation(row: Station, now: number) {
   return row && typeof row.id === 'string' && uuid.test(row.id) && Number.isSafeInteger(row.assigned) && row.assigned >= 0 &&
@@ -87,13 +92,16 @@ function samples(blob: PresenceBlob, legacy: boolean): Station[] {
   return result
 }
 
+export type PresencePublication = { repository:string; allowPublic:boolean; checkCheckout:()=>Promise<void> }
+
 export async function syncPresence(gh: GhRunner, repositoryId: string, own?: ReportedStation, expectedViewerId?:string,
-  {requireCompleteRead = false}: {requireCompleteRead?:boolean} = {}) {
+  {requireCompleteRead = false,publication}: {requireCompleteRead?:boolean; publication?:PresencePublication} = {}) {
   const name=own?.name
   if (own) {
-    const {name:reportedName,branches,branchesPartial,...anonymous}=own
+    const {name:reportedName,branches,branchesPartial,workingAgents,...anonymous}=own
     if (!validStation(anonymous,Date.now()) || (reportedName!==undefined && !workstationName(reportedName)) ||
         (branchesPartial!==undefined && (branchesPartial!==true || branches===undefined)) ||
+        (workingAgents!==undefined && (!validBranches(branches) || !validWorkingAgents(workingAgents,branches))) ||
         (branches!==undefined && (!reportedName || !recentPresence(own.at) || !validBranches(branches))))
       throw new Error('Invalid workstation sample')
   }
@@ -104,13 +112,17 @@ export async function syncPresence(gh: GhRunner, repositoryId: string, own?: Rep
     return result.data
   }
   async function lookup() {
-    const {viewer,node} = await query('query($repo:ID!,$ref:String!){viewer{id} node(id:$repo){... on Repository{id viewerPermission defaultBranchRef{name target{oid}} ref(qualifiedName:$ref){id target{oid}}}}}', {repo:repositoryId,ref:branch})
+    const {viewer,node} = await query('query($repo:ID!,$ref:String!){viewer{id} node(id:$repo){... on Repository{id nameWithOwner visibility isArchived viewerPermission defaultBranchRef{name target{oid}} ref(qualifiedName:$ref){id target{oid}}}}}', {repo:repositoryId,ref:branch})
     if (node?.id!==repositoryId) throw new Error('Presence repository changed')
     if (expectedViewerId!==undefined && (!expectedViewerId || viewer?.id!==expectedViewerId)) throw new Error('Presence account changed')
+    if (own && (node.isArchived!==false || !['PRIVATE','INTERNAL'].includes(node.visibility) &&
+        !(node.visibility==='PUBLIC' && publication?.allowPublic))) throw new Error('Presence visibility changed')
+    if (publication && node.nameWithOwner?.toLowerCase()!==publication.repository) throw new Error('Presence origin changed')
     if (own && !['ADMIN','MAINTAIN','WRITE'].includes(node.viewerPermission)) throw new Error('Presence write permission unavailable')
     if (!node.defaultBranchRef || 'refs/heads/'+node.defaultBranchRef.name === branch) throw new Error('Presence branch unavailable')
     return node
   }
+  await publication?.checkCheckout()
   const node=await lookup()
   let ref = node.ref
   if (ref === null) {
@@ -137,6 +149,7 @@ export async function syncPresence(gh: GhRunner, repositoryId: string, own?: Rep
     catch (error) { if (name || requireCompleteRead) throw error } // Anonymous coordination survives an unreadable optional name file.
     if (requireCompleteRead && rows.some(row=>row.at>Date.now())) throw new Error('Peer heartbeat is ahead of the local clock')
     const details=new Map<string,Branch[]>()
+    const workingCounts=new Map<string,number>()
     const incomplete=new Set<string>()
     const named=rows.filter(row=>recentPresence(row.at) && reports.some(r=>r.id===row.id && r.at===row.at))
     let ownDetailsRead=!named.some(row=>row.id===own?.id)
@@ -171,6 +184,8 @@ export async function syncPresence(gh: GhRunner, repositoryId: string, own?: Rep
             if (requireCompleteRead && data.complete!==true) throw new Error('Peer branch inventory is incomplete')
             if (data.complete!==true && (data.complete!==undefined || observed.length>=maxPresenceBranches)) incomplete.add(row.id)
             details.set(row.id,observed)
+            if ((activity===undefined || valid) && validWorkingAgents(data.workingAgents,observed))
+              workingCounts.set(row.id,data.workingAgents)
           }
         } catch (error) { if (requireCompleteRead) throw error }
       })
@@ -183,7 +198,8 @@ export async function syncPresence(gh: GhRunner, repositoryId: string, own?: Rep
       return currentNames([...stations.values()].map(row=>{
         const report=reports.find(r=>r.id===row.id && r.at===row.at)
         const branches=rows.includes(row) && details.get(row.id)
-        return report ? {...row,name:report.name,...(branches ? {branches,...(incomplete.has(row.id) ? {branchesPartial:true as const} : {})} : {})} : row
+        return report ? {...row,name:report.name,...(branches ? {branches,...(incomplete.has(row.id) ? {branchesPartial:true as const} : {}),
+          ...(workingCounts.has(row.id) ? {workingAgents:workingCounts.get(row.id)} : {})} : {})} : row
       }))
     }
     if (!own) return visible()
@@ -192,7 +208,7 @@ export async function syncPresence(gh: GhRunner, repositoryId: string, own?: Rep
     const enrich=previous && own.at>=previous.at && own.branches!==undefined && ownDetailsRead && !details.has(own.id)
     const old=details.get(own.id)
     const changed=previous && old && own.branches &&
-      (incomplete.has(own.id)!==!!own.branchesPartial || JSON.stringify(old)!==JSON.stringify(own.branches))
+      (incomplete.has(own.id)!==!!own.branchesPartial || workingCounts.get(own.id)!==own.workingAgents || JSON.stringify(old)!==JSON.stringify(own.branches))
     const dueChange=changed && own.at-previous.at>=60_000
     if (previous && own.at - previous.at < presenceInterval && !enrich && !dueChange) return visible()
     rows = rows.filter(row => row.id !== own.id && own.at - row.at < 7 * 86400_000)
@@ -210,19 +226,27 @@ export async function syncPresence(gh: GhRunner, repositoryId: string, own?: Rep
     let extraVariables=name ? ',$names:Base64String!,$namesPath:String!' : ''
     let extraFile=name ? ',{path:$namesPath,contents:$names}' : ''
     details.delete(own.id)
+    workingCounts.delete(own.id)
     if (own.branchesPartial) incomplete.add(own.id)
     else incomplete.delete(own.id)
     if (own.branches!==undefined) {
       details.set(own.id,own.branches)
+      if (own.workingAgents!==undefined) workingCounts.set(own.id,own.workingAgents)
       variables.branchesPath=branchesPath(own.id)
       const legacy=workingBranches(own.branches)
       const extended=own.branches.some(b=>b.forecast || b.state || b.issue || b.unavailable)
       variables.branches=Buffer.from(JSON.stringify({repositoryId,id:own.id,at:own.at,branches:legacy,complete:!own.branchesPartial,
+        ...(own.workingAgents!==undefined ? {workingAgents:own.workingAgents} : {}),
         ...(extended ? {activity:own.branches} : {})})).toString('base64')
       extraVariables+=',$branches:Base64String!,$branchesPath:String!'
       extraFile+=',{path:$branchesPath,contents:$branches}'
     }
     try {
+      if (publication) {
+        await publication.checkCheckout()
+        const fresh=await lookup()
+        if (fresh.ref?.id!==ref.id) throw new Error('Presence ref changed')
+      }
       const written = await query('mutation($ref:ID!,$oid:GitObjectID!,$content:Base64String!,$path:String!'+extraVariables+'){createCommitOnBranch(input:{branch:{id:$ref},expectedHeadOid:$oid,message:{headline:"Update workstation presence [skip ci]"},fileChanges:{additions:[{path:$path,contents:$content}'+extraFile+']}}){commit{oid}}}', variables)
       if (!written.createCommitOnBranch?.commit?.oid) throw new Error('Presence update unconfirmed')
     } catch (error) {

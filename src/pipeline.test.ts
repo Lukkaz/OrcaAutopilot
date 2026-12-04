@@ -344,6 +344,64 @@ test('waiting for a human review keeps the approved head eligible for a later qu
   assert.equal((await f.tick(1)).tasks[0].submittedHead,first)
 })
 
+test('automatic admission orders independent PRs then overlapping peers by age while renewing every owner',async()=>{
+  const f=fixture()
+  const run=await f.controller().start({...config,assisted:false},[
+    {...issue,number:1},{...issue,number:2},{...issue,number:3},{...issue,number:4,dependsOn:[1]}])
+  for (const t of run.tasks) Object.assign(t,{phase:'merge',pr:100+t.number,prCreatedAt:t.number===2 ? 1 : 20+t.number,
+    head:first,approvedHead:first,admission:{head:first,ready:true,paths:[t.number===3 ? 'src/other.ts' : 'src/common.ts']}})
+  run.tasks.reverse()
+  await f.store.save(run)
+  const admissions:number[]=[], inspections:number[]=[]
+  f.github.merge=async (_c,t)=>{ admissions.push(t.number); return 'queued' }
+  f.github.inspect=async (_c,t)=>{ inspections.push(t.number); return f.remote }
+  const firstPass=await f.tick(1)
+  assert.deepEqual(admissions,[3,2])
+  assert.deepEqual(inspections,[3,2])
+  assert.deepEqual(f.events.filter(s=>s.startsWith('claim')).sort(),['claim1','claim2','claim3','claim4'])
+  assert.match(firstPass.tasks.find(t=>t.number===1)!.reason!,/PR #102/)
+  assert.match(firstPass.tasks.find(t=>t.number===4)!.reason!,/dependency #1/)
+  // Next tick rechecks the waiting PR and observes any intervening head change.
+  f.remote.head=second
+  const next=await f.tick(1)
+  assert.equal(next.tasks.find(t=>t.number===1)!.phase,'review')
+  assert.deepEqual(admissions,[3,2])
+})
+
+test('manual modes cannot submit a previously approved journal head, including via the old action',async()=>{
+  for (const assisted of [true,undefined]) {
+    const f=fixture()
+    const run=await f.controller().start({...config,assisted},[issue])
+    Object.assign(run.tasks[0],{phase:'merge',pr:22,head:first,approvedHead:first})
+    await f.store.save(run)
+    assert.equal((await f.tick(1)).tasks[0].phase,'approval')
+    await assert.rejects(f.controller().action(1,'approve'),/unavailable/)
+    await f.tick(2)
+    assert.ok(f.events.includes('claim1'))
+    assert.ok(!f.events.includes('merge'))
+  }
+})
+
+test('native overlap waits survive a restart while leases renew and admission resumes from fresh checks',async()=>{
+  const f=fixture()
+  let now=10_000, attempts=0
+  const controller=()=>new PipelineController(f.store,f.execution,f.github,{now:()=>now,random:()=>0})
+  const run=await controller().start({...config,assisted:false},[issue])
+  Object.assign(run.tasks[0],{phase:'merge',pr:22,head:first,approvedHead:first})
+  await f.store.save(run)
+  f.github.merge=async ()=>++attempts===1 ? 'queueBusy' : 'queued'
+  let inspections=0
+  f.github.inspect=async ()=>{ inspections++; return f.remote }
+  await controller().tick()
+  for (let i=1;i<6;i++) {now+=10_000; await controller().tick()}
+  assert.equal(inspections,1)
+  assert.equal(f.events.filter(s=>s==='claim1').length,6)
+  now+=10_000
+  await controller().tick()
+  assert.equal(inspections,2)
+  assert.equal((await controller().get())!.tasks[0].submittedHead,first)
+})
+
 test('read retries persist across controllers and obey jitter, pause and a bounded attempt limit', async () => {
   const f = fixture()
   let now = 1000, reads = 0

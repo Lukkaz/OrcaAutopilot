@@ -62,6 +62,43 @@ test('a newer closed PR retains the older open PR and a tracked task opens its a
   assert.equal(managed.projectId,'agent-checkout')
 })
 
+test('All shows a newly merged bound PR while its managed journal still shows review',()=>{
+  const repo=project('tools')
+  const pr=pull(6,20,[3])
+  const tracked:DashboardTask={...task(3,10),state:'REVIEWING',stage:'review',head:pr.head,pr:'https://github.com/studio/tools/pull/6'}
+  repo.tasks=[tracked]
+  repo.repositoryActivity!.pulls=[pr]
+  const issue=()=>timelineRows([repo]).find(row=>row.key==='studio/tools/issues/3')!
+  assert.equal(issue().status,'Reviewing')
+  pr.merged=true
+  assert.equal(issue().status,'PR merged')
+  assert.equal(issue().tone,'success')
+  assert.equal(issue().updatedAt,20)
+  assert.equal(tracked.state,'REVIEWING')
+  for (const clock of [20,30,undefined]) {
+    tracked.activityAt=clock
+    assert.equal(issue().status,'Reviewing')
+  }
+  tracked.activityAt=10
+  pr.updatedAt=undefined
+  assert.equal(issue().status,'Reviewing')
+  pr.updatedAt=20
+  tracked.head='b'.repeat(40)
+  assert.equal(issue().status,'Reviewing')
+  tracked.head=pr.head
+  for (const other of ['https://github.com/studio/tools/pull/7','https://github.com/studio/other/pull/6',undefined]) {
+    tracked.pr=other
+    assert.equal(issue().status,'Reviewing')
+  }
+  tracked.pr='https://github.com/studio/tools/pull/6'
+  tracked.stage='active'
+  tracked.state='CLEANUP_PENDING'
+  assert.equal(issue().status,'Cleanup pending')
+  tracked.stage='blocked'
+  tracked.state='RECOVERY_REQUIRED'
+  assert.equal(issue().status,'Recovery required')
+})
+
 test('All drops repository observations after an origin mismatch and rejects invalid repository identities',()=>{
   const projectA=project('tools')
   projectA.repositoryActivity!.issues=[issue(1,123)]

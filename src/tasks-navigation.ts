@@ -1,5 +1,6 @@
-import type { IssuePageResult, RepositoryActivity } from './repository-activity'
+import type { IssuePageResult, MergedPageResult, RepositoryActivity } from './repository-activity'
 
+type PageWindow = {after:string; offset:number; repositoryId:string; viewerId:string}
 export type TasksReturn = {
   projectId: string
   repository: string
@@ -8,11 +9,19 @@ export type TasksReturn = {
   head?: string
   page: number
   surface?: 'all'
-  issueWindow?: {after:string; offset:number; repositoryId:string; viewerId:string}
+  issueWindow?:PageWindow
+  mergedWindow?:PageWindow
 }
-export type TasksReturnResult = {target: TasksReturn; activity: RepositoryActivity; expiresAt: number; issueContinuation?:IssuePageResult}
-export function matchesTasksReturn(activity: RepositoryActivity, target: TasksReturn, continuation?:IssuePageResult) {
+export type TasksReturnResult = {target: TasksReturn; activity: RepositoryActivity; expiresAt: number; issueContinuation?:IssuePageResult; mergedContinuation?:MergedPageResult}
+export function matchesTasksReturn(activity: RepositoryActivity, target: TasksReturn, continuation?:IssuePageResult, merged?:MergedPageResult) {
   if (activity.repository!==target.repository) return false
+  if (target.mergedWindow) {
+    const {repositoryId,viewerId}=target.mergedWindow
+    return !target.issueWindow && target.group==='merged' && target.surface!=='all' && activity.mergedPage?.repositoryId===repositoryId &&
+      activity.mergedPage.viewerId===viewerId && merged?.repository===target.repository &&
+      merged.mergedPage.repositoryId===repositoryId && merged.mergedPage.viewerId===viewerId &&
+      merged.pulls.some(pr=>pr.merged && pr.number===target.number && pr.head===target.head)
+  }
   if (target.issueWindow) {
     const {repositoryId,viewerId}=target.issueWindow
     return target.group==='issues' && target.surface!=='all' && activity.issuePage?.repositoryId===repositoryId &&

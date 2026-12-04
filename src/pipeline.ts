@@ -1,6 +1,8 @@
 import { observe, workflowState, type WorkflowState } from './workflow'
 import type { CreatedBranchProof, RemovedBranchProof } from './merged-cleanup'
 import { metadata, taskOrder, type RoleAgents, type IssueMetadata, type Provider } from './metadata'
+import { admissionPaths, orderedAdmissions, pathKey } from './merge-admission'
+import type { MergeResult } from './merge'
 import { advanceEffort, currentEffort, effortFreshMs, parseEffortEstimate, type EffortEstimate, type EffortHistory } from './effort'
 
 export interface PipelineConfig {
@@ -44,6 +46,7 @@ export interface ReviewFinding {severity: 'blocker' | 'major' | 'minor' | 'info'
 export type Phase = 'queued' | 'implement' | 'working' | 'pull' | 'review' | 'reviewing' |
   'checks' | 'approval' | 'merge' | 'remediate' | 'cleanup' | 'complete' | 'blocked' | 'cancelled'
 export interface PipelineTask extends PipelineIssue {
+  operatorApproval?: {runId:string;pr:number;head:string;generation:number}
   activityAt?: number
   effort?: EffortEstimate
   effortHistory?: EffortHistory
@@ -71,6 +74,9 @@ export interface PipelineTask extends PipelineIssue {
   reviewer?: string
   terminals: string[]
   pr?: number
+  prCreatedAt?: number
+  admission?: {head:string;ready:boolean;paths?:string[]}
+  queueRecheck?: {head:string;at:number}
   url?: string
   head?: string
   approvedHead?: string
@@ -110,11 +116,18 @@ export interface PipelineGithub {
   release(config: PipelineConfig, task: PipelineTask): Promise<void>
   pull(config: PipelineConfig, task: PipelineTask): Promise<{number: number; url: string; head: string}>
   inspect(config: PipelineConfig, task: PipelineTask): Promise<{
-    head: string; merged: boolean; checks: 'pending' | 'passed' | 'failed'; detail?: string; failedChecks?: string[]
+    head: string; merged: boolean; checks: 'pending' | 'passed' | 'failed'; detail?: string; failedChecks?: string[]; createdAt?:number
+    admission?:PipelineTask['admission']
   }>
-  merge(config: PipelineConfig, task: PipelineTask, expectedHead: string): Promise<'waiting' | 'queued' | 'merged' | void>
+  merge(config: PipelineConfig, task: PipelineTask, expectedHead: string): Promise<MergeResult | void>
 }
 const sha = /^[0-9a-f]{40}$/i
+export function hasOperatorApproval(c:PipelineConfig,t:PipelineTask) {
+  const consent=t.operatorApproval
+  return c.assisted===true && t.phase==='merge' && !!consent && consent.runId===c.id && !!t.pr && consent.pr===t.pr &&
+    sha.test(consent.head) && consent.head===t.approvedHead && consent.head===t.head &&
+    Number.isSafeInteger(consent.generation) && consent.generation>0
+}
 export class RetryableRead extends Error {
   constructor(readonly operation: string, detail: string, readonly contention = false) { super(detail) }
 }
@@ -165,6 +178,7 @@ function interruptEffort(t:PipelineTask, now:number) {
 }
 
 function transition(t: PipelineTask, phase: Phase, reason?: string) {
+  if (phase!=='merge') delete t.operatorApproval
   if (t.phase !== phase || !['working','reviewing'].includes(phase)) {
     delete t.effort
     delete t.effortHistory
@@ -192,6 +206,8 @@ function recordHead(t: PipelineTask, head: string) {
   t.head = head
   delete t.approvedHead
   delete t.submittedHead
+  delete t.admission
+  delete t.queueRecheck
 }
 
 export class PipelineController {
@@ -251,19 +267,27 @@ export class PipelineController {
       return run
     })
   }
-  pause() { return this.edit(run => { if (run.status !== 'complete') run.status = 'paused' }) }
+  pause() { return this.edit(run => {
+    if (run.status !== 'complete') run.status = 'paused'
+    for (const t of run.tasks) delete t.operatorApproval
+  }) }
   resume() { return this.edit(run => {
     if (run.status === 'paused') {
       for (const t of run.tasks) interruptEffort(t,this.clock.now())
       run.status = 'running'
     }
   }) }
-  action(number: number, action: 'pause' | 'resume' | 'cancel' | 'approve' | 'retry') {
+  action(number: number, action: 'pause' | 'resume' | 'cancel' | 'approve' | 'retry', approval?:PipelineTask['operatorApproval']) {
     return this.edit(run => {
       const t = run.tasks.find(t => t.number === number)
       if (!t || t.pending) throw new Error('Task needs reconciliation')
-      if (action === 'approve' && t.phase === 'approval' && !t.submittedHead && t.head === t.approvedHead) transition(t, 'merge')
-      else if (action === 'pause' && !settled(t.phase)) {
+      if (action==='approve' && approval && run.config.assisted===true && run.status==='running' && !t.paused &&
+          t.phase==='approval' && !t.submittedHead && approval.runId===run.config.id && approval.pr===t.pr &&
+          sha.test(approval.head) && approval.head===t.head && t.head===t.approvedHead && Number.isSafeInteger(approval.generation) && approval.generation>0) {
+        t.operatorApproval=approval
+        transition(t,'merge')
+      } else if (action === 'pause' && !settled(t.phase)) {
+        delete t.operatorApproval
         if (!t.paused) t.activityAt=this.clock.now()
         t.paused=true
       } else if (action === 'resume' && t.paused) {
@@ -281,7 +305,11 @@ export class PipelineController {
   tick(heartbeatOnly = false) {
     return this.edit(async run => {
       if (run.status !== 'running') return
-      for (const t of [...run.tasks].sort(taskOrder)) {
+      const work = [...run.tasks].sort(taskOrder)
+      const completed=new Set(work.filter(t=>t.phase==='complete').map(t=>t.number))
+      const admissions = orderedAdmissions(work.filter(t=>t.phase==='merge'),completed)
+      const admittedPaths=new Map<string,number>()
+      for (const t of [...work.filter(t=>t.phase!=='merge'),...admissions]) {
         this.checkpoint()
         if (t.paused || settled(t.phase) || (t.retryWait && t.retryWait.next > this.clock.now())) continue
         if (heartbeatOnly && (t.phase === 'queued' || t.pending)) continue
@@ -315,6 +343,21 @@ export class PipelineController {
         }
         this.checkpoint()
         if (heartbeatOnly) { interruptEffort(t,this.clock.now()); continue }
+        if (phase==='merge' && (run.config.assisted===false || hasOperatorApproval(run.config,t))) {
+          const wait=t.queueRecheck, remaining=(wait?.at ?? 0)-this.clock.now()
+          if (wait && wait.head===t.head && remaining>0 && remaining<=60_000) continue
+          delete t.queueRecheck
+          const unresolved = t.dependsOn.find(n=>!run.tasks.some(d=>d.number===n && d.phase==='complete'))
+          if (unresolved!==undefined) {
+            t.reason='Waiting for dependency #'+unresolved+' before queue admission'
+            continue
+          }
+          const prior=admissionPaths(t)?.map(p=>admittedPaths.get(pathKey(p))).find(n=>n!==undefined)
+          if (prior!==undefined) {
+            t.reason='Recheck overlapping files after queue admission of PR #'+prior
+            continue
+          }
+        }
         if (mutation) {
           if (phase === 'queued') observe(t,'CLAIMED')
           t.pending = phase
@@ -323,6 +366,8 @@ export class PipelineController {
         }
         try {
           await this.advance(run.config, t, () => this.store.save(run))
+          if (phase==='merge' && t.pr && t.head && t.submittedHead===t.head)
+            for (const path of admissionPaths(t) ?? []) admittedPaths.set(pathKey(path),t.pr)
           if (t.retryWait && t.reason?.includes('. Recheck at ')) delete t.reason
           delete t.retryWait
           delete t.pending
@@ -420,6 +465,8 @@ export class PipelineController {
       }
       case 'checks': case 'approval': case 'merge': {
         const pr = await this.github.inspect(c, t)
+        if (Number.isFinite(pr.createdAt)) t.prCreatedAt=pr.createdAt
+        if (pr.admission) t.admission=pr.admission
         if (pr.head !== t.head) {
           recordHead(t, pr.head)
           return transition(t, pr.merged ? 'blocked' : 'review', 'PR head changed')
@@ -447,7 +494,14 @@ export class PipelineController {
         if (pr.checks !== 'passed') return t.phase === 'merge' ? transition(t, 'checks') : undefined
         if (t.phase === 'approval') return
         if (t.phase === 'checks') return transition(t, c.assisted !== false ? 'approval' : 'merge')
+        // A persisted manual approval from an older client is not autonomous consent.
+        if (c.assisted!==false && !hasOperatorApproval(c,t)) return transition(t,'approval')
         const result = await this.github.merge(c, t, t.approvedHead)
+        if (result==='queueBusy' || result==='dependency') {
+          t.queueRecheck={head:t.approvedHead,at:this.clock.now()+60_000}
+          t.reason=result==='dependency' ? 'Waiting for confirmed completion of dependency issues' : 'Waiting to recheck changed files against the GitHub merge queue'
+          return
+        }
         if (result === 'waiting') {
           t.reason = 'Waiting for merge requirements'
           return

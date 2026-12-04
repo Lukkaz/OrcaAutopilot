@@ -1,5 +1,42 @@
 # Implementation status
 
+## 0.1.19 refresh and distribution checks
+
+On Windows with Orca 1.4.287, installing the newer 0.1.18 listing with `orca plugin install lukkaz.autopilot --catalog community` migrated an existing 0.1.17 Git install. An independent `orca plugin list --json` read returned `running`, source kind `marketplace`, commit `857c494`, and no pending permission review. A local fingerprint of the three saved sharing preferences was identical before and after migration.
+
+Simulated GitHub traffic during a one-hour cleanup workload with a worker restart, comparing `857c494` to `542b948` on Windows with real temporary Git repositories:
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| Twelve idle projects | 240 | 36 |
+| Protected merged branch | 48 | 9 |
+| Failed merge-list reads | 20 | 4 |
+| GitHub throttling | 112 | 4 |
+
+Engine adapter calls at 0, 30 and 60 seconds fell from 24 to 15 for pending CI and from 20 to 13 for pending review on `2f0a1b4`. Idle intake stayed at six. These counts measure controlled workloads. The plugin also rechecks identity and occupancy when an operation may change a repository.
+
+The two-developer fixture at `27224a8` observed eight projects. Per installation, mock GitHub requests went from 135 to 119 at cold start, 120 to 19 at 30 seconds, and 122 to 19 at one minute. At integration commit `9c19739` on Windows, a read-only invocation of `readObservationIdentity` against the affected studio repository resolved the viewer, repository, default branch and coordination and presence revisions in one authenticated GraphQL request.
+
+On Orca 1.4.287 for Windows, a private disposable repository received a workstation heartbeat on the first worker poll with fresh storage at `27c47ab`. Two isolated native plugins used one Windows host and one GitHub login. An independent read-only plugin saw the named workstation with zero assignments. The operator had not started the scheduler or selected Share. After Stop sharing and unloading both fixtures, the presence branch remained at `514c2ed`.
+
+## Project pipeline totals
+
+At `e031315`, the Windows Orca claim and merge tests ran two independent GitHub adapters against a simulated GitHub ledger. Simultaneous reservations for two different PRs changing the same path produced one winner. Retrying after reading the winner’s commit still held the other PR while the native queue entry was invisible. PRs changing separate paths could proceed. The tests exercised explicit supervised approval, lost acknowledgments, restart and renamed paths. The atomic reservation covers participating updated installations. GitHub remains responsible for enforcing its native queue and required checks on submissions from other clients.
+
+On Windows with Orca 1.4.287, a mounted project dashboard at `7e18363` showed 47 merged PRs and nine open PRs. A separate read-only GitHub query returned the same totals. Paging in the mounted panel visited all 47 distinct merged PRs over ten pages and made two continuation requests beyond the first window. A mounted regression moved an open PR into Merged while the panel remained open and checked the new totals and existing row disclosure. At `639bc2c`, a timeline regression also confirmed that a newly merged PR at the exact journaled head updates its displayed stage. Recovery and cleanup retain their own status.
+
+An independent mounted read of the same project at `cdc61b2` saw the merged total increase to 48, matching GitHub. It also saw 97 open issues and nine open PRs. The Queued tile showed **17+** and its four pages held 17 distinct work items. The issue source was partial. GitHub had zero PRs admitted to its native merge queue. The Active tile showed 11 working agents, matching the native inventory. The test opened a row in each pipeline category and verified both Orca Tasks and GitHub actions.
+
+## Whole-issue branch progress
+
+For ordinary pull requests with one closing issue and no sub-issues, the calendar-time model uses recent PRs in the same repository that closed their linked issues. A read-only Windows and Node 26 retrospective at `a6b6d47` tested predictions 20 minutes after each PR opened, using earlier merges as the historical window. Expanding that window from 20 to 60 candidates produced forecasts for 12 of 18 held-out pairs, up from 11. Median absolute error among the available forecasts fell from 99 to 90 minutes. The largest error was nearly 29 hours. The percentage represents modeled remaining calendar time through issue closure. Review, CI and merge delays can move the estimate substantially.
+
+On Windows with Orca 1.4.287, the SDK-mounted compactTeam fixture based on `9abd918` showed a draft PR with a modeled 89% of its linked issue’s duration remaining and **ETA 18 min left**, a peer checklist with **ETA unavailable**, and the first of two branch pages. The 360-pixel README image uses the installed Orca renderer with fictional data. The repository activity tests use completed parent issues and include their final acceptance interval in the forecast. Production prediction error has not been measured.
+
+On the same Windows checkout, calling `readRepositoryActivity('Lukkaz/OrcaAutopilot')` through Node and the signed-in GitHub CLI returned two open issues, twelve completed parents and zero eligible forecasts. The GraphQL response was complete. The read used the existing bounded repository request.
+
+On Windows with Orca 1.4.287, a mounted check of both views at `f673137` combined live repository activity with recorded native worktree inventory from a studio project. Three agents lacked native issue links and resolved via the head branches of their PRs. One displayed 1% remaining and **ETA 6 min left**, one displayed its pending checks with insufficient comparable history, and one displayed its dependency on another open branch. A subsequent native inventory contained two of the three agents. Both views traversed three branch pages in both directions, with the expected disabled buttons at the ends.
+
 ## 0.1.18 project activity and issue browsing
 
 On December 4, 2026, an authenticated read of the affected repository returned 94 open issues. The 0.1.17 project tab displayed the size of its first 40-item response. On Windows with Orca 1.4.287, an SDK-mounted project tab used live GitHub responses and traversed all 19 pages. Its 94 distinct issue numbers matched an independent `gh issue list --state open --limit 500 --json number` read. The three responses held 40, 40 and 14 issues, and the last page disabled **Next items**.
@@ -14,7 +51,7 @@ The bug hunt on base `ff4e222` reproduced a peer clock 20 seconds ahead hiding a
 
 ## 0.1.16 progress and branch collection
 
-On Windows with Orca Desktop 1.4.287, the desktop renderer displayed an assignment with 38% of its work remaining and a separate native turn with a 25% estimated remaining duration. Each had its own labeled finish time. The 360-pixel screenshot in the README uses fictional projects and controlled observations. Mounted regressions cover a newer waiting report superseding a live ETA on a second workstation.
+On Windows with Orca Desktop 1.4.287, the desktop renderer displayed an assignment with 38% of its work remaining and a separate native turn with a 25% estimated remaining duration. Each had its own labeled finish time. Mounted regressions cover a newer waiting report superseding a live ETA on a second workstation.
 
 In a private disposable GitHub repository, a developer-authored PR merged after the collector's baseline. Three real CI checks passed. The production collector verified the unchanged head, removed its local and remote source branch, then ran again. The second pass deleted zero refs. Full ref snapshots preserved all unrelated branches. The pilot used one Windows machine and one GitHub account. [Cleanup verification](BRANCH-CLEANUP.md#verification)
 

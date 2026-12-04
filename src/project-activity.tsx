@@ -6,7 +6,7 @@ import { pullState } from './repository-work'
 
 type Entry = {
   key:string; title:string; status:string; tone:Tone; at?:number
-  ref:string; href?:string; audit?:true
+  ref:string; href?:string; audit?:true; forecastEvidence?:string
 }
 const pageSize=6
 const paging=atom<{repository:string; page:number} | null>(null)
@@ -37,7 +37,15 @@ function entries(repository:string, activity:RepositoryActivity | undefined, dat
     const href=prefix+key
     if (item.url && item.url.toLowerCase()!==href) return
     const ref=(path==='pull'?'PR #':'Issue #')+item.number
-    add({key,ref,href,title:item.title || ref,status,tone,at:latestTime(item.updatedAt)})
+    let forecastEvidence:string|undefined
+    if ('goalForecast' in item && item.goalForecast && activity) {
+      const {samples,etaLow,etaHigh}=item.goalForecast
+      if (etaLow && etaHigh) {
+        const minutes=(time:number)=>Math.ceil((time-activity.observedAt)/60_000)
+        forecastEvidence=samples+' comparable completed issues took '+minutes(etaLow)+'–'+minutes(etaHigh)+' more min from the observed PR age.'
+      }
+    }
+    add({key,ref,href,forecastEvidence,title:item.title || ref,status,tone,at:latestTime(item.updatedAt)})
   }
   if (activity) {
     for (const issue of activity.issues) item('issues',issue,'Open','neutral')
@@ -98,6 +106,7 @@ export function projectActivity(repository:string | undefined, activity:Reposito
     !github ? 'Repository activity unavailable.' : undefined
   return <Stack gap="sm">
     <Stack gap="xs"><Heading level={2}>Project activity</Heading>{valid && <Text muted size="xs">{repository}</Text>}</Stack>
+    {github?.pulls.some(pr=>pr.goalForecast) && <Text muted size="sm">A modeled branch percentage estimates the share of time remaining from issue creation to closure. The ETA uses comparable issues closed by merged PRs in this repository.</Text>}
     {notice && <Text muted size="sm">{notice}</Text>}
     {!!rows.length && <List label="Observed project activity">{rows.slice(page*pageSize,(page+1)*pageSize).map(row=>
       <ListItem key={row.key}><Stack gap="xs">
@@ -109,6 +118,7 @@ export function projectActivity(repository:string | undefined, activity:Reposito
           {row.href ? <Link href={row.href}>{row.ref}</Link> : <Text muted size="xs">{row.ref}</Text>}
           <Text muted size="xs">{row.at===undefined ? 'Update time unavailable' : (row.audit?'':'Updated ')+format.format(row.at)}</Text>
         </Row>
+        {row.forecastEvidence && <Text size="xs" muted>{row.forecastEvidence}</Text>}
       </Stack></ListItem>
     )}</List>}
     {!rows.length && github && !options.loading && !options.unavailable && <Text muted size="sm">No project activity observed.</Text>}

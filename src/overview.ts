@@ -11,6 +11,7 @@ type Directory = { truncated: boolean; projects: { id:string; kind:string; hostI
 type Ledger = {claims:Ownership[];partial:boolean}
 export type TeamProgress = {tasks:DashboardTask[];partial:boolean;ledger?:Ledger}
 type Readers = {
+  validRepository?:(repo:string)=>Promise<boolean>
   currentDirectory?: ()=>Promise<Directory>
   activity?: (repo:string)=>Promise<RepositoryActivity>
   installation(project:string,repo:string): Promise<string|undefined>
@@ -188,8 +189,12 @@ async function managed(binding:Binding,shared:Shared,read:Readers,metadataBudget
     row.sources.stations='current'
     appendStations(row,currentNames(stations.value),metadataBudget/2)
   }
-  return observedTasks((tracked ?? []).map(t=>({...t,journal:true})),ready.status==='fulfilled' ? ready.value.tasks : [],
-    report?.tasks ?? [],owners,installation).map(task=>summary(task,repo))
+  const tasks=observedTasks((tracked ?? []).map(t=>({...t,journal:true})),ready.status==='fulfilled' ? ready.value.tasks : [],
+    report?.tasks ?? [],owners,installation)
+  // Only the journal and verified ready list can introduce waiting work.
+  const waiting=tasks.filter(task=>task.stage==='queue').length
+  if (row.sources.tasks==='current' || tracked && ready.status==='fulfilled' && waiting===0) row.waitingIssues=waiting
+  return tasks.map(task=>summary(task,repo))
 }
 
 function fillTimeline(row:OverviewProject, tasks:DashboardTask[], activity:RepositoryActivity|undefined, budget:number) {
@@ -197,10 +202,17 @@ function fillTimeline(row:OverviewProject, tasks:DashboardTask[], activity:Repos
   function offer<T>(at:number|undefined,item:T,target:T[],kind:'task'|'github',omit:()=>void) {
     entries.push({at:at ?? -Infinity,bytes:size(item),kind,add:()=>{target.push(item)},omit})
   }
-  for (const task of tasks) offer(task.activityAt,task,row.tasks,'task',()=>{row.sources.tasks='partial'})
+  row.workTasksComplete=row.observationOnly || row.sources.tasks==='current'
+  for (const task of tasks) offer(task.activityAt,task,row.tasks,'task',()=>{
+    row.sources.tasks='partial'
+    if (task.stage!=='complete') row.workTasksComplete=false
+  })
   if (activity && activity.repository.toLowerCase()===row.repository) {
     const result:RepositoryActivity={repository:row.repository,observedAt:activity.observedAt,base:activity.base,
       partial:activity.partial,issues:[],pulls:[],closedIssues:[],closedPulls:[],
+      ...(activity.mergedPullTotal!==undefined && {mergedPullTotal:activity.mergedPullTotal}),
+      ...(activity.openPullTotal!==undefined && {openPullTotal:activity.openPullTotal}),
+      ...(activity.mergeQueueDepth!==undefined && {mergeQueueDepth:activity.mergeQueueDepth}),
       ...(activity.openIssueTotal!==undefined && {openIssueTotal:activity.openIssueTotal})}
     if (size(result)+32<=budget) {
       row.repositoryActivity=result
@@ -294,13 +306,17 @@ export async function readOverview(profiles:Profile[],directory:Directory,read:R
       fillTimeline(row,tasks,binding===primary ? activity : undefined,quota-(size(row)-initial)-12)
       if (binding===primary) {
         activityByRepo.set(repo,{repositoryActivity:row.repositoryActivity,repositoryActivityStatus:row.repositoryActivityStatus})
-        if (row.repositoryActivityStatus!=='current') overview.partial=true
+        if (read.activity && row.repositoryActivityStatus!=='current') overview.partial=true
         delete row.repositoryActivity
       }
       if (Object.values(row.sources).includes('partial') || binding.profile && Object.values(row.sources).some(s=>s!=='current')) overview.partial=true
     }
   })
   // Rebind every projection after remote work, including the local path when an ID is reused.
+  const accessible=new Set<string>()
+  if (read.validRepository) await each([...groups.keys()],async repo=>{
+    if (await read.validRepository!(repo).catch(()=>false)) accessible.add(repo)
+  })
   const current=read.currentDirectory ? await read.currentDirectory().catch(()=>undefined) : directory
   if (current?.truncated) overview.partial=true
   const visibleNow=new Map(current?.projects.filter(visible).map(p=>[p.id,p]))
@@ -308,10 +324,12 @@ export async function readOverview(profiles:Profile[],directory:Directory,read:R
     if (!row.repository || !retained.has(row)) return
     const project=visibleNow.get(local.id)
     const observed=project?.path===local.path ? await origin(project).catch(()=>undefined) : undefined
-    if (observed && observed.repository===row.repository && (observed.source==='registration')===!!row.registeredOrigin) return
+    if ((!read.validRepository || accessible.has(row.repository)) && observed && observed.repository===row.repository && (observed.source==='registration')===!!row.registeredOrigin) return
     delete row.registeredOrigin
     delete row.localInstallation
     delete row.policy
+    delete row.workTasksComplete
+    delete row.waitingIssues
     delete row.repositoryActivity
     Object.assign(row,unavailable(local.id))
     overview.partial=true

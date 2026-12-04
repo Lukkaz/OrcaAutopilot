@@ -1,0 +1,115 @@
+name: Verify and release
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    paths: [orca-plugin.json]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      publish: ${{ steps.version.outputs.publish }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 26.12.1
+      - name: Check release version
+        id: version
+        env:
+          BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          node --input-type=module <<'JS'
+          import { execFileSync } from 'node:child_process'
+          import { appendFileSync, readFileSync } from 'node:fs'
+          const current = JSON.parse(readFileSync('orca-plugin.json')).version
+          const stable = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
+          if (!stable.test(current)) throw Error('Expected a stable version')
+          const previous = JSON.parse(execFileSync('git', ['show', process.env.BEFORE + ':orca-plugin.json'])).version
+          if (!stable.test(previous)) throw Error('Invalid previous stable version')
+          const before = previous.split('.').map(BigInt)
+          const after = current.split('.').map(BigInt)
+          const index = after.findIndex((part, i) => part !== before[i])
+          if (index >= 0 && after[index] < before[index]) throw Error('Release version decreased')
+          const publish = process.env.GITHUB_EVENT_NAME === 'push' && index >= 0
+          appendFileSync(process.env.GITHUB_OUTPUT, 'version=' + current + '\npublish=' + publish + '\n')
+          JS
+      - name: Install pinned native verification runtime
+        run: |
+          curl --fail --location --retry 3 --silent --show-error \
+            https://github.com/stablyai/orca/releases/download/v1.4.287/orca-ide_1.4.287_amd64.deb -o "$RUNNER_TEMP/orca.deb"
+          echo "82c32d52a48053d8fa4f9e6572ffc7215ec5e686893d071c345f0b803fe8a99a  $RUNNER_TEMP/orca.deb" | sha256sum -c -
+          dpkg-deb -x "$RUNNER_TEMP/orca.deb" "$RUNNER_TEMP/orca-sdk"
+          echo "ORCA_CLI_COMMAND=$RUNNER_TEMP/orca-sdk/opt/Orca/resources/bin/orca-ide" >> "$GITHUB_ENV"
+      - run: npm ci
+      - run: npm run verify
+      - name: Package verified revision
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          npm run build
+          cd .orca/releases
+          file="autopilot-$VERSION-${GITHUB_SHA:0:12}.zip"
+          unzip -tq "$file"
+          sha256sum "$file" > SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: verified-${{ github.sha }}
+          path: .orca/releases/
+          include-hidden-files: true
+          if-no-files-found: error
+
+  publish:
+    needs: verify
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.verify.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency: release-${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: verified-${{ github.sha }}
+      - name: Publish verified archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          tag="v$VERSION"
+          file="autopilot-$VERSION-${GITHUB_SHA:0:12}.zip"
+          diff -u SHA256SUMS <(sha256sum "$file")
+          # Never replace a tag or replace assets on a published release.
+          if ! gh api "repos/$GH_REPO/git/ref/tags/$tag" --silent; then
+            gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" --silent
+          fi
+          test "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" = "$GITHUB_SHA"
+          if ! gh release view "$tag" --json id >/dev/null; then
+            gh release create "$tag" --verify-tag --draft --title "Autopilot $VERSION" \
+              --notes "See the [changelog](https://github.com/$GH_REPO/blob/$GITHUB_SHA/CHANGELOG.md) and [Orca installation and update commands](https://github.com/$GH_REPO/blob/$GITHUB_SHA/docs/TEAM-SETUP.md#install-on-each-machine)." \
+              --generate-notes
+          fi
+          draft=$(gh release view "$tag" --json isDraft --jq .isDraft)
+          if [ "$draft" = true ]; then
+            gh release upload "$tag" "$file" SHA256SUMS --clobber
+          fi
+          mkdir verified
+          gh release download "$tag" --pattern "$file" --pattern SHA256SUMS --dir verified
+          cmp "$file" "verified/$file"
+          cmp SHA256SUMS verified/SHA256SUMS
+          if [ "$draft" = true ]; then
+            gh release edit "$tag" --draft=false
+          fi
+          test "$(gh release view "$tag" --json isDraft --jq .isDraft)" = false
+          test "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" = "$GITHUB_SHA"

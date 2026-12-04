@@ -96,11 +96,16 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
       linkedIssue: listing.truncated ? undefined : bindIssue?.(workspace), local: workspace.hostId ? workspace.hostId === 'local' : null})
   }
 
+  // Keep the local count before the bounded native-session projection. A paired host
+  // may report the same agents through repository presence.
+  const localCounts=new Map<string,{terminals:Set<string>;sessions:Set<string>;count:number}>()
+  const uncertain=new Set<string>()
   // Keep at most eight host requests in flight, including when one workspace is slow.
   let next = 0
   async function countAgents() {
     while (next < jobs.length) {
       const {project, workspaceId, workspaceName, branch, local, forecastEligible, linkedIssue} = jobs[next++]
+      if (local===null) uncertain.add(project.id)
       try {
         const result = await orca.host.call('agents.list', {workspaceId})
         const observedAt = Date.now()
@@ -121,7 +126,16 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
           if (agent.terminalId) terminals.add(agent.terminalId)
           if (agent.sessionId) sessions.add(agent.sessionId)
           if (duplicateTerminal || duplicateSession) continue
-          if (agent.state === 'working') working++
+          if (agent.state === 'working') {
+            working++
+            if (local) {
+              const count=localCounts.get(project.id) ?? {terminals:new Set<string>(),sessions:new Set<string>(),count:0}
+              if (!(agent.terminalId && count.terminals.has(agent.terminalId) || agent.sessionId && count.sessions.has(agent.sessionId))) count.count++
+              if (agent.terminalId) count.terminals.add(agent.terminalId)
+              if (agent.sessionId) count.sessions.add(agent.sessionId)
+              localCounts.set(project.id,count)
+            }
+          }
           else if (agent.state === 'waiting' || agent.state === 'blocked') waiting++
           else if (agent.state !== 'done') throw new Error('Unknown agent state')
           const row: NativeSession = {
@@ -150,6 +164,7 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
           project.waiting += waiting
         }
       } catch {
+        if (local!==false) uncertain.add(project.id)
         project.working = project.waiting = null
         project.partial = partial = true
       } finally {
@@ -163,6 +178,7 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
     }
   }
   await Promise.all(Array.from({length: Math.min(8, jobs.length)}, countAgents))
+  for (const p of projects) if (p.local && !incomplete && !uncertain.has(p.id)) p.localWorking=localCounts.get(p.id)?.count ?? 0
   await history?.observe(nativeSessions.flatMap(row => observations.get(row) ?? []))
   let bytes = Buffer.byteLength(JSON.stringify({projects, partial, directoryPartial})) + 128
   for (const [index, session] of nativeSessions.entries()) {

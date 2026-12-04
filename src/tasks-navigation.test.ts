@@ -90,3 +90,30 @@ test('return from a later issue page verifies current repository, viewer and con
     assert.equal(reads,2)
   } finally {await worker.deactivate()}
 })
+
+test('a later merged PR returns only on its verified current head, viewer and repository',async()=>{
+  const host=mockHost({capabilities:['workspace:read','workspace:write'],results:{
+    'workspace.readContext':{workspaceId:'desk',branch:'main',displayName:'Desk',terminals:[]},'commands.run':{ran:true}}})
+  const info={total:47,after:'cursor20',viewerId:'V1',repositoryId:'R1'}
+  const target:TasksReturn={projectId:'p',repository:'team/app',group:'merged',number:7,head:'a'.repeat(40),page:8,
+    mergedWindow:{after:'cursor40',offset:40,repositoryId:'R1',viewerId:'V1'}}
+  const activity:RepositoryActivity={repository:target.repository,base:'main',observedAt:1,partial:true,issues:[],pulls:[],mergedPage:info}
+  const pull={number:7,head:target.head!,title:'Merged change',merged:true,draft:false,issues:[],url:'',base:'main',author:'dev',review:'APPROVED',checks:'SUCCESS'}
+  let reads=0
+  const worker=await mountWorker({default:orca=>registerTasksNavigation(orca,async()=>activity,undefined,async input=>{
+    assert.equal(input.after,'cursor40')
+    reads++
+    return {repository:target.repository,pulls:[pull],mergedPage:{...info,after:null}}
+  })},{host})
+  try {
+    await worker.request('dashboard.openTasks',target)
+    assert.equal((await worker.request('dashboard.takeTasksReturn'))?.mergedContinuation?.pulls[0].number,7)
+    pull.head='b'.repeat(40)
+    await worker.request('dashboard.openTasks',target)
+    assert.equal(await worker.request('dashboard.takeTasksReturn'),null)
+    info.viewerId='V2'
+    await worker.request('dashboard.openTasks',target)
+    assert.equal(await worker.request('dashboard.takeTasksReturn'),null)
+    assert.equal(reads,2)
+  } finally {await worker.deactivate()}
+})

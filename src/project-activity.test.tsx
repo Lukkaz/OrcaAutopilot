@@ -118,3 +118,14 @@ test('paging keeps unverified times last, clamps after refresh and distinguishes
   assert.deepEqual(view.errors,[])
   await view.unmount()
 })
+
+test('activity explains the whole-issue duration estimate and observed range of remaining time',async()=>{
+  const source=activity(), at=source.observedAt
+  source.pulls=[{...pull(12,'Update search',29),goalForecast:{samples:5,percentComplete:89,eta:at+18*60_000,
+    etaLow:at+3*60_000,etaHigh:at+77*60_000}}]
+  const v=await mount(()=>projectActivity(repo,source,null))
+  try {
+    assert.ok(v.find({text:/share of time remaining from issue creation to closure/}))
+    assert.ok(v.find({text:/5 comparable completed issues took 3–77 more min/}))
+  } finally {await v.unmount()}
+})

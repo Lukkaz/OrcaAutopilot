@@ -1,5 +1,5 @@
 import { assert, test } from 'orca/testing'
-import { GitHub, acquisitionExcluded, type ClaimOwner } from './github'
+import { GitHub, MergeReservationContention, acquisitionExcluded, type ClaimOwner } from './github'
 import { createHash } from 'node:crypto'
 import { Buffer } from 'node:buffer'
 
@@ -12,6 +12,7 @@ function fixture() {
   const hash=(text:string)=>createHash('sha1').update(text).digest('hex')
   const claimTrees=new Map<string,{path:string;mode:string;type:string;sha:string;size:number}[]>()
   const blobs=new Map<string,string>()
+  const pulls=new Map<number,{number:number;state:string;headRefOid:string;baseRefName:string;mergeQueueEntry:null|{id:string}}>()
   const versions = new Map<string,Map<string,string>>()
   const oid = () => generation.toString(16).padStart(40,'0')
   versions.set(oid(),new Map())
@@ -28,6 +29,8 @@ function fixture() {
       if (fields.oid !== oid()) throw new Error('expectedHeadOid conflict')
       const files = new Map(versions.get(oid()))
       files.set(fields.path,atob(fields.content))
+      for (const [,marker] of fields.query.matchAll(/\{path:"(merge-scopes\/[a-f0-9]{64})",contents:\$content\}/g))
+        files.set(marker,atob(fields.content))
       if (fields.stagePath) {
         assert.match(fields.query,/expectedHeadOid:\$oid/)
         assert.match(fields.query,/additions:\[\{path:\$path,contents:\$content\},\{path:\$stagePath,contents:\$stageContent\},\{path:\$effortPath,contents:\$effortContent\}\]/)
@@ -38,6 +41,26 @@ function fixture() {
       versions.set(oid(),files)
       if (lostResponse) throw new Error('connection lost after send')
       return JSON.stringify({data:{createCommitOnBranch:{commit:{oid:oid()}}}})
+    }
+    if (fields.query.includes('file(path:$path)')) {
+      assert.ok(args.includes('--include'))
+      const text=versions.get(oid())?.get(fields.path)
+      const file=text ? {object:{text,isTruncated:false}} : null
+      return 'HTTP/2 200 OK\r\nDate: '+new Date(now).toUTCString()+'\r\n\r\n'+
+        JSON.stringify({data:{repository:{defaultBranchRef:{name:defaultBranch},ref:{target:{oid:oid(),file}}}}})
+    }
+    if (fields.query.includes('tip:object(oid:$oid)')) {
+      const files=versions.get(fields.oid)
+      if (!files) throw new Error('Unknown scope tip')
+      const rows:Record<string,unknown>={tip:{oid:fields.oid}}
+      for (const [,alias,tip,path] of fields.query.matchAll(/([sr]\d+):object\(expression:"([a-f0-9]{40}):([^"]+)"\)/g)) {
+        assert.equal(tip,fields.oid)
+        const text=files.get(path)
+        rows[alias]=text===undefined ? null : {text,isTruncated:false}
+      }
+      for (const [,alias,pr] of fields.query.matchAll(/(p\d+):pullRequest\(number:(\d+)\)/g))
+        rows[alias]=pulls.get(Number(pr)) ?? null
+      return JSON.stringify({data:{repository:rows}})
     }
     if (fields.expr) {
       const [sha,path] = fields.expr.split(':')
@@ -66,9 +89,10 @@ function fixture() {
     }
     return JSON.stringify({data:{repository:{defaultBranchRef:{name:defaultBranch},ref:{target:{oid:oid()}}}}})
   }
-  return {gh,file:(path:string)=>versions.get(oid())!.get(path),client:()=>new GitHub('team/repo',gh), advance:()=>{now+=120_000}, lose:()=>{lostResponse=true},
+  return {gh,pulls,file:(path:string)=>versions.get(oid())!.get(path),client:()=>new GitHub('team/repo',gh), advance:()=>{now+=120_000}, lose:()=>{lostResponse=true},
     changeDefault:(branch:string)=>{defaultBranch=branch},
-    truncate:()=>{truncated=true}, seed:(path:string,text:string)=>{versions.get(oid())!.set(path,text)}}
+    truncate:()=>{truncated=true}, seed:(path:string,text:string)=>{versions.get(oid())!.set(path,text)},
+    clear:(path:string)=>{ const next=new Map(versions.get(oid())); next.delete(path); generation++; versions.set(oid(),next) }}
 }
 test('claim renewal stops when the coordination branch becomes the repository default',async()=>{
   const f=fixture(), client=f.client()
@@ -77,6 +101,29 @@ test('claim renewal stops when the coordination branch becomes the repository de
   f.changeDefault('autopilot/coordination')
   await assert.rejects(client.renew(claim,120000),/coordination base/i)
   assert.equal(f.file('claims/1.json'),before)
+})
+test('an incomplete or expired single-response claim cannot authorize renewal',async()=>{
+  const f=fixture()
+  const claim=await f.client().acquire(1,owner('first'),60000)
+  const file={object:{text:JSON.stringify(claim),isTruncated:false}}
+  const target={oid:'a'.repeat(40),file}
+  const data=(value:unknown)=>({repository:{defaultBranchRef:{name:'main'},ref:{target:value}}})
+  const date=new Date(claim.heartbeatAt).toUTCString()
+  for (const [stamp,body] of [
+    [date,{data:data(target),errors:[{message:'partial result'}]}],['bad date',{data:data(target)}],
+    [date,{data:data({oid:target.oid})}],[date,{data:data({...target,oid:'bad'})}],
+    [date,{data:data({...target,file:{object:{...file.object,isTruncated:true}}})}],
+    [new Date(claim.expiresAt).toUTCString(),{data:data(target)}]
+  ] as const) {
+    let reads=0
+    const gh=new GitHub('team/repo',async args=>{
+      reads++
+      assert.ok(args.includes('--include') && args.includes('path=claims/1.json'))
+      return 'HTTP/2 200 OK\r\nDate: '+stamp+'\r\n\r\n'+JSON.stringify(body)
+    })
+    await assert.rejects(gh.renew(claim,60000))
+    assert.equal(reads,1)
+  }
 })
 test('a claim bound to a PR cannot create a replacement when the original no longer matches',async()=>{
   const f=fixture()
@@ -241,20 +288,72 @@ test('merge reservation survives restart, a lost response and claim renewal',asy
   const f = fixture(), client=f.client()
   const claim=await client.renew(await client.acquire(7,owner('a'),60000),60000,11)
   const intent={repository:'team/repo',pr:11,head:'b'.repeat(40),base:'main'}
-  await assert.rejects(client.reserveMergeIntent(claim,{...intent,pr:12}),/does not match/)
+  await assert.rejects(client.reserveMergeIntent(claim,{...intent,pr:12},['a.ts']),/does not match/)
   await client.renew(claim,90_000)
   f.lose()
-  await assert.rejects(client.reserveMergeIntent(claim,intent),/connection lost/)
-  assert.equal(await f.client().reserveMergeIntent(claim,intent),false)
+  await assert.rejects(client.reserveMergeIntent(claim,intent,['a.ts']),/connection lost/)
+  assert.equal(await f.client().reserveMergeIntent(claim,intent,['a.ts']),false)
   assert.equal((await client.verify(claim)).execution,'a')
 })
 test('competing merge reservations admit one enqueue for a PR head',async()=>{
   const f=fixture(), a=f.client(), b=f.client()
   const claim=await a.renew(await a.acquire(7,owner('a'),60000),60000,11)
   const intent={repository:'team/repo',pr:11,head:'b'.repeat(40),base:'main'}
-  const results=await Promise.allSettled([a.reserveMergeIntent(claim,intent),b.reserveMergeIntent(claim,intent)])
+  const results=await Promise.allSettled([a.reserveMergeIntent(claim,intent,['same.ts']),b.reserveMergeIntent(claim,intent,['same.ts'])])
   assert.equal(results.filter(r=>r.status==='fulfilled' && r.value===true).length,1)
-  assert.equal(await b.reserveMergeIntent(claim,intent),false)
+  assert.equal(await b.reserveMergeIntent(claim,intent,['same.ts']),false)
+})
+test('a different owned PR losing the ledger CAS retries after proving its intent absent',async()=>{
+  const f=fixture(), a=f.client(), b=f.client()
+  const claims=[await a.renew(await a.acquire(7,owner('a'),60_000),60_000,11),
+    await b.renew(await b.acquire(8,owner('b'),60_000),60_000,12)]
+  const reserve=(i:number)=>[a,b][i].reserveMergeIntent(claims[i],{repository:'team/repo',pr:claims[i].pr!,head:'b'.repeat(40),base:'main'},['disjoint'+i+'.ts'])
+  const results=await Promise.allSettled([reserve(0),reserve(1)])
+  const lost=results.findIndex(r=>r.status==='rejected' && r.reason instanceof MergeReservationContention)
+  assert.ok(lost>=0)
+  assert.equal(results.filter(r=>r.status==='fulfilled' && r.value).length,1)
+  assert.equal(await reserve(lost),true)
+  assert.equal(await reserve(lost),false)
+})
+test('different checkouts racing overlapping PRs cannot both enqueue before the native queue is visible',async()=>{
+  for (const outcome of ['merged','confirmed closed','operator reconciled']) {
+    const f=fixture(), clients=[f.client(),f.client()]
+    const claims=[await clients[0].renew(await clients[0].acquire(7,owner('a'),60_000),60_000,11),
+      await clients[1].renew(await clients[1].acquire(8,owner('b'),60_000),60_000,12)]
+    const intents=claims.map((c,i)=>({repository:'team/repo',pr:c.pr!,head:(i===0 ? 'a' : 'b').repeat(40),base:'main'}))
+    const reserve=(i:number)=>clients[i].reserveMergeIntent(claims[i],intents[i],[i===0 ? 'SRC/app.ts' : 'src/App.ts'])
+    const race=await Promise.allSettled([reserve(0),reserve(1)])
+    assert.equal(race.filter(r=>r.status==='fulfilled' && r.value).length,1)
+    const lost=race.findIndex(r=>r.status==='rejected' && r.reason instanceof MergeReservationContention)
+    assert.ok(lost>=0)
+    const winner=1-lost, peer=intents[winner]
+    const pr={number:peer.pr,state:'OPEN',headRefOid:peer.head,baseRefName:'main',mergeQueueEntry:null}
+    f.pulls.set(peer.pr,pr)
+    const contention=(error:unknown)=>error instanceof MergeReservationContention
+    await assert.rejects(reserve(lost),contention)
+    pr.state='CLOSED'
+    await assert.rejects(reserve(lost),contention)
+    if (outcome==='merged') pr.state='MERGED'
+    if (outcome==='confirmed closed') {
+      await clients[winner].confirmMergeIntent(claims[winner],peer)
+      await clients[winner].confirmMergeIntent(claims[winner],peer)
+      pr.headRefOid='c'.repeat(40)
+      await assert.rejects(reserve(lost),contention)
+      pr.headRefOid=peer.head
+    }
+    if (outcome==='operator reconciled') f.clear('merge-intents/'+peer.pr+'/'+peer.head+'.json')
+    assert.equal(await reserve(lost),true)
+    assert.equal(await reserve(lost),false)
+  }
+})
+test('an existing legacy merge receipt is retained and never grants another enqueue',async()=>{
+  const f=fixture(), client=f.client()
+  const claim=await client.renew(await client.acquire(7,owner('a'),60000),60000,11)
+  const intent={repository:'team/repo',pr:11,head:'b'.repeat(40),base:'main'}, path='merge-intents/11/'+intent.head+'.json'
+  const legacy=JSON.stringify({...intent,generation:1,issue:7,execution:'a',reservedAt:claim.claimedAt})
+  f.seed(path,legacy)
+  assert.equal(await client.reserveMergeIntent(claim,intent,['file.ts']),false)
+  assert.equal(f.file(path),legacy)
 })
 test('recovers draft creation and ready delivery without duplicate PR mutations',async()=>{
   const f=fixture(), head='a'.repeat(40)

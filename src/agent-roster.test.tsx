@@ -28,6 +28,12 @@ function compact(projects:OverviewProject[],sessions:NativeSession[]=[],stations
   return mount(()=><Stack>{compactTeamRoster(stations,projects,inventory,pausedProject)}</Stack>)
 }
 
+function activity(issueIds:number[], completed=3,total=4) {
+  return {repository:'studio/atlas',observedAt:Date.now(),base:'main',partial:false,pulls:[],issues:issueIds.map(number=>({
+    number,title:'Issue '+number,url:'https://github.com/studio/atlas/issues/'+number,labels:[],assignees:[],subIssues:{completed,total}
+  }))}
+}
+
 test('All groups simultaneous native agents on one branch and hides sessions outside the visible project scope',async()=>{
   const work=session('atlas','w',{branch:'fix/search',provider:'codex'})
   const v=await compact([], [work,{...work,workspaceId:'w2',terminalId:'other'},
@@ -35,7 +41,7 @@ test('All groups simultaneous native agents on one branch and hides sessions out
   assert.equal(v.findAll({type:'Text',text:'fix/search'}).length,1)
   assert.ok(v.find({text:'Atlas · Codex ×2'}))
   assert.equal(v.find({text:'hidden-private-branch'}),null)
-  assert.equal(v.findAll({text:/^(No turn estimate reported|Awaiting work report)$/}).length,1)
+  assert.equal(v.findAll({text:'ETA unavailable'}).length,1)
   await v.unmount()
 })
 
@@ -45,15 +51,15 @@ test('a partial ledger still shows confirmed local branch activity without attac
   run.sources.claims='partial'
   const v=await compact([run],[session('atlas','w',{branch:'observed'})])
   assert.ok(v.find({text:'observed'}))
-  assert.ok(v.find({text:/^(No turn estimate reported|Awaiting work report)$/}))
+  assert.ok(v.find({text:'ETA unavailable'}))
   assert.equal(v.find({type:'Progress'}),null)
   await v.unmount()
 })
 
-test('All pairs the exact working review session with its own estimate and branch',async()=>{
+test('All shows the whole issue checklist when the review assignment reports completion',async()=>{
   const review=task(8,'Review parser',{journal:true,state:'REVIEWING',stage:'review',role:'reviewer',agent:'Claude',workspace:'author-tree',
     nativeSession:{workspace:'review-tree',terminal:'owned'},effort:{completedUnits:10,remainingUnits:0,percentRemaining:0,observedAt:Date.now()}})
-  const p=project('atlas',[review],[claim(8,'mine',{branch:'story/issue-8'})])
+  const p=project('atlas',[review],[claim(8,'mine',{branch:'story/issue-8'})],{repositoryActivity:activity([8],1,9)})
   const native=session('atlas','review-tree',{terminalId:'owned',branch:'user/review-8',provider:'Claude'})
   const peer=session('atlas','author-tree',{terminalId:'owned',branch:'user/author-8',provider:'codex'})
   const v=await compact([p],[native,peer])
@@ -61,8 +67,9 @@ test('All pairs the exact working review session with its own estimate and branc
   assert.ok(v.find({text:'Atlas · Claude Code'}))
   assert.ok(v.find({text:'user/author-8'}))
   assert.equal(v.findAll({type:'Progress'}).length,1)
-  assert.equal(v.find({type:'Progress'})?.props.value,0)
-  assert.equal(v.findAll({text:/^(No turn estimate reported|Awaiting work report)$/}).length,1)
+  assert.equal(v.find({type:'Progress'})?.props.value,89)
+  assert.ok(v.find({text:'89%'}))
+  assert.equal(v.findAll({text:'ETA unavailable'}).length,2)
   assert.equal(v.find({text:/story\/issue-8/}),null)
   await v.unmount()
 })
@@ -96,20 +103,24 @@ test('All labels owner-reported execution branches, requires current matching ro
   claims[4].execution='replaced'
   claims[5].heartbeatAt=now-16*60_000
   claims.push(claim(8,'unrelated',{branch:'story/8'}))
-  const p=project('atlas',tasks,claims)
+  const p=project('atlas',tasks,claims,{repositoryActivity:activity([1])})
   const v=await compact([p],[],[station,{...station,key:'peer',title:'Build-PC',state:'Connected',assigned:4},
     {...station,key:'old',title:'Historical',state:'Last observed'}])
   assert.ok(v.find({text:'Build-PC'}))
   assert.equal(v.find({text:'Historical'}),null)
   assert.equal(v.find({text:'Studio-Mac'}),null)
   assert.ok(v.find({text:'story/1'}))
-  assert.equal(v.findAll({text:/^(No turn estimate reported|Awaiting work report)$/}).length,2)
+  assert.equal(v.findAll({text:'ETA unavailable'}).length,3)
   assert.equal(v.findAll({type:'Progress'}).length,1)
   assert.equal(v.find({text:'story/4'}),null)
-  await v.press({text:'Next branches'})
+  assert.equal(v.find({text:'Previous items',type:'Button'})?.props.disabled,true)
+  assert.ok(v.find({text:'1 / 2'}))
+  await v.press({text:'Next items'})
   assert.ok(v.find({text:'story/4'}))
+  assert.ok(v.find({text:'2 / 2'}))
+  assert.equal(v.find({text:'Next items',type:'Button'})?.props.disabled,true)
   assert.equal(v.findAll({type:'Text',text:/^story\//}).length,1)
-  await v.press({text:'Previous branches'})
+  await v.press({text:'Previous items'})
   assert.ok(v.find({text:'story/1'}))
   assert.deepEqual(v.errors,[])
   await v.unmount()
@@ -127,7 +138,7 @@ function selectedBranches(projects:OverviewProject[], sessions:NativeSession[], 
 test('selected project pairs a reviewer with the exact native worktree, groups shared work on the same branch and isolates parallel projects',async()=>{
   const review=task(8,'Review parser',{journal:true,state:'REVIEWING',stage:'review',role:'reviewer',agent:'Claude',workspace:'author-tree',
     nativeSession:{workspace:'review-tree',terminal:'owned'},effort:{completedUnits:10,remainingUnits:0,percentRemaining:0,observedAt:Date.now()}})
-  const atlas=project('atlas',[review,task(12,'Publish docs')],[claim(8,'mine',{branch:'story/issue-8'}),claim(12,'peer',{branch:'feature/docs'})])
+  const atlas=project('atlas',[review,task(12,'Publish docs')],[claim(8,'mine',{branch:'story/issue-8'}),claim(12,'peer',{branch:'feature/docs'})],{repositoryActivity:activity([8,12])})
   const tools=project('tools',[{...review,agent:'Tools provider'}],[claim(8,'mine',{branch:'tools/8'})])
   const v=await selectedBranches([tools,atlas],[
     session('atlas','review-tree',{terminalId:'owned',branch:'feature/review',provider:'Claude'}),
@@ -140,9 +151,9 @@ test('selected project pairs a reviewer with the exact native worktree, groups s
   assert.ok(v.find({text:'#8 · Claude Code · Review · Studio-Mac'}))
   assert.ok(v.find({text:'#12 · Codex · Implementation'}))
   assert.ok(v.find({text:'Codex · Studio-Mac'}))
-  assert.equal(v.find({type:'Progress',label:/^#8 estimated review effort/})?.props.value,0)
-  assert.equal(v.find({type:'Progress',label:/^#12 estimated implementation effort/})?.props.value,25)
-  assert.equal(v.findAll({text:/^(No turn estimate reported|Awaiting work report)$/}).length,1)
+  assert.equal(v.find({type:'Progress',label:/^#8 whole issue/})?.props.value,25)
+  assert.equal(v.find({type:'Progress',label:/^#12 whole issue/})?.props.value,25)
+  assert.equal(v.findAll({text:'ETA unavailable'}).length,3)
   assert.equal(v.find({text:/Tools provider|tools\/private|story\/issue-8/}),null)
   assert.deepEqual(v.errors,[])
   await v.unmount()
@@ -157,7 +168,7 @@ test('selected project keeps working branches visible without stale, malformed o
     claim(2,'peer',{branch:'peer/stale'}),claim(3,'peer',{branch:'peer/invalid'})])
   const v=await selectedBranches([atlas],[session('atlas','local',{branch:'local/reassigned'})])
   for (const branch of ['local/reassigned','peer/stale','peer/invalid']) assert.ok(v.find({type:'Text',text:branch}))
-  assert.equal(v.findAll({text:/^(No turn estimate reported|Awaiting work report)$/}).length,3)
+  assert.equal(v.findAll({text:'ETA unavailable'}).length,3)
   assert.equal(v.find({type:'Progress'}),null)
   assert.equal(v.find({text:/% remaining|Previous execution/}),null)
   await v.unmount()
@@ -165,17 +176,17 @@ test('selected project keeps working branches visible without stale, malformed o
 
 test('selected project distinguishes confirmed local idle from incomplete or paused observations',async()=>{
   const owned=task(1,'Local author',{journal:true,nativeSession:{workspace:'local',terminal:'term'}})
-  const atlas=project('atlas',[owned,task(2,'Idle peer')],[claim(1,'mine',{branch:'local/old'}),claim(2,'peer',{branch:'peer/old'})])
+  const atlas=project('atlas',[owned,task(2,'Idle peer')],[claim(1,'mine',{branch:'local/old'}),claim(2,'peer',{branch:'peer/old'})],{repositoryActivity:activity([1])})
   const local=session('atlas','local',{branch:'local/observed'})
   const stations=[station,{...station,key:'peer',title:'Build-PC',state:'Connected',assigned:0}]
   for (const [state,partial,paused,empty] of [
     ['done',false,undefined,'No local agents are working on a branch in Atlas.'],
     ['waiting',true,undefined,'Waiting · ETA paused'],
-    ['working',false,'atlas','No active branches reported for Atlas.'],
+    ['working',false,'atlas','Paused · ETA paused'],
   ] as const) {
     const v=await selectedBranches([atlas],[{...local,state},session('tools','local',{branch:'tools/active'})],{stations,partial,paused})
     assert.ok(v.find({text:empty}))
-    if (state==='waiting') assert.equal(v.find({type:'Progress'})?.props.value,25)
+    if (state!=='done') assert.equal(v.find({type:'Progress'})?.props.value,25)
     else assert.equal(v.find({type:'Progress'}),null)
     assert.equal(v.find({text:/Estimating|peer\/old|tools\/active/}),null)
     await v.unmount()
@@ -184,7 +195,7 @@ test('selected project distinguishes confirmed local idle from incomplete or pau
 
 test('an earlier idle workstation report does not hide a newer verified agent estimate',async()=>{
   const now=Date.now()
-  const atlas=project('atlas',[task(2,'Active work')],[claim(2,'peer',{branch:'peer/active',heartbeatAt:now})])
+  const atlas=project('atlas',[task(2,'Active work')],[claim(2,'peer',{branch:'peer/active',heartbeatAt:now})],{repositoryActivity:activity([2])})
   const peer={...station,key:'peer',title:'Build-PC',observedAt:now-5_000,assigned:0}
   const view=await selectedBranches([atlas],[],{stations:[station,peer]})
   try {assert.equal(view.find({type:'Progress'})?.props.value,25)} finally {await view.unmount()}
@@ -200,7 +211,7 @@ test('All requires a named connected workstation for each branch while selected 
   ]
   const tasks=[task(1,'Old report'),task(2,'Lease only'),task(3,'Active peer')]
   const atlas=project('atlas',tasks,[claim(1,uuid,{branch:'stale/station'}),claim(2,'lease',{branch:'lease/only'}),
-    claim(3,'connected',{branch:'build/release'})])
+    claim(3,'connected',{branch:'build/release'})],{repositoryActivity:activity([1,2,3])})
   const local=session('atlas','local',{branch:'topic/local'})
   const all=await compact([atlas],[local],stations)
   assert.ok(all.find({text:'Build-PC'}))
@@ -209,10 +220,10 @@ test('All requires a named connected workstation for each branch while selected 
   assert.equal(all.find({text:/Mira|Old-PC|Workstation|01234567|topic\/local|stale\/station|lease\/only/i}),null)
   await all.unmount()
 
-  const selected=await selectedBranches([project('atlas',tasks.slice(0,2),atlas.claims.slice(0,2))],[local],{stations})
+  const selected=await selectedBranches([project('atlas',tasks.slice(0,2),atlas.claims.slice(0,2),{repositoryActivity:activity([1,2])})],[local],{stations})
   for (const branch of ['topic/local','lease/only','stale/station']) assert.ok(selected.find({text:branch}))
   assert.equal(selected.findAll({type:'Progress'}).length,2)
-  assert.equal(selected.findAll({text:/^(No turn estimate reported|Awaiting work report)$/}).length,1)
+  assert.equal(selected.findAll({text:'ETA unavailable'}).length,3)
   assert.ok(selected.find({text:'Codex'}))
   assert.equal(selected.find({text:/Mira|Old-PC|Workstation|01234567/i}),null)
   await selected.unmount()
@@ -231,16 +242,16 @@ test('external branch reports are project and station scoped and never duplicate
   const selected=await selectedBranches([atlas,project('tools',[],[])],[local],{stations})
   assert.ok(selected.find({text:'Codex · Build-PC'}))
   assert.ok(selected.find({text:'Codex · Studio-Mac'}))
-  assert.equal(selected.findAll({text:/^(No turn estimate reported|Awaiting work report)$/}).length,2)
+  assert.equal(selected.findAll({text:'ETA unavailable'}).length,2)
   assert.equal(selected.find({type:'Progress'}),null)
   assert.equal(selected.find({text:/tools\/private|local\/duplicate|self\/report|expired|lease-only/}),null)
   await selected.unmount()
 
-  const managed=project('atlas',[task(5,'Author')],[claim(5,peer.key,{branch:report.branch})])
+  const managed=project('atlas',[task(5,'Author')],[claim(5,peer.key,{branch:report.branch})],{repositoryActivity:activity([5])})
   const all=await compact([managed],[],[{...peer,assigned:1,branchReports:[...peer.branchReports!,{...report,branch:'ordinary'}]}])
   assert.ok(all.find({text:'Build-PC'}))
   assert.ok(all.find({text:'ordinary'}))
-  assert.equal(all.findAll({text:/^(No turn estimate reported|Awaiting work report)$/}).length,1)
+  assert.equal(all.findAll({text:'ETA unavailable'}).length,2)
   assert.equal(all.findAll({type:'Progress'}).length,1)
   await all.unmount()
 })
@@ -248,7 +259,7 @@ test('external branch reports are project and station scoped and never duplicate
 test('a waiting peer retains its issue measurement on the project and suppresses every live ETA',async()=>{
   const now=Date.now()
   const taskRow=task(8,'Feature',{eta:now+90_000})
-  const p=project('atlas',[taskRow],[claim(8,'peer',{heartbeatAt:now-2000,branch:'feature'})])
+  const p=project('atlas',[taskRow],[claim(8,'peer',{heartbeatAt:now-2000,branch:'feature'})],{repositoryActivity:activity([8])})
   const peer:RosterStation={...station,key:'peer',title:'Studio Two',observedAt:now,assigned:1,
     branchReports:[{branch:'feature',projectId:'atlas',provider:'Codex',state:'waiting',issue:8,at:now-1000}]}
   const view=await selectedBranches([p],[],{stations:[peer]})
@@ -262,29 +273,29 @@ test('a waiting peer retains its issue measurement on the project and suppresses
   await all.unmount()
 })
 
-test('an independent agent shows issue progress and a separately scoped turn ETA, suspending it on idle',async()=>{
+test('independent sessions use only matching whole-issue evidence and pause the ETA on idle',async()=>{
   const now=Date.now(), forecast={observedAt:now,finishAt:now+80_000,samples:5,percentRemaining:42}
   const p=project('atlas',[],[],{repositoryActivity:{repository:'studio/atlas',base:'main',partial:false,observedAt:now,
-    issues:[{number:9,title:'Index',url:'https://github.com/studio/atlas/issues/9',labels:[],assignees:[],subIssues:{completed:3,total:4}}],pulls:[]}})
+    issues:[{number:9,title:'Index',url:'https://github.com/studio/atlas/issues/9',labels:[],assignees:[],subIssues:{completed:3,total:4,eta:now+60_000}}],pulls:[]}})
   const active=session('atlas','w',{branch:'index',linkedIssue:{repository:'studio/atlas',number:9},forecast})
   const view=await selectedBranches([p],[active])
   assert.equal(view.find({type:'Progress'})?.props.value,25)
-  assert.ok(view.find({text:/3 of 4 sub-issues closed.*Turn ETA/}))
+  assert.ok(view.find({text:/^ETA unavailable$/}))
   await view.unmount()
   const waiting=await selectedBranches([p],[{...active,state:'waiting'}])
   assert.equal(waiting.find({type:'Progress'})?.props.value,25)
   assert.ok(waiting.find({text:/Waiting · ETA paused/}))
   assert.equal(waiting.find({text:/Turn ETA/}),null)
   await waiting.unmount()
-  p.repositoryActivity!.issues[0].subIssues={completed:3,total:4,eta:now+3_600_000}
+  p.repositoryActivity!.issues[0].goalEta=now+18*60_000
   const issueRate=await selectedBranches([p],[active])
   assert.equal(issueRate.find({type:'Progress'})?.props.value,25)
-  assert.ok(issueRate.find({text:/Issue ETA.*sub-issue pace/}))
+  assert.ok(issueRate.find({text:/^ETA 18 min left$/}))
   assert.equal(issueRate.find({text:/Turn ETA/}),null)
   await issueRate.unmount()
   const noLink=await selectedBranches([p],[{...active,linkedIssue:{repository:'other/atlas',number:9}}])
-  assert.equal(noLink.find({type:'Progress'})?.props.value,42)
-  assert.ok(noLink.find({text:'42% of turn remaining (est.)'}))
+  assert.equal(noLink.find({type:'Progress'}),null)
+  assert.ok(noLink.find({text:'ETA unavailable'}))
   assert.equal(noLink.find({text:/sub-issues/}),null)
   await noLink.unmount()
 })
@@ -294,8 +305,125 @@ test('expired native forecasts and newer-than-history running turns never acquir
   const peer:RosterStation={...station,key:'peer',observedAt:now,branchReports:[
     {projectId:'atlas',at:now-13*60_000,branch:'old',provider:'codex'}]}
   const view=await selectedBranches([project('atlas',[],[])],[session('atlas','w',{branch:'long',forecastUnavailable:'insufficient-tail'})],{stations:[peer]})
-  assert.ok(view.find({text:'Longer than comparable turns'}))
+  assert.ok(view.find({text:'ETA unavailable'}))
   assert.equal(view.find({text:'old'}),null)
   assert.equal(view.find({type:'Progress'}),null)
   await view.unmount()
+})
+
+test('branch pages clamp after shrink and reset on view, project or repository changes',async()=>{
+  const sessions=Array.from({length:7},(_,i)=>session('atlas','w'+i,{branch:'topic/'+i}))
+  const inventory:ProjectInventory={partial:false,projects:['atlas','tools'].map(id=>({id,name:id,kind:'git',
+    local:true,hidden:false,workspaces:7,working:7,waiting:0,partial:false})),nativeSessions:sessions}
+  const projects=[project('atlas',[],[]),project('tools',[],[])]
+  let scope:string|undefined
+  const v=await mount(()=><Stack>{scope ? projectActiveBranches([station],projects,inventory,scope) :
+    compactTeamRoster([station],projects,inventory)}</Stack>)
+  try {
+    for (const selected of [undefined,'atlas']) {
+      scope=selected
+      await v.rerender()
+      assert.ok(v.find({text:'1 / 3'}))
+      await v.press({text:'Next items'})
+      await v.press({text:'Next items'})
+      assert.ok(v.find({text:'topic/6'}))
+      inventory.nativeSessions=sessions.slice(0,2)
+      await v.rerender()
+      assert.equal(v.find({text:'Next items'}),null)
+      inventory.nativeSessions=sessions
+      await v.rerender()
+      assert.ok(v.find({text:'1 / 3'}))
+      await v.press({text:'Next items'})
+    }
+    scope='tools'
+    await v.rerender()
+    scope='atlas'
+    await v.rerender()
+    assert.ok(v.find({text:'1 / 3'}))
+    await v.press({text:'Next items'})
+    projects[0].repository='other/atlas'
+    await v.rerender()
+    assert.ok(v.find({text:'1 / 3'}))
+    assert.deepEqual(v.errors,[])
+  } finally { await v.unmount() }
+})
+
+test('only an explicitly completed parent can report zero remaining on a local or shared branch',async()=>{
+  const now=Date.now()
+  const data=activity([8],4,4)
+  const row=data.issues[0]
+  const shared:RosterStation={...station,key:'peer',observedAt:now,branchReports:[{projectId:'atlas',branch:'shared',issue:8,provider:'codex'}]}
+  const work=session('atlas','w',{branch:'local',linkedIssue:{repository:'studio/atlas',number:8}})
+  const cases:[NonNullable<OverviewProject['repositoryActivity']>,boolean][]=[
+    [data,false],
+    [{...data,issues:[],closedIssues:[row]},false],
+    [{...data,issues:[],closedIssues:[{...row,completedGoal:true as const}]},true],
+    [{...data,issues:[],closedIssues:[{...row,completedGoal:true as const}],observedAt:now-12*60_000},false]
+  ]
+  for (const [observed,zero] of cases) {
+    const p=project('atlas',[],[],{repositoryActivity:observed})
+    const v=await compact([p],[work],[station,shared])
+    try {
+      assert.equal(v.findAll({text:'0%'}).length,zero?2:0)
+      assert.equal(v.findAll({type:'Progress',label:'#8 whole issue, 0% remaining'}).length,zero?2:0)
+    } finally { await v.unmount() }
+  }
+})
+
+test('All uses the canonical origin activity window for a session on a second checkout',async()=>{
+  const atlas=project('atlas',[],[])
+  const sibling=project('sibling',[],[],{repository:atlas.repository,repositoryActivity:activity([9])})
+  const work=session('atlas','w',{branch:'local',linkedIssue:{repository:'studio/atlas',number:9}})
+  const v=await compact([sibling,atlas],[work])
+  try { assert.equal(v.find({type:'Progress'})?.props.value,25) } finally { await v.unmount() }
+})
+
+test('both views identify exact draft PR stages for unlinked native and shared branches',async()=>{
+  const now=Date.now()
+  const prs=[212,206,205].map((number,i)=>({
+    number,title:'Feature',url:'',author:'dev',head:'a'.repeat(40),headRefName:'feat/'+i,headRepository:'studio/atlas',
+    branchIssue:[138,139,141][i],base:'main',draft:true,merged:false,review:'NONE',checks:'PENDING',issues:[[138,139,141][i]]
+  }))
+  const data:NonNullable<OverviewProject['repositoryActivity']>={...activity([138,139,141]),pulls:prs,
+    issues:[138,139,141].map(number=>({number,title:'Feature',url:'',assignees:[],labels:[]}))}
+  const projectRow=project('atlas',[],[],{repositoryActivity:data})
+  const runs=[session('atlas','w0',{branch:'feat/0'}),session('atlas','w1',{branch:'feat/1'})]
+  const stations=[station,{...station,key:'other',observedAt:now,branchReports:[{projectId:'atlas',branch:'feat/2',provider:'codex'}]}]
+  for (const view of [await compact([projectRow],runs,stations),await selectedBranches([projectRow],runs,{stations})]) {
+    try {
+      for (const {number} of prs) assert.ok(view.find({text:'Draft PR #'+number+' · CI running'}))
+      assert.equal(view.findAll({text:'ETA unavailable'}).length,3)
+      assert.equal(view.find({type:'Progress'}),null)
+    } finally { await view.unmount() }
+  }
+  const [ordinary]=data.pulls
+  data.pulls=[{...ordinary,branchIssue:undefined}]
+  const partial=await selectedBranches([projectRow],runs,{stations})
+  try {
+    assert.ok(partial.find({text:'Observed Draft PR #212 · CI running'}))
+    assert.equal(partial.find({type:'Progress'}),null)
+  } finally { await partial.unmount() }
+  data.pulls=prs
+  data.pulls[0].goalForecast={percentComplete:11,eta:now+18*60_000,etaLow:now+4*60_000,etaHigh:now+190*60_000,samples:6}
+  const modeled=await selectedBranches([projectRow],runs,{stations})
+  try {
+    assert.ok(modeled.find({text:'89%'}))
+    assert.ok(modeled.find({text:'ETA 18 min left'}))
+    assert.equal(modeled.find({type:'Progress',label:/estimated calendar time from issue creation to closure, based on 6 completed issues, observed range 4–190 minutes left/})?.props.value,89)
+  } finally { await modeled.unmount() }
+  data.pulls[0].goalForecast.percentComplete=0
+  const starting=await compact([projectRow],runs,stations)
+  try {
+    assert.ok(starting.find({text:'100%'}))
+    assert.ok(starting.find({text:'ETA 18 min left'}))
+  } finally { await starting.unmount() }
+  data.pulls[0].goalForecast=undefined
+  data.pulls[0].goalEligible=true
+  data.issues[0].subIssues={completed:2,total:3}
+  data.issues[0].goalEta=now+14*60_000
+  const measured=await compact([projectRow],runs,stations)
+  try {
+    assert.ok(measured.find({text:'33%'}))
+    assert.ok(measured.find({text:'ETA 14 min left'}))
+  } finally { await measured.unmount() }
 })

@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { OperatorIntent, OperatorKind, Station, TaskRepository } from './protocol'
 import * as workerModule from './worker'
@@ -17,7 +18,8 @@ const scenarios = [
   { guardedQueue: true, mode: 'assisted' }, { guardedQueue: true, mode: 'observe' }
 ] as const
 for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with guarded queue ' + guardedQueue, async () => {
-  const host = mockHost({ capabilities: ['workspace:write', 'workspace:read', 'workspace:create', 'agent:read', 'agent:launch', 'terminal:send', 'storage:own'], results: { 'project.list': { projects: [
+  const disabledPresence='presence.v2.'+createHash('sha256').update(JSON.stringify(['p','','consent'])).digest('hex')
+  const host = mockHost({ storage:{[disabledPresence]:false}, capabilities: ['workspace:write', 'workspace:read', 'workspace:create', 'agent:read', 'agent:launch', 'terminal:send', 'storage:own'], results: { 'project.list': { projects: [
     { id: 'p', name: 'Local', kind: 'git', hostId: 'local', path: 'fake' },
     { id: 'other', name: 'Remote', kind: 'git', hostId: 'ssh:one', path: 'fake' }
   ], truncated: false }, 'workspace.list': { workspaces: [{ id: 'ws', kind: 'worktree', name: 'Task', path: 'fake', branch: 'branch', hostId: 'local', projectId: 'p' }], truncated: false }, 'workspace.open': { opened: true } } })
@@ -48,7 +50,11 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
         if (redirectDuringRead) origin='wrong/checkout'
         return {repository:repo,base:'main',observedAt:Date.now(),partial:false,issues:[],pulls:[]}
       },
-      presenceIdentity:async repo=>({account:'viewer-node',nodeId:'node-'+repo}),
+      presenceIdentity:async repo=>({account:'viewer-node',nodeId:'node-'+repo,visibility:'PRIVATE',writable:true}),
+      mergedPage:async input=>{
+        if (redirectDuringRead) origin='wrong/checkout'
+        return {repository:input.repository,mergedPage:{total:39,after:null,viewerId:'viewer-node',repositoryId:'node-'+input.repository},pulls:[]}
+      },
       issuePage:async input=>{
         if (redirectDuringRead) origin='wrong/checkout'
         return {repository:input.repository,issuePage:{total:94,after:null,viewerId:'V1',repositoryId:'R1'},issues:[]}
@@ -138,7 +144,12 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
     await assert.rejects(worker.request('dashboard.issuePage',{...requestedPage,projectId:'other'}),/visible local Git project/)
     await assert.rejects(worker.request('dashboard.issuePage',{...requestedPage,repository:'wrong/repo'}),/origin changed/)
     await assert.rejects(worker.request('dashboard.issuePage',{...requestedPage,viewerId:'prior-viewer'}),/account or repository changed/)
+    const mergedRequest={...requestedPage,viewerId:'viewer-node',repositoryId:'node-'+requestedPage.repository}
+    assert.equal((await worker.request('dashboard.mergedPage',mergedRequest)).mergedPage.total,39)
+    await assert.rejects(worker.request('dashboard.mergedPage',{...mergedRequest,viewerId:'former'}),/account or repository changed/)
     redirectDuringRead=true
+    await assert.rejects(worker.request('dashboard.mergedPage',mergedRequest),/origin changed/)
+    origin='example/repo'
     await assert.rejects(worker.request('dashboard.issuePage',requestedPage),/origin changed/)
     origin='example/repo'
     redirectDuringRead=false

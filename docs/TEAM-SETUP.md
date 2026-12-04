@@ -37,13 +37,15 @@ Each developer signs in with their own GitHub.com account on their own Orca mach
 
 ## See each other’s work
 
-Open the same GitHub repository on both computers. Each person chooses **Share workstation** under **Connected development team** and confirms their Orca name and repository. Publishing a heartbeat requires write access. Reading shared reports requires read access. The scheduler can stay off on both machines.
+Register a local checkout of the same GitHub repository on both computers. On private and internal repositories, Autopilot shares a named workstation report automatically when the signed-in account has write access. For public repositories, select the project and choose whether to share. The plugin remembers the decision for that account and repository. Reading shared reports requires read access. The scheduler can stay off on both machines.
 
-In the project view, **Connected development team** shows fresh named workstations. For Autopilot assignments, both developers see reported work remaining and, once units advance, an estimated finish. Linked GitHub sub-issues provide measurable progress for ordinary Orca sessions. When the checklist is complete enough to measure a recent closure rate, **Issue ETA** forecasts its finish. **Turn ETA** is a forecast of one agent turn based on comparable durations observed on its workstation. **All** shows actively working branches across projects. A project can also show waiting work with its last measurement and a paused ETA.
+**All** shows active branches across projects. A project also shows waiting branches with recent issue evidence. On both workstations, the percentage measures the share of the linked issue’s checklist still open. **ETA** estimates the parent issue’s completion using at least three recent completed issues with matching labels, checklist size and comparable time to the same milestone. The estimate includes the observed time to close the parent. A blocking issue or known human gate suspends prediction. For a branch with an ordinary PR, a unique exact head in the same repository and a single closing issue can identify the goal. A modeled percentage measures the estimated calendar time remaining from issue creation through successful closure. Comparable past issues must have reached their PR at a similar age. When history is insufficient, the stage and CI state remain visible with **ETA unavailable**. Waiting and blocked branches pause the ETA.
+
+Branch estimates use the current activity snapshot, which reads up to 40 recently updated open issues and 12 recently updated closed issues per repository. The All overview can retain fewer rows under its transport budget. An issue outside the snapshot can still have a working branch listed with **ETA unavailable**. The checklist forecast considers up to 12 children per parent. The ordinary PR forecast considers up to 20 recently merged PRs. Branch-to-issue inference requires a complete open PR feed, capped at 30. A truncated feed can still identify observed PR stages.
 
 Merged-branch cleanup runs on each installed machine using its own Git checkout and GitHub account. It enrolls eligible repositories automatically. [Cleanup rules](BRANCH-CLEANUP.md)
 
-The dedicated `autopilot/presence` branch contains the opted-in workstation name, installation ID, heartbeat, agent count and agreed branch and agent names. Stopping sharing stops future heartbeats. An existing report expires in 30 minutes. Prior commits remain in Git history.
+The dedicated `autopilot/presence` branch contains the workstation name, installation ID, heartbeat, agent count, and shared branch names and agent types. Select **Manage sharing → Stop sharing presence** to stop future reports. An existing report expires in 30 minutes. Prior commits remain in Git history.
 
 ## Run one supervised assignment
 
@@ -57,7 +59,7 @@ Choose a repository with Issues enabled and an existing default branch. Start wi
 
 While a scheduler runs, **Autopilot: Sync scheduler** opens a confirmation for one reconciliation and **Autopilot: Pause scheduler** opens a pause confirmation. If the project changes or a confirmation expires, select the project and invoke the command again.
 
-For concurrent assignments, a maintainer can enable `requireDisjointPaths` and add an `Allowed paths` line to each issue before designation. Use `issueOwnership` for label or assignee restrictions. The desktop can show overlapping files in open PRs so their authors can coordinate merge order. Each host shows its own native Orca sessions. Use **Autopilot: Set workstation presence** to review sharing for that repository. Including the local workstation name requires explicit consent. [Team configuration](CONFIGURATION.md) · [Workstation presence](STUDIO-PRESENCE.md)
+For concurrent assignments, a maintainer can enable `requireDisjointPaths` and add an `Allowed paths` line to each issue before designation. Use `issueOwnership` for label or assignee restrictions. The desktop shows overlapping files in open PRs so their authors can coordinate merge order. Use **Autopilot: Set workstation presence** to review sharing for a selected repository. [Team configuration](CONFIGURATION.md) · [Workstation presence](STUDIO-PRESENCE.md)
 
 ## Optional operator commands
 

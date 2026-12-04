@@ -3,6 +3,7 @@ import { parseSharedStage, type StageSample } from './shared-stage.ts'
 import { createHash } from 'node:crypto'
 import { Buffer } from 'node:buffer'
 import type { MergeIntent } from './merge'
+import { pathKey } from './merge-admission.ts'
 import { requireClaimPaths, validClaimPaths } from './metadata.ts'
 import { parseWorkflowLabels, type WorkflowLabels } from './labels.ts'
 export type GhRunner = (args: string[]) => Promise<string>
@@ -10,6 +11,7 @@ export const coordinationBranch = 'autopilot/coordination'
 
 export interface AcquisitionAttempt { head:string; generation:number }
 export class ScopeContention extends Error {}
+export class MergeReservationContention extends Error {}
 export function acquisitionExcluded(attempt:AcquisitionAttempt, head:string, claim:Claim|null, execution:string) {
   // A different head closes the original CAS. The next generation can only have one winner.
   return head !== attempt.head && (!claim || claim.generation < attempt.generation ||
@@ -50,6 +52,9 @@ export interface PullRequest {
   state: 'OPEN' | 'MERGED' | 'CLOSED'
 }
 export interface PullChecks extends PullRequest {
+  createdAt?: string
+  changedFiles?: number
+  files?: {path:string}[]
   reviewDecision: string
   mergeStateStatus: string
   statusCheckRollup: { __typename: string; name?: string; context?: string; status?: string; conclusion?: string; state?: string }[]
@@ -79,9 +84,30 @@ export function checksPassed(pr: PullChecks, required: string[]) {
 const ledgerPath = (issue: number) => `claims/${issue}.json`
 const queryHeader = 'query($owner:String!,$name:String!,$ref:String!'
 const lookup = queryHeader + '){repository(owner:$owner,name:$name){defaultBranchRef{name target{oid}} ref(qualifiedName:$ref){target{oid}}}}'
+const lookupOwned = queryHeader + ',$path:String!){repository(owner:$owner,name:$name){defaultBranchRef{name} ref(qualifiedName:$ref){target{oid ... on Commit{file(path:$path){object{... on Blob{text isTruncated}}}}}}}}'
 const read = 'query($owner:String!,$name:String!,$expr:String!){repository(owner:$owner,name:$name){object(expression:$expr){... on Blob{text isTruncated}}}}'
-const write = 'mutation($repo:String!,$branch:String!,$oid:GitObjectID!,$path:String!,$content:Base64String!,$message:String!){createCommitOnBranch(input:{branch:{repositoryNameWithOwner:$repo,branchName:$branch},expectedHeadOid:$oid,message:{headline:$message},fileChanges:{additions:[{path:$path,contents:$content}]}}){commit{oid}}}'
+function writeFiles(additional:string[]=[]) {
+  const additions=['{path:$path,contents:$content}',...additional].join(',')
+  return 'mutation($repo:String!,$branch:String!,$oid:GitObjectID!,$path:String!,$content:Base64String!,$message:String!){createCommitOnBranch(input:{branch:{repositoryNameWithOwner:$repo,branchName:$branch},expectedHeadOid:$oid,message:{headline:$message},fileChanges:{additions:['+additions+']}}){commit{oid}}}'
+}
+const write = writeFiles()
 const writeStage = 'mutation($repo:String!,$branch:String!,$oid:GitObjectID!,$path:String!,$content:Base64String!,$stagePath:String!,$stageContent:Base64String!,$effortPath:String!,$effortContent:Base64String!,$message:String!){createCommitOnBranch(input:{branch:{repositoryNameWithOwner:$repo,branchName:$branch},expectedHeadOid:$oid,message:{headline:$message},fileChanges:{additions:[{path:$path,contents:$content},{path:$stagePath,contents:$stageContent},{path:$effortPath,contents:$effortContent}]}}){commit{oid}}}'
+function coordinationHead(response:{errors?:unknown;data?:{repository?:{defaultBranchRef?:{name:string};ref?:{target?:{oid:string}}}}}):string {
+  const repo=response.data?.repository
+  if (!repo?.defaultBranchRef?.name || repo.defaultBranchRef.name===coordinationBranch) throw new Error('Invalid coordination base')
+  const oid=repo.ref?.target?.oid
+  if (response.errors || !oid || !oidPattern.test(oid)) throw new Error('Coordination head unavailable')
+  return oid
+}
+function datedResponse(raw:string) {
+  const separator = /\r?\n\r?\n/.exec(raw)
+  if (!separator) throw new Error('Missing GitHub response headers')
+  const date = /^date:\s*(.+)$/im.exec(raw.slice(0,separator.index))?.[1]
+  const now = Date.parse(date ?? '')
+  const response = JSON.parse(raw.slice(separator.index + separator[0].length))
+  if (response.errors || !Number.isFinite(now)) throw new Error('Coordination record or server time unavailable')
+  return {response,now}
+}
 function integer(n: unknown): n is number {
   return typeof n === 'number' && Number.isSafeInteger(n) && n > 0
 }
@@ -194,20 +220,13 @@ export class GitHub {
     if (!integer(issue)) throw new Error('Invalid issue number')
     const {owner, name} = this.variables()
     const tip = JSON.parse(await this.graphql(lookup, this.variables()))
-    const base = tip.data?.repository?.defaultBranchRef?.name
-    if (!base || base === coordinationBranch) throw new Error('Invalid coordination base')
-    const oid = tip.data?.repository?.ref?.target?.oid
-    if (tip.errors || !oidPattern.test(oid)) throw new Error('Coordination head unavailable')
+    const oid = coordinationHead(tip)
     const raw = await this.graphql(read, {owner,name,expr:oid + ':' + ledgerPath(issue)}, true)
-    const separator = /\r?\n\r?\n/.exec(raw)
-    if (!separator) throw new Error('Missing GitHub response headers')
-    const date = /^date:\s*(.+)$/im.exec(raw.slice(0,separator.index))?.[1]
-    const now = Date.parse(date ?? '')
-    const response = JSON.parse(raw.slice(separator.index + separator[0].length))
+    const {response,now} = datedResponse(raw)
     const repo = response.data?.repository
-    if (response.errors || !Number.isFinite(now) || !repo || !('object' in repo)) throw new Error('Coordination record or server time unavailable')
+    if (!repo || !('object' in repo)) throw new Error('Coordination record unavailable')
     const claim = repo.object===null ? null : parseClaim(repo.object,this.repository,issue)
-    return { oid: oid as string, now, claim }
+    return {oid,now,claim}
   }
   async readClaim(issue: number) { return (await this.claimSnapshot(issue)).claim }
   private async commit(claim: Claim, oid: string, sample?: StageSample) {
@@ -321,28 +340,122 @@ export class GitHub {
     }
   }
   private async owned(expected: Claim, allowExpired = false) {
-    const snapshot = await this.claimSnapshot(expected.issue)
-    const claim = snapshot.claim
-    if (!claim || claim.state !== 'active' || !sameOwner(expected,claim) || (!allowExpired && claim.expiresAt <= snapshot.now + 1000))
+    if (!integer(expected.issue)) throw new Error('Invalid issue number')
+    // Existing leases have a file. Read it directly from the ref target so its CAS oid
+    // and server time come from the same fresh response, including before every write.
+    const raw=await this.graphql(lookupOwned,{...this.variables(),path:ledgerPath(expected.issue)},true)
+    const {response,now}=datedResponse(raw)
+    const oid=coordinationHead(response)
+    const blob=response.data.repository.ref.target.file?.object
+    const claim=blob ? parseClaim(blob,this.repository,expected.issue) : null
+    if (!claim || claim.state !== 'active' || !sameOwner(expected,claim) || (!allowExpired && claim.expiresAt <= now + 1000))
       throw new Error('Current ownership could not be verified')
-    return {...snapshot, claim}
+    return {oid,now,claim}
   }
   async verify(expected: Claim) { return (await this.owned(expected)).claim }
-  async reserveMergeIntent(expected: Claim, intent: MergeIntent): Promise<boolean> {
+  // Each changed path (both sides of a rename) has a persistent pointer to its
+  // last reservation on this base. Read only this PR's paths at the pinned tip.
+  // A different checkout may have reserved them before GitHub shows its entry.
+  private async checkMergePaths(oid:string, base:string, markers:string[]) {
+    const {owner,name}=this.variables()
+    const peers=new Map<string,MergeIntent>()
+    for (let offset=0;offset<markers.length;offset+=25) {
+      const batch=markers.slice(offset,offset+25)
+      const files=batch.map((path,i)=>`s${i}:object(expression:"${oid}:${path}"){... on Blob{text isTruncated}}`).join(' ')
+      const query='query($owner:String!,$name:String!,$oid:GitObjectID!){repository(owner:$owner,name:$name){tip:object(oid:$oid){oid} '+files+'}}'
+      const result=JSON.parse(await this.graphql(query,{owner,name,oid}))
+      const repo=result.data?.repository
+      if (result.errors || repo?.tip?.oid!==oid) throw new Error('Incomplete merge scope snapshot')
+      for (let i=0;i<batch.length;i++) {
+        const blob=repo['s'+i]
+        if (blob===null) continue
+        if (blob?.isTruncated!==false || typeof blob.text!=='string' || blob.text.length>8192)
+          throw new Error('Unreadable merge scope reservation')
+        const peer:MergeIntent=JSON.parse(blob.text)
+        if (!peer || peer.repository!==this.repository.toLowerCase() || peer.base!==base || !integer(peer.pr) || !oidPattern.test(peer.head))
+          throw new Error('Invalid merge scope reservation')
+        peers.set(peer.pr+'/'+peer.head,peer)
+      }
+    }
+    const pending=[...peers.values()]
+    for (let offset=0;offset<pending.length;offset+=25) {
+      const batch=pending.slice(offset,offset+25)
+      // An operator may have reconciled and removed an ambiguous original
+      // receipt. Check that removal at the same tip used by the upcoming CAS.
+      const prs=batch.map((p,i)=>`p${i}:pullRequest(number:${p.pr}){number state headRefOid baseRefName mergeQueueEntry{id}}`).join(' ')
+      const receipts=batch.map((p,i)=>`r${i}:object(expression:"${oid}:merge-intents/${p.pr}/${p.head}.json"){... on Blob{text isTruncated}}`).join(' ')
+      const query='query($owner:String!,$name:String!,$oid:GitObjectID!){repository(owner:$owner,name:$name){tip:object(oid:$oid){oid} '+prs+' '+receipts+'}}'
+      const result=JSON.parse(await this.graphql(query,{owner,name,oid}))
+      const repo=result.data?.repository
+      if (result.errors || repo?.tip?.oid!==oid) throw new Error('Incomplete peer merge reservation proof')
+      for (const [i,peer] of batch.entries()) {
+        const receipt=repo['r'+i]
+        if (receipt===null) continue
+        if (receipt?.isTruncated!==false || typeof receipt.text!=='string' || receipt.text.length>8192)
+          throw new Error('Unreadable peer merge intent')
+        const record=JSON.parse(receipt.text)
+        if (record?.repository!==peer.repository || record.base!==base || record.pr!==peer.pr || record.head!==peer.head)
+          throw new Error('Peer merge intent identity changed')
+        const pr=repo['p'+i]
+        if (pr?.number===peer.pr && (pr.state==='MERGED' || (pr.state==='CLOSED' && record.confirmed===true &&
+            pr.headRefOid===peer.head && pr.baseRefName===base && pr.mergeQueueEntry===null))) continue
+        throw new MergeReservationContention('Waiting for merge reservation of PR #'+peer.pr)
+      }
+    }
+  }
+  async confirmMergeIntent(expected:Claim,intent:MergeIntent) {
+    const {claim,oid}=await this.owned(expected)
+    if (intent.repository!==claim.repository || intent.pr!==claim.pr || !oidPattern.test(intent.head))
+      throw new Error('Merge confirmation does not match the owned PR')
+    const path=`merge-intents/${intent.pr}/${intent.head}.json`
+    const {owner,name}=this.variables()
+    const result=JSON.parse(await this.graphql(read,{owner,name,expr:oid+':'+path}))
+    const blob=result.data?.repository?.object
+    if (result.errors || blob?.isTruncated!==false || typeof blob.text!=='string' || blob.text.length>8192)
+      throw new Error('Merge confirmation has no readable intent')
+    const record=JSON.parse(blob.text)
+    if (record?.repository!==intent.repository || record.base!==intent.base || record.head!==intent.head || record.pr!==intent.pr ||
+        record.issue!==claim.issue || record.generation!==claim.generation || record.execution!==claim.execution)
+      throw new Error('Merge reservation changed before confirmation')
+    if (record.confirmed===true) return
+    const response=JSON.parse(await this.graphql(write,{repo:this.repository,branch:coordinationBranch,oid,path,
+      content:encode(JSON.stringify({...record,confirmed:true})),message:`Confirm merge queue entry for PR #${intent.pr}`}))
+    if (response.errors || !oidPattern.test(response.data?.createCommitOnBranch?.commit?.oid)) throw new Error('Merge confirmation unverified')
+  }
+  async reserveMergeIntent(expected: Claim, intent: MergeIntent, paths:string[]): Promise<boolean> {
     const {claim,oid,now} = await this.owned(expected)
     if (intent.repository!==claim.repository || intent.pr!==claim.pr || !integer(intent.pr) ||
         !intent.base || !oidPattern.test(intent.head)) throw new Error('Merge intent does not match the owned PR')
     const path = `merge-intents/${intent.pr}/${intent.head}.json`
     const {owner,name} = this.variables()
-    const existing = JSON.parse(await this.graphql(read,{owner,name,expr:oid + ':' + path}))
-    const repo = existing.data?.repository
-    if (existing.errors || !repo || !('object' in repo)) throw new Error('Merge intent lookup unconfirmed')
-    if (repo.object!==null) return false
+    const exists=async(tip:string)=>{
+      const existing = JSON.parse(await this.graphql(read,{owner,name,expr:tip + ':' + path}))
+      const repo = existing.data?.repository
+      if (existing.errors || !repo || !('object' in repo)) throw new Error('Merge intent lookup unconfirmed')
+      return repo.object!==null
+    }
+    if (await exists(oid)) return false
+    if (!paths?.length || paths.length>200 || paths.some(p=>typeof p!=='string' || !p || p.length>4096))
+      throw new Error('Incomplete changed paths for merge reservation')
+    const markers=[...new Set(paths.map(p=>'merge-scopes/'+createHash('sha256')
+      .update(JSON.stringify([intent.base,pathKey(p)])).digest('hex')))].sort()
+    await this.checkMergePaths(oid,intent.base,markers)
     const record = {...intent,issue:claim.issue,generation:claim.generation,execution:claim.execution,reservedAt:now}
-    const result = JSON.parse(await this.graphql(write,{repo:this.repository,branch:coordinationBranch,oid,path,
-      content:encode(JSON.stringify(record)),message:`Reserve merge for PR #${intent.pr} at ${intent.head}`}))
-    if (result.errors || !oidPattern.test(result.data?.createCommitOnBranch?.commit?.oid)) throw new Error('Merge reservation unconfirmed')
-    return true
+    try {
+      // One expected-head transaction creates the old-format intent plus all
+      // markers. A loser retries from the new tip and sees the winning scope.
+      const mutation=writeFiles(markers.map(marker=>`{path:"${marker}",contents:$content}`))
+      const result = JSON.parse(await this.graphql(mutation,{repo:this.repository,branch:coordinationBranch,oid,path,
+        content:encode(JSON.stringify(record)),message:`Reserve merge for PR #${intent.pr} at ${intent.head}`}))
+      if (result.errors || !oidPattern.test(result.data?.createCommitOnBranch?.commit?.oid)) throw new Error('Merge reservation unconfirmed')
+      return true
+    } catch (error) {
+      // A competing heartbeat or reservation can advance the ledger. Only a
+      // different tip with the intent still absent proves this CAS was excluded.
+      const latest=await this.owned(expected)
+      if (latest.oid!==oid && !await exists(latest.oid)) throw new MergeReservationContention('Coordination head changed before merge reservation')
+      throw error
+    }
   }
   async renew(expected: Claim, ttlMs: number, pr?: number, sample?: StageSample) {
     if (pr !== undefined && !integer(pr)) throw new Error('Invalid PR number')
@@ -375,9 +488,10 @@ export class GitHub {
     if (!created) throw new Error('PR creation unconfirmed')
     return created
   }
-  async checks(pr: number) {
+  async checks(pr: number, includeFiles=false) {
     if (!integer(pr)) throw new Error('Invalid PR number')
-    const row = await this.json<PullChecks>(['pr','view',String(pr),'-R','github.com/' + this.repository,'--json',pullFields + ',reviewDecision,mergeStateStatus,statusCheckRollup'])
+    const row = await this.json<PullChecks>(['pr','view',String(pr),'-R','github.com/' + this.repository,'--json',pullFields +
+      ',createdAt,reviewDecision,mergeStateStatus,statusCheckRollup'+(includeFiles ? ',changedFiles,files' : '')])
     if (!Array.isArray(row.statusCheckRollup) || row.statusCheckRollup.length >= 100) throw new Error('Check rollup may be incomplete')
     return row
   }

@@ -20,6 +20,9 @@ export interface RepositoryCollectionInput {
 
 type Git = (cwd:string, args:string[], stdin?:string, isolated?:boolean, confirm?:()=>Promise<boolean>)=>Promise<string>
 interface Options {
+  // First list page read by this visit's authority query. All mutation proofs
+  // still query GitHub again and verify the repository, viewer and permission.
+  firstPage?:string
   isEnabled?:()=>boolean | Promise<boolean>
   branchInUse?:(branch:string)=>Promise<boolean>
   signal?:AbortSignal
@@ -91,9 +94,9 @@ export function inspectCollectionCheckout(path:string,signal?:AbortSignal):Promi
   return checkout(path,gitRunner(signal))
 }
 
-const identityFields='id nameWithOwner isFork isArchived defaultBranchRef{name target{oid}}'
+const identityFields='id nameWithOwner isFork isArchived viewerPermission defaultBranchRef{name target{oid}}'
 const sourceFields='id number state mergedAt headRefName headRefOid baseRefName headRepository{id} baseRepository{id} isCrossRepository author{... on User{id}} mergeCommit{oid}'
-const listQuery='query ListMerged($owner:String!,$name:String!,$after:String){viewer{id} repository(owner:$owner,name:$name){'+identityFields+
+export const collectionListQuery='query ListMerged($owner:String!,$name:String!,$after:String){viewer{id} repository(owner:$owner,name:$name){'+identityFields+
   ' pullRequests(states:MERGED,first:25,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}){pageInfo{hasNextPage endCursor} nodes{'+sourceFields+' updatedAt headRef{target{oid}}}}}}'
 const proofQuery='query VerifyMerged($owner:String!,$name:String!,$n:Int!,$branch:String!,$ref:String!){viewer{id} repository(owner:$owner,name:$name){'+identityFields+
   ' pullRequest(number:$n){'+sourceFields+' commits(last:1){nodes{commit{oid}}} timelineItems(last:1,itemTypes:[HEAD_REF_RESTORED_EVENT]){nodes{__typename} pageInfo{hasNextPage hasPreviousPage}}}'+
@@ -115,11 +118,12 @@ function eligible(p:Pull,i:RepositoryCollectionInput,base:string) {
 }
 function github(i:RepositoryCollectionInput,gh:(args:string[])=>Promise<string>) {
   const [owner,name]=i.repository.split('/')
-  async function query(q:string,vars:string[]) {
-    const result=JSON.parse(await gh(['api','--hostname','github.com','graphql','-f','query='+q,'-f','owner='+owner,'-f','name='+name,...vars]))
+  async function query(q:string,vars:string[],response?:string) {
+    const result=JSON.parse(response ?? await gh(['api','--hostname','github.com','graphql','-f','query='+q,'-f','owner='+owner,'-f','name='+name,...vars]))
     const r=result.data?.repository
     if (result.errors || result.data?.viewer?.id!==i.viewerId || r?.id!==i.nodeId ||
         r.nameWithOwner?.toLowerCase()!==i.repository.toLowerCase() || r.isFork!==false || r.isArchived!==false ||
+        !['ADMIN','WRITE','MAINTAIN'].includes(r.viewerPermission) ||
         !safeName(r.defaultBranchRef?.name) || !oid.test(r.defaultBranchRef?.target?.oid)) throw new Error('Unverified GitHub identity')
     return r
   }
@@ -134,7 +138,7 @@ function github(i:RepositoryCollectionInput,gh:(args:string[])=>Promise<string>)
     }
     return false
   }
-  return {list:(cursor:string)=>query(listQuery,cursor?['-f','after='+cursor]:[]),async proof(p:Pull,baseTip:string,justDeleted=false) {
+  return {list:(cursor:string,firstPage?:string)=>query(collectionListQuery,cursor?['-f','after='+cursor]:[],firstPage),async proof(p:Pull,baseTip:string,justDeleted=false) {
     const encoded=encodeURIComponent(p.headRefName)
     const unavailable=Symbol('rules unavailable')
     const [rules,compare]=await Promise.all([rest('rules/branches/'+encoded+'?per_page=1').catch(()=>unavailable),
@@ -333,7 +337,7 @@ export async function collectMergedBranches(input:RepositoryCollectionInput,opti
     let cursor=''
     for (let page=0;page<4;page++) {
       if (!await permit()) { result.partial=true; break }
-      const snapshot=await api.list(cursor)
+      const snapshot=await api.list(cursor,page===0 ? options.firstPage : undefined)
       const {nodes,pageInfo}=snapshot.pullRequests
       if (!Array.isArray(nodes) || nodes.length>25 || typeof pageInfo?.hasNextPage!=='boolean') throw new Error('Incomplete PR page')
       for (const p of nodes as Pull[]) {
@@ -347,8 +351,9 @@ export async function collectMergedBranches(input:RepositoryCollectionInput,opti
           if (local==='absent' && p.headRef===null) continue
           if (local!=='exact' || (p.headRef!==null && p.headRef?.target?.oid!==p.headRefOid)) { result.retained++; continue }
           const baseTip=snapshot.defaultBranchRef.target.oid
+          if (!await worktreeGuards(input.path,p.headRefName,git)) { result.retained++; continue }
           const proof=await api.proof(p,baseTip)
-          if (!proof || !await worktreeGuards(input.path,p.headRefName,git)) { result.retained++; continue }
+          if (!proof) { result.retained++; continue }
           if (proof.remote) {
             const deleted=await deleteRemote(input,p,git,async()=>{
               if (!p.headRef || await options.branchInUse?.(p.headRefName)!==false) return false
