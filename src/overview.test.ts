@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer'
 import { assert, test } from 'orca/testing'
 import { observedTasks, readOverview } from './overview'
 import type { DashboardTask } from './protocol'
@@ -15,7 +16,7 @@ test('overview observes consented repositories once, retains partial sources and
       activityScans.push(repo)
       if (repo==='team/b') throw new Error('Unavailable')
       return {repository:repo,base:'main',observedAt:2,partial:false,pulls:[],
-        issues:Array.from({length:16},(_,i)=>({number:i+1,title:'Work',url:'https://github.com/team/a/issues/'+(i+1),assignees:[],labels:[]}))}
+        issues:Array.from({length:30},(_,i)=>({number:i+1,title:'Work',url:'https://github.com/team/a/issues/'+(i+1),assignees:[],labels:[]}))}
     },
     origin:async path=>path==='changed'?'different/origin':path==='clone'?'team/a':'team/'+path,
     installation:async()=>'self',
@@ -26,13 +27,15 @@ test('overview observes consented repositories once, retains partial sources and
     stations:async repo=>{ if(repo==='team/b')throw new Error('offline'); return [{id:'self',assigned:1,at:Date.now()}] }
   })
   assert.deepEqual(scanned,['team/a','team/b'])
-  assert.deepEqual(activityScans,scanned)
-  assert.equal(overview.projects[0].repositoryActivity?.issues.length,12)
+  assert.deepEqual([...activityScans].sort(),[...scanned,"team/new"].sort())
+  assert.equal(overview.projects[0].repositoryActivity?.issues.length,24)
   assert.equal(overview.projects[0].repositoryActivityStatus,'partial')
   assert.equal(overview.projects[2].repositoryActivityStatus,'unavailable')
   assert.equal(overview.projects[3].repositoryActivity,undefined)
   assert.equal(overview.partial,true)
-  assert.deepEqual(overview.projects.map(p=>p.projectId),['a','clone','b','changed'])
+  assert.deepEqual(overview.projects.map(p=>p.projectId),['a','clone','b','changed','new'])
+  assert.equal(overview.projects[4].observationOnly,true)
+  assert.deepEqual(overview.projects[4].claims,[])
   assert.deepEqual(overview.projects[0].tasks.map(t=>[t.issue,t.state,t.actions]),[['#1','Merged',[]],['#2','Claimed',[]]])
   assert.equal(overview.projects[0].tasks[0].pr,merged.pr)
   assert.equal(overview.projects[2].tasks[0].pr,undefined)
@@ -117,4 +120,53 @@ test('an origin or visibility change during a scan removes every private project
     assert.equal(JSON.stringify(result).includes('private'),false)
     assert.deepEqual(result.projects[0].sources,{tasks:'unavailable',claims:'unavailable',stations:'unavailable'})
   }
+})
+
+test('passive coverage shares clone reads, retains late repositories and bounds in-flight scans and reply bytes',async()=>{
+  const projects=Array.from({length:29},(_,i)=>({id:'p'+i,path:'p'+i,kind:'git',hidden:false,hostId:'local'}))
+  projects.push({...projects[0],id:'clone',path:'clone'}, {...projects[0],id:'hidden',path:'private',hidden:true},
+    {...projects[0],id:'paired',path:'private',hostId:'paired'}, {...projects[0],id:'folder',path:'private',kind:'folder'})
+  const reads:string[]=[]
+  let flight=0,maximum=0,managedReads=0
+  const forbidden=async()=>{ managedReads++; throw new Error('Unexpected workflow read') }
+  const overview=await readOverview([],{truncated:false,projects},{
+    origin:async path=>{assert.ok(path!=='private'); return 'org/'+(path==='clone' ? 'p0' : path)},
+    installation:forbidden,tracked:forbidden,ready:forbidden,progress:forbidden,claims:forbidden,stations:forbidden,
+    activity:async repo=>{
+      reads.push(repo)
+      maximum=Math.max(maximum,++flight)
+      await new Promise(resolve=>setTimeout(resolve,1))
+      flight--
+      const issues=Array.from({length:40},(_,i)=>({number:i+1,updatedAt:i+1,title:'x'.repeat(180),url:'',labels:[],assignees:[]}))
+      return {repository:repo,base:'main',partial:false,observedAt:100,issues,pulls:[],closedIssues:[{...issues[0],number:90,updatedAt:99}]}
+    }
+  })
+  assert.equal(new Set(reads).size,29)
+  assert.equal(reads.length,29)
+  assert.ok(maximum>1 && maximum<=3)
+  assert.equal(managedReads,0)
+  assert.equal(overview.projects.length,30)
+  assert.equal(overview.partial,true)
+  assert.ok(Buffer.byteLength(JSON.stringify(overview))<=175*1024)
+  assert.equal(overview.projects.filter(row=>row.repositoryActivity).length,29)
+  assert.equal(overview.projects.find(row=>row.projectId==='clone')?.repositoryActivityStatus,'partial')
+  for (const row of overview.projects.filter(row=>row.repositoryActivity)) {
+    assert.equal(row.repositoryActivityStatus,'partial')
+    assert.equal(row.repositoryActivity?.issues[0].number,40)
+    assert.equal(row.repositoryActivity?.closedIssues?.[0].number,90)
+    assert.ok(row.repositoryActivity!.issues.length<40)
+  }
+})
+
+test('passive data is removed when visibility changes during observation',async()=>{
+  const local={id:'local',path:'checkout',hostId:'local',kind:'git'}
+  const forbidden=async()=>{throw new Error('Unavailable')}
+  const result=await readOverview([],{truncated:false,projects:[local]},{
+    currentDirectory:async()=>({truncated:false,projects:[{...local,kind:'folder'}]}),
+    origin:async()=>'org/private',activity:async repo=>({repository:repo,base:'private-branch',observedAt:100,partial:false,issues:[],pulls:[]}),
+    installation:forbidden,tracked:forbidden,ready:forbidden,claims:forbidden,stations:forbidden
+  })
+  assert.equal(result.partial,true)
+  assert.equal(result.projects[0].repositoryActivityStatus,'unavailable')
+  assert.ok(!JSON.stringify(result).includes('private'))
 })

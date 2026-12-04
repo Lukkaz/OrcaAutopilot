@@ -332,3 +332,18 @@ test('cancelling a queued task during claim backpressure fences all future reche
   assert.equal((await c.get())!.tasks[0].phase,'cancelled')
   assert.equal(calls,1)
 })
+
+test('lease renewals preserve journal activity and legacy tasks stay undated on read',async()=>{
+  const f=fixture(),controller=f.controller()
+  const run=await controller.start(config,[issue])
+  run.tasks[0].phase='working'
+  run.tasks[0].activityAt=1000
+  await f.store.save(run)
+  await controller.tick(true)
+  assert.equal((await controller.get())?.tasks[0].activityAt,1000)
+  delete run.tasks[0].activityAt
+  await f.store.save(run)
+  assert.equal((await controller.get())?.tasks[0].activityAt,undefined)
+  await controller.action(1,'pause')
+  assert.ok((await controller.get())!.tasks[0].activityAt!>1000)
+})

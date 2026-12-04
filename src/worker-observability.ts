@@ -1,3 +1,4 @@
+import { latestTime } from './activity-time'
 import { Buffer } from 'node:buffer'
 import { parseReportedEffort } from './effort'
 import { freemem, totalmem } from 'node:os'
@@ -8,7 +9,7 @@ import type { DashboardSnapshot, DashboardTask, Ownership } from './protocol'
 import { coordinationBranch, type GhRunner } from './github'
 
 export type ProgressClaim = Pick<Ownership, 'issue' | 'developer' | 'heartbeatAt' | 'expiresAt'> & {
-  branch: string; state: 'active' | 'released'; pr?: number; generation?: number; execution?: string
+  claimedAt?: number; branch: string; state: 'active' | 'released'; pr?: number; generation?: number; execution?: string
 }
 
 export async function readLedger(repository: string, gh: GhRunner, record?: (claim: ProgressClaim) => void) {
@@ -56,7 +57,8 @@ export async function readLedger(repository: string, gh: GhRunner, record?: (cla
           if (typeof c.branch !== 'string' || !c.branch || c.branch.length > 1024 ||
               (c.pr !== undefined && (!Number.isSafeInteger(c.pr) || c.pr <= 0))) partial = true
           else record({ issue:c.issue, developer:display(c.developer,50), heartbeatAt:c.heartbeatAt,
-            expiresAt:c.expiresAt, branch:c.branch, state:c.state, pr:c.pr, generation:c.generation, execution:c.execution })
+            expiresAt:c.expiresAt, branch:c.branch, state:c.state, pr:c.pr, generation:c.generation, execution:c.execution,
+            ...(Number.isSafeInteger(c.claimedAt) && c.claimedAt>0 && c.claimedAt<=c.heartbeatAt ? {claimedAt:c.claimedAt} : {}) })
         }
         if (c.state === 'active') claims.push({ issue:c.issue, installation: display(c.installation,80), developer:display(c.developer,50),
           execution:display(c.execution,96), heartbeatAt:c.heartbeatAt, expiresAt:c.expiresAt, ...displayBranch(c.branch) })
@@ -157,6 +159,8 @@ export function boundDashboard(view: DashboardSnapshot, completeTaskSources = tr
     const item: DashboardTask = { id:task.id,title:display(task.title,140),issue:display(task.issue,28),stage:task.stage,
       state:display(task.state,72),validation:display(task.validation,180),retries:task.retries,
       dependencies:clean(task.dependencies,10,20),activity:clean(task.activity,3,96),actions:task.actions.slice(0,6) }
+    const at=latestTime(task.activityAt)
+    if (at!==undefined) item.activityAt=at
     if (task.agent) item.agent = display(task.agent,48)
     Object.assign(item,taskIdentity(task))
     if (task.role) item.role = task.role

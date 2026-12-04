@@ -22,6 +22,7 @@ export type NewIssue = { repository: TaskRepository; title: string; body: string
 export type Ownership = { issue: number; installation: string; developer: string; execution: string; heartbeatAt: number; expiresAt: number; branch?: string }
 
 export interface DashboardTask {
+  activityAt?: number
   /** Public GitHub claim execution ID. The private per-role assignment ID stays in the worker. */
   execution?: string
   /** Exact local host receipt for the active role. The ordinary workspace field still opens the implementation tree. */
@@ -48,6 +49,8 @@ export interface DashboardTask {
 export type Station = { id: string; at: number; assigned: number }
 export type SourceStatus = 'current' | 'partial' | 'unavailable'
 export interface OverviewProject {
+  observationOnly?: true
+  /** One transport copy per origin. Visible clones share the repository activity and its status. */
   repositoryActivity?: RepositoryActivity
   repositoryActivityStatus?: SourceStatus
   policy?: {branchProtection:'enabled'|'disabled'|'unknown'; mode:AutomationMode; base:string}

@@ -1,3 +1,4 @@
+import { sourceTime } from './activity-time.ts'
 import { Buffer } from 'node:buffer'
 import type { GhRunner } from './github'
 import { command } from './policy.ts'
@@ -7,29 +8,40 @@ export type RepositoryActivity = {
   base: string
   observedAt: number
   partial: boolean
-  issues: {number: number; title: string; url: string; assignees: string[]; labels: string[]}[]
+  closedIssues?: RepositoryActivity['issues']
+  closedPulls?: RepositoryActivity['pulls']
+  issues: {updatedAt?: number; number: number; title: string; url: string; assignees: string[]; labels: string[]}[]
   pulls: {
-    number: number; title: string; url: string; author: string; head: string; base: string
+    updatedAt?: number; number: number; title: string; url: string; author: string; head: string; base: string
     draft: boolean; merged: boolean; review: string; checks: string; issues: number[]
     overlaps?: number[]; pathsPartial?: boolean; reviewers?: string[]; checkNote?: string
     baseStatus?: 'conflict' | 'behind' | 'blocked'
   }[]
 }
 
-const issueLimit = 40, openLimit = 30, mergedLimit = 20, detailLimit = 10
+const issueLimit = 40, openLimit = 30, mergedLimit = 20, closedLimit = 12, detailLimit = 10
 const fileLimit = 50
 const reviewLimit = 20, checkLimit = 30
-const recentMergeMs = 30 * 24 * 60 * 60 * 1000
+const recentActivityMs = 30 * 24 * 60 * 60 * 1000
 const query = `query RepositoryActivity($owner:String!, $name:String!) {
   repository(owner:$owner, name:$name) {
     nameWithOwner defaultBranchRef { name }
     issues(first:${issueLimit}, states:[OPEN], orderBy:{field:UPDATED_AT,direction:DESC}) {
       pageInfo { hasNextPage }
       nodes {
-        number title
+        number title updatedAt
         labels(first:${detailLimit}) { nodes { name } pageInfo { hasNextPage } }
         assignees(first:${detailLimit}) { nodes { login } pageInfo { hasNextPage } }
       }
+    }
+    closedIssues:issues(first:${closedLimit}, states:[CLOSED], orderBy:{field:UPDATED_AT,direction:DESC}) {
+      nodes { number title updatedAt
+        labels(first:${detailLimit}) { nodes { name } pageInfo { hasNextPage } }
+        assignees(first:${detailLimit}) { nodes { login } pageInfo { hasNextPage } }
+      } pageInfo { hasNextPage }
+    }
+    closedPulls:pullRequests(first:${closedLimit}, states:[CLOSED], orderBy:{field:UPDATED_AT,direction:DESC}) {
+      nodes { ...activityPull } pageInfo { hasNextPage }
     }
     open:pullRequests(first:${openLimit}, states:[OPEN], orderBy:{field:UPDATED_AT,direction:DESC}) {
       nodes {
@@ -47,7 +59,7 @@ const query = `query RepositoryActivity($owner:String!, $name:String!) {
 }
 fragment submittedReview on PullRequestReview { author { __typename login } state commit { oid } }
 fragment activityPull on PullRequest {
-  number title author { login } headRefOid baseRefName isDraft mergedAt reviewDecision
+  number title updatedAt author { login } headRefOid baseRefName isDraft mergedAt reviewDecision
   commits(last:1) { nodes { commit { oid statusCheckRollup { state contexts(first:${checkLimit}) {
     totalCount pageInfo { hasNextPage } nodes {
       __typename ... on CheckRun { status conclusion } ... on StatusContext { state }
@@ -208,12 +220,18 @@ export async function readRepositoryActivity(repository: string, gh: GhRunner = 
   }
   // Build links from the verified identity and a numeric ID. GitHub text stays literal.
   const prefix = 'https://github.com/' + repository
-  collect(result.issues, repo.issues, issueLimit, 40 * 1024, node => {
+  function updated(node:Node) {
+    const at=sourceTime(node.updatedAt)
+    if (at===undefined) result.partial=true
+    return at
+  }
+  function issue(node:Node) {
     if (!positive(node.number)) { result.partial = true; return }
-    return {number: node.number, title: literal(node.title, 256), url: prefix + '/issues/' + node.number,
+    return {number: node.number, updatedAt:updated(node), title: literal(node.title, 256), url: prefix + '/issues/' + node.number,
       assignees: labels(node.assignees, 'login'), labels: labels(node.labels, 'name')}
-  })
-  function pull(node: Node, merged: boolean): RepositoryActivity['pulls'][number] | undefined {
+  }
+  collect(result.issues, repo.issues, issueLimit, 40 * 1024, issue)
+  function pull(node: Node, merged: boolean, closed = false): RepositoryActivity['pulls'][number] | undefined {
     if (!positive(node.number) || typeof node.isDraft !== 'boolean' || !branch(node.baseRefName) ||
         typeof node.headRefOid !== 'string' || !/^[a-f0-9]{40}$/.test(node.headRefOid)) {
       result.partial = true
@@ -222,7 +240,7 @@ export async function readRepositoryActivity(repository: string, gh: GhRunner = 
     if (merged) {
       const at = typeof node.mergedAt === 'string' ? Date.parse(node.mergedAt) : NaN
       if (!Number.isFinite(at)) { result.partial = true; return }
-      if (at < result.observedAt - recentMergeMs) return
+      if (at < result.observedAt - recentActivityMs) return
     }
     const closing: number[] = []
     for (const issue of nodes(node.closingIssuesReferences, detailLimit)) {
@@ -232,11 +250,11 @@ export async function readRepositoryActivity(repository: string, gh: GhRunner = 
     }
     const baseStatus = node.mergeable === 'CONFLICTING' || node.mergeStateStatus === 'DIRTY' ? 'conflict' :
       node.mergeStateStatus === 'BEHIND' ? 'behind' : node.mergeStateStatus === 'BLOCKED' ? 'blocked' : undefined
-    return {number: node.number, title: literal(node.title, 256), url: prefix + '/pull/' + node.number,
+    return {number: node.number, updatedAt:updated(node), title: literal(node.title, 256), url: prefix + '/pull/' + node.number,
       ...(!merged && baseStatus ? {baseStatus} : {}),
       author: node.author === null ? '' : literal(record(node.author).login, 80),
       head: node.headRefOid, base: node.baseRefName, draft: node.isDraft, merged,
-      ...(merged ? {review: node.reviewDecision === null ? 'NONE' : literal(node.reviewDecision, 32)} : summarizeReviews(node)),
+      ...(merged || closed ? {review: node.reviewDecision === null ? 'NONE' : literal(node.reviewDecision, 32)} : summarizeReviews(node)),
       ...summarizeChecks(node), issues: closing}
   }
   const paths = new Map<number, Set<string>>()
@@ -273,5 +291,11 @@ export async function readRepositoryActivity(repository: string, gh: GhRunner = 
     }
   }
   collect(result.pulls, repo.merged, mergedLimit, 20 * 1024, node => pull(node, true))
+  // Independent bounded windows preserve open work and include recent closing activity.
+  const recent = (node:Node) => (updated(node) ?? -Infinity) >= result.observedAt - recentActivityMs
+  result.closedIssues = []
+  result.closedPulls = []
+  collect(result.closedIssues,repo.closedIssues,closedLimit,12 * 1024,node=>recent(node) ? issue(node) : undefined)
+  collect(result.closedPulls,repo.closedPulls,closedLimit,12 * 1024,node=>recent(node) ? pull(node,false,true) : undefined)
   return result
 }
