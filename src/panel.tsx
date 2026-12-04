@@ -108,7 +108,8 @@ function overviewRefreshDue(now:number) {
   const active=eligible && (report.projects.some(project=>project.repositoryActivity?.pulls.some(pr=>!pr.merged)) ||
     !report.partial && (read(snapshot)?.status==='Running' ||
       report.projects.some(project=>project.sources.tasks==='current' && project.tasks.some(task=>assignmentRoles.has(task.state)))))
-  return !readingOverview && now-lastOverviewRequest >= (active ? 30_000 : idleRefreshMs)
+  const watchingTeam=eligible && report.projects.some(p=>p.sources.stations==='current' && (p.observationOnly || p.stations.some(s=>s.name)))
+  return !readingOverview && now-lastOverviewRequest >= (active ? 30_000 : watchingTeam ? 60_000 : idleRefreshMs)
 }
 function overviewContent(report:Overview) {
   // The overview contract carries a single repository activity per GitHub origin.

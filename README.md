@@ -18,6 +18,8 @@ To update an existing installation, run `orca plugin update lukkaz.autopilot`. O
 
 Choose **All** to see which branches your team is working on. A workstation appears when its agent is active on a known branch. A fresh agent report supplies the remaining-work bar. Until then, the branch shows **Estimating…**.
 
+To see both developers, open the same project on each computer and choose **Share workstation** in **Connected development team**. Each person confirms their own workstation. GitHub activity and shared workstation reports are readable before scheduler setup. [Team setup](docs/TEAM-SETUP.md)
+
 The pipeline below combines issues and PRs from visible local GitHub projects, newest update first. Expand a row to open its linked local agent, view it on GitHub or find it in Orca Tasks. On Windows with Orca 1.4.287, the Tasks button can open the exact issue or PR. Select a project for its active branches, contributors, checks and reviews.
 
 | In the sidebar | What it tells you |
