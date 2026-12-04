@@ -91,7 +91,9 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
       if (!local || session?.state!=='working') continue
     } else {
       // Shared role reports are read from the claim's exact heartbeat, generation and execution.
-      if (now-claim.heartbeatAt>=15*60_000 || stationByKey.get(station)?.assigned===0 || (local && locallyIdle)) continue
+      const report=stationByKey.get(station)
+      const idleAfterClaim=report?.assigned===0 && (report.observedAt ?? now)>=claim.heartbeatAt
+      if (now-claim.heartbeatAt>=15*60_000 || idleAfterClaim || (local && locallyIdle)) continue
     }
     const branch=session?.branch || claim.branch
     if (branch) {

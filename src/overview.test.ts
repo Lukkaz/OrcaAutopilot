@@ -59,7 +59,7 @@ test('overview observes consented repositories once, retains partial sources and
 
 test('a first-time reader sees a named peer and its claim-bound remaining work without scheduler setup',async()=>{
   const now=Date.now()
-  const station={id:'other-install',name:'Peer',assigned:1,at:now}
+  const station={id:'other-install',name:'Peer',assigned:0,at:now-10_000}
   const owner={issue:8,installation:station.id,execution:'exec',developer:'bob',heartbeatAt:now,expiresAt:now+60000,branch:'task/8'}
   const task:DashboardTask={id:'report',issue:'#8',title:'Develop',stage:'active',state:'IMPLEMENTING',role:'author',agent:'codex',
     execution:'exec',dependencies:[],validation:'',activity:[],actions:[],retries:0,effort:{completedUnits:6,remainingUnits:4,observedAt:now,percentRemaining:40}}
@@ -76,6 +76,24 @@ test('a first-time reader sees a named peer and its claim-bound remaining work w
   assert.equal(row.claims[0].branch,'task/8')
   assert.equal(row.tasks[0].effort?.percentRemaining,40)
   assert.deepEqual(row.tasks[0].actions,[])
+})
+
+test('budgeted workstation reads keep both names and share branch space across peers',async()=>{
+  const projects=Array.from({length:12},(_,i)=>({id:'p'+i,path:'p'+i,kind:'git',hostId:'local'}))
+  const forbidden=async()=>{throw new Error('Unexpected workflow read')}
+  const branches=Array.from({length:16},(_,i)=>({branch:'a'.repeat(148)+i,provider:'codex'}))
+  const result=await readOverview([],{projects,truncated:false},{
+    origin:async p=>'team/'+p,ready:forbidden,tracked:forbidden,claims:forbidden,installation:async()=>undefined,
+    stations:async()=>[{id:'one',name:'First',assigned:0,at:Date.now(),branches},
+      {id:'two',name:'Second',assigned:0,at:Date.now(),branches:[{branch:'main',provider:'claude'}]}]
+  })
+  assert.equal(result.partial,true)
+  for (const row of result.projects) {
+    assert.deepEqual(row.stations.map(s=>s.name),['First','Second'])
+    assert.equal(row.stations[1].branches?.[0].branch,'main')
+    assert.equal(row.sources.stations,'partial')
+  }
+  assert.ok(Buffer.byteLength(JSON.stringify(result))<=175*1024)
 })
 
 test('handoff uses the ledger that supplied the stage even without a local installation ID',async()=>{

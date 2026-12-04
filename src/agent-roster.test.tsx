@@ -181,6 +181,14 @@ test('selected project distinguishes confirmed local idle from incomplete or pau
   }
 })
 
+test('an earlier idle workstation report does not hide a newer verified agent estimate',async()=>{
+  const now=Date.now()
+  const atlas=project('atlas',[task(2,'Active work')],[claim(2,'peer',{branch:'peer/active',heartbeatAt:now})])
+  const peer={...station,key:'peer',title:'Build-PC',observedAt:now-5_000,assigned:0}
+  const view=await selectedBranches([atlas],[],{stations:[station,peer]})
+  try {assert.equal(view.find({type:'Progress'})?.props.value,25)} finally {await view.unmount()}
+})
+
 test('All requires a named connected workstation for each branch while selected projects retain unattributed active branches',async()=>{
   const uuid='01234567-89ab-cdef-0123-456789abcdef'
   const stations=[

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.15
+
+- GitHub activity starts on fresh installations using the active Orca checkout and the developer’s GitHub CLI login. Desktop tool discovery includes standard installation directories. Checkout, origin and sign-in failures show specific recovery steps.
+- The project dashboard reads named peer workstations before scheduler setup. **Share workstation** lets each developer opt in to showing their Orca name, active branches and agent types for that repository. Sharing continues when switching projects.
+- Both dashboards can show the same remaining-work estimate for a verified Autopilot assignment. A native session without an estimate still shows its active branch and agent.
+
 ## 0.1.14
 
 - The project picker follows the active Orca workspace. A manual choice, including **All**, stays in place while you work in the same project.

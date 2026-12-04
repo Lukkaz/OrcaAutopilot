@@ -108,18 +108,43 @@ async function each<T>(items:T[],read:(item:T)=>Promise<void>) {
 type Binding = {local:Project; row:OverviewProject; profile?:Profile}
 type Shared = Awaited<ReturnType<typeof sharedSources>>
 
-function appendMetadata<T>(row:OverviewProject,key:'claims'|'stations',target:T[],records:T[],budget:number) {
+function appendClaims(row:OverviewProject,records:Ownership[],budget:number) {
   for (const record of records) {
     budget-=size(record)
-    if (budget<0 || target.length>=100) { row.sources[key]='partial'; break }
-    target.push(record)
+    if (budget<0 || row.claims.length>=100) { row.sources.claims='partial'; break }
+    row.claims.push(record)
+  }
+}
+
+function appendStations(row:OverviewProject,records:Station[],budget:number) {
+  const pending:{station:Station; branches:NonNullable<Station['branches']>}[]=[]
+  for (const {branches,...identity} of records) {
+    const bytes=size(identity)
+    if (bytes>budget) {row.sources.stations='partial'; continue}
+    const station:Station=identity
+    row.stations.push(station)
+    budget-=bytes
+    if (branches?.length) pending.push({station,branches})
+  }
+  // Reserve names first. Then let every workstation contribute a branch before
+  // adding second branches, so one large report cannot hide the rest of the team.
+  for (let index=0;pending.some(item=>index<item.branches.length);index++) {
+    for (const {station,branches} of pending) {
+      const branch=branches[index]
+      if (!branch) continue
+      const bytes=size(branch)+(station.branches ? 0 : 14)
+      if (bytes>budget) {row.sources.stations='partial'; continue}
+      station.branches ??=[]
+      station.branches.push(branch)
+      budget-=bytes
+    }
   }
 }
 
 async function readPeers(repo:string,read:Readers) {
   const stations=await read.stations(repo).catch(()=>undefined)
   const named=stations && currentNames(stations).filter(s=>s.name && recentPresence(s.at))
-  const progress=named?.some(s=>s.assigned>0) ? await read.progress?.(repo).catch(()=>undefined) : undefined
+  const progress=named?.length ? await read.progress?.(repo).catch(()=>undefined) : undefined
   return {stations:named,progress}
 }
 
@@ -127,7 +152,7 @@ async function passive(binding:Binding, peers:Awaited<ReturnType<typeof readPeer
   const {row}=binding
   if (!peers.stations) return []
   row.sources.stations='current'
-  appendMetadata(row,'stations',row.stations,peers.stations,budget/2)
+  appendStations(row,peers.stations,budget/2)
   if (!row.stations.length) return []
   const installation=await read.installation(row.projectId,row.repository).catch(()=>undefined)
   if (installation && display(installation,96)===installation) row.localInstallation=installation
@@ -136,7 +161,7 @@ async function passive(binding:Binding, peers:Awaited<ReturnType<typeof readPeer
   const named=new Set(row.stations.map(s=>s.id))
   const owners=ledger.claims.filter(c=>named.has(c.installation) && c.expiresAt>Date.now())
   row.sources.claims=ledger.partial?'partial':'current'
-  appendMetadata(row,'claims',row.claims,owners,budget/2)
+  appendClaims(row,owners,budget/2)
   row.sources.tasks=peers.progress.partial?'partial':'current'
   const issues=new Set(row.claims.map(c=>'#'+c.issue))
   return observedTasks([],[],peers.progress.tasks.filter(t=>issues.has(t.issue)),row.claims).map(t=>summary(t,row.repository))
@@ -158,11 +183,11 @@ async function managed(binding:Binding,shared:Shared,read:Readers,metadataBudget
   const owners=claims.status==='fulfilled' ? claims.value.claims : []
   if (claims.status==='fulfilled') {
     row.sources.claims=claims.value.partial ? 'partial' : 'current'
-    appendMetadata(row,'claims',row.claims,owners.filter(c=>c.expiresAt>Date.now()),metadataBudget/2)
+    appendClaims(row,owners.filter(c=>c.expiresAt>Date.now()),metadataBudget/2)
   }
   if (stations.status==='fulfilled') {
     row.sources.stations='current'
-    appendMetadata(row,'stations',row.stations,currentNames(stations.value),metadataBudget/2)
+    appendStations(row,currentNames(stations.value),metadataBudget/2)
   }
   return observedTasks((tracked ?? []).map(t=>({...t,journal:true})),ready.status==='fulfilled' ? ready.value.tasks : [],
     report?.tasks ?? [],owners,installation).map(task=>summary(task,repo))
@@ -272,7 +297,7 @@ export async function readOverview(profiles:Profile[],directory:Directory,read:R
         if (row.repositoryActivityStatus!=='current') overview.partial=true
         delete row.repositoryActivity
       }
-      if (binding.profile && Object.values(row.sources).some(s=>s!=='current')) overview.partial=true
+      if (Object.values(row.sources).includes('partial') || binding.profile && Object.values(row.sources).some(s=>s!=='current')) overview.partial=true
     }
   })
   // Rebind every projection after remote work, including the local path when an ID is reused.
