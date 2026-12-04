@@ -220,7 +220,7 @@ function workflowContent(data:DashboardSnapshot|null,report:Overview|null) {
   if (!data || !report) return null
   if (newerRepository(data,report)) return 'superseded'
   const shared=report.projects.find(p=>matchesProject(data,p))
-  if (!shared) return null
+  if (!shared) return data.repositoryId && rosterProject(data,report)
   const at=report.observedAt
   const {ledger,stations}=observedTeam(data,shared,at)
   return {tasks:projectTasks(data,shared,at),complete:completeRows(data,shared,at),stations,
@@ -250,6 +250,7 @@ let selectionNumber=0
 let openGeneration=0
 const openIntent=atom<OperatorIntent|null>(null)
 const completedToken=atom<string|null>(null)
+const sharingPrompt=atom<string|null>(null)
 
 function operatorRepository() {
   const id=read(selectedProject)
@@ -268,6 +269,7 @@ function operatorRepository() {
 
 function resetOperatorSelection() {
   openGeneration++
+  if (read(sharingPrompt)) set(sharingPrompt,null)
   if (read(openIntent)) {
     set(openIntent,null)
     set(drawer,null)
@@ -279,6 +281,9 @@ function resetOperatorSelection() {
 
 function reconcileOperatorSelection() {
   if (!operatorPanel || !binding || operatorPanel.signal.aborted) return
+  const prompt=read(sharingPrompt)
+  const presence=prompt && selectedPresence()
+  if (prompt && (!presence || scope(presence.target)!==prompt)) set(sharingPrompt,null)
   const repository=operatorRepository()
   const target=repository ? scope(repository) : ''
   if (binding.target===target) return
@@ -679,48 +684,148 @@ const stageTones:Record<DashboardTask['stage'],Tone> = {
   queue:'neutral',active:'accent',review:'warning',ci:'accent',merge:'accent',complete:'success',blocked:'danger'
 }
 
-type RosterProject=Pick<OverviewProject,'projectId'|'repository'|'claims'|'tasks'|'sources'|'localInstallation'>
+type TeamProject=Pick<OverviewProject,'projectId'|'repository'|'claims'|'tasks'|'sources'|'localInstallation'|'stations'>
 
-function connectedWorkstations(inventory:ProjectInventory|null, reports:OverviewProject['stations'], localIds:Set<string>) {
+function connectedWorkstations(inventory:ProjectInventory|null, projects:TeamProject[]) {
   const now=Date.now()
   const fresh=(at:number)=>at<=now && now-at<30*60_000
   const rows:RosterStation[]=[]
   const local=inventory?.localStation
   if (local?.name && fresh(local.at)) rows.push({key:'local',title:local.name,state:'Connected',tone:'success',detail:'',observedAt:local.at})
-  const latest=new Map<string,OverviewProject['stations'][number]>()
-  for (const station of reports) {
-    if (localIds.has(station.id) || !fresh(station.at)) continue
-    if (station.at>(latest.get(station.id)?.at ?? 0)) latest.set(station.id,station)
+  const localIds=new Set(projects.map(project=>project.localInstallation))
+  localIds.add(read(snapshot)?.localInstallation)
+  const peers=new Map<string,RosterStation>()
+  for (const project of projects) {
+    for (const station of project.stations) {
+      if (localIds.has(station.id) || !station.name || !fresh(station.at)) continue
+      const peer=peers.get(station.id) ?? {key:station.id,title:station.name,state:'Connected',tone:'success',detail:''}
+      if (station.at>=(peer.observedAt ?? 0)) {
+        peer.title=station.name
+        peer.observedAt=station.at
+        peer.assigned=station.assigned
+      }
+      if (station.branches?.length) {
+        const branches=station.branches.map(report=>({...report,projectId:project.projectId}))
+        peer.branchReports=[...peer.branchReports ?? [],...branches]
+      }
+      peers.set(station.id,peer)
+    }
   }
-  for (const station of latest.values()) {
-    if (station.name) rows.push({key:station.id,title:station.name,state:'Connected',tone:'success',detail:'',observedAt:station.at,assigned:station.assigned})
-  }
+  rows.push(...peers.values())
   return rows.sort((a,b)=>Number(b.key==='local')-Number(a.key==='local') || a.title.localeCompare(b.title) || a.key.localeCompare(b.key))
 }
 
-function teamSection(rows:RosterStation[], work:RepositoryWork, projects:RosterProject[], inventory:ProjectInventory|null, selected:string|null, pausedProject?:string) {
+function teamSection(projects:TeamProject[], work:RepositoryWork, inventory:ProjectInventory|null, selected:string|null, pausedProject?:string) {
+  const rows=connectedWorkstations(inventory,projects)
   const people=contributors(work.sources.map(source=>source.activity))
+  const source=projects.find(p=>p.projectId===selected)?.sources.stations
   return <Stack key="project-team" gap="sm">
-    <Heading level={2}>Connected development team</Heading>
+    <Row gap="xs" align="center" justify="between" wrap><Heading level={2}>Connected development team</Heading>
+      {presenceButton()}</Row>
+    {presenceDisclosure()}
     {rows.map(station=><Row key={station.key} gap="sm" align="center">
       {glyph('assets/workstation.png',16)}
       <Box grow minWidth={0}><Text weight="semibold" size="sm" truncate>{station.title}</Text></Box>
       <Badge tone="success">Connected</Badge>
     </Row>)}
     {!rows.length && <Text size="sm" muted>No connected workstations reported.</Text>}
+    {source==='current' && rows.length===1 && rows[0].key==='local' &&
+      <Text size="xs" muted>No other workstations are reporting.</Text>}
+    {(source==='partial' || source==='unavailable' || read(overviewError)) &&
+      <Text size="xs" muted>{source==='partial' ? 'Some workstation reports could not be read.' : 'Peer workstation reports unavailable.'}</Text>}
     {selected && projectActiveBranches(rows,projects,inventory,selected,pausedProject)}
     {people && <Collapsible key="contributors" title="GitHub contributors">{people}</Collapsible>}
+  </Stack>
+}
+
+function freshWorkstationName() {
+  const local=read(inventory)?.localStation
+  return local?.name && local.at<=Date.now() && Date.now()-local.at<30*60_000 ? local.name : undefined
+}
+
+function teamOrigin(data:DashboardSnapshot) {
+  return repositoryOrigin(data) ?? data.operatorRepository?.fullName.toLowerCase() ?? data.presence?.target.fullName.toLowerCase()
+}
+
+function selectedPresence() {
+  const data=read(snapshot)
+  const id=read(selectedProject)
+  const presence=data?.presence
+  if (!data || !presence || !id || data.repositoryId!==id || presence.target.projectId!==id || !presence.target.nodeId ||
+      !eligibleRepository(read(inventory)?.projects.find(p=>p.id===id))) return
+  const target=presence.target
+  if ([data.issueRepository,data.operatorRepository].some(repo=>repo && scope(repo)!==scope(target))) return
+  const observed=read(repositoryRead)
+  const overviewProject=read(overview)?.projects.find(p=>p.projectId===id)
+  const origins=[data.observedRepository,data.readiness.find(r=>r.label==='GitHub origin' && r.ready)?.detail,
+    observed?.projectId===id ? observed.activity?.repository : undefined,overviewProject?.repository]
+  if (origins.some(name=>name!==undefined && name.toLowerCase()!==target.fullName.toLowerCase())) return
+  return presence
+}
+
+function presenceButton() {
+  const presence=selectedPresence()
+  if (!presence) return null
+  const key=scope(presence.target)
+  const expanded=read(sharingPrompt)===key
+  return <Button variant="ghost" size="xs" onPress={()=>set(sharingPrompt,expanded ? null : key)}>
+    {expanded ? 'Close sharing' : presence.enabled ? 'Manage sharing' : 'Share workstation'}</Button>
+}
+
+function presenceDisclosure() {
+  const presence=selectedPresence()
+  if (!presence) return null
+  const key=scope(presence.target)
+  const expanded=read(sharingPrompt)===key
+  const name=freshWorkstationName()
+  const selection=binding
+  const repository=presence.target
+  const pending=read(busy) || read(stopping)
+  const current=()=>{
+    const latest=selectedPresence()
+    return binding===selection && !read(drawer) && read(sharingPrompt)===key && latest && scope(latest.target)===key &&
+      operatorPanel && !operatorPanel.signal.aborted && read(operatorPanel.visible)
+  }
+  async function submit(enabled:boolean) {
+    if (!current() || read(busy) || read(stopping) || (enabled && (!name || name!==freshWorkstationName()))) return
+    const version=panelVersion
+    set(busy,true)
+    set(error,'')
+    try {
+      const result=await plugin.request('dashboard.action',{type:'setPresence',repository,enabled,
+        ...(enabled ? {shareName:name,shareBranches:true} : {})})
+      if (version===panelVersion && current()) {
+        receive(result)
+        set(sharingPrompt,null)
+      }
+    } catch (cause) {
+      if (current()) set(error,cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      if (version===panelVersion) { set(busy,false); void alignSelectedProfile() }
+    }
+  }
+  if (!expanded && !presence.enabled) return null
+  return <Stack gap="xs">
+    {presence.enabled && <Text size="xs" muted>{presence.status==='unavailable' ? 'Workstation publishing failed. Retrying.' :
+      presence.status==='waiting' ? 'Waiting for the first workstation heartbeat.' : 'Publishing workstation presence.'}</Text>}
+    {expanded && <Stack gap="xs">
+      <Text size="sm">{'Sharing records your Orca workstation name'+(name ? ' ('+name+')' : '')+
+        ', native branch names and agent types, installation ID, assigned-agent count and heartbeat in the Git history of '+presence.target.fullName+'.'}</Text>
+      {(!presence.enabled || !presence.shareName || !presence.shareBranches) && (name ?
+        <Button size="xs" disabled={pending} onPress={()=>submit(true)}>Confirm workstation sharing</Button> :
+        <Text size="xs" muted>Orca workstation name unavailable.</Text>)}
+      {presence.enabled && <Button size="xs" disabled={pending} onPress={()=>submit(false)}>Stop sharing presence</Button>}
+    </Stack>}
   </Stack>
 }
 
 function presenceSettings(data:DashboardSnapshot,intent:OperatorIntent) {
   const presence=data.presence
   if (!presence || scope(presence.target)!==scope(intent.repository)) return null
-  const local=read(inventory)?.localStation
-  const enabledName=local?.name && local.at<=Date.now() && Date.now()-local.at<30*60_000 ? local.name : undefined
+  const enabledName=freshWorkstationName()
   const pending=read(busy) || read(stopping)
   return <Stack gap="xs"><Heading level={3}>Workstation presence</Heading>
-    <Text muted size="xs">Sharing records your Orca workstation name, installation ID, heartbeat and assigned-agent count in this repository’s Git history.</Text>
+    <Text muted size="xs">{'Sharing records your Orca workstation name, installation ID, heartbeat and assigned-agent count in the Git history of '+intent.repository.fullName+'.'}</Text>
     {enabledName && !presence.shareName && <Button size="xs" disabled={pending}
       onPress={()=>confirmOperator(intent,{enabled:true,shareName:enabledName})}>
       {'Share '+enabledName+' with the team'}</Button>}
@@ -752,14 +857,36 @@ function completeRows(data:DashboardSnapshot,shared:OverviewProject|undefined,at
     return shared.sources.tasks==='current' && !read(overviewError)
   return !!data.totals && !data.omittedTasks
 }
-function observedTeam(data:DashboardSnapshot,shared:OverviewProject|undefined,at:number) {
+function observedTeam(data:DashboardSnapshot,shared:OverviewProject|undefined,at:number,localRows=data.presence?.rows ?? []) {
   const ledger=shared && shared.sources.claims!=='unavailable' && at>(data.ledger?.observedAt ?? 0)
     ? {claims:shared.claims,status:shared.sources.claims,observedAt:at} : data.ledger
   const stations=new Map(shared?.stations.map(station=>[station.id,station]))
-  for (const station of data.presence?.rows ?? [])
+  for (const station of localRows)
     if ((shared?.sources.stations!=='current' || stations.has(station.id) || station.at>at) &&
         station.at>(stations.get(station.id)?.at ?? 0)) stations.set(station.id,station)
   return {ledger,stations:[...stations.values()]}
+}
+
+function rosterProject(data:DashboardSnapshot,report:Overview|null):TeamProject {
+  const projectId=data.repositoryId!
+  const entry=report?.projects.find(p=>p.projectId===projectId)
+  const activity=read(repositoryRead)
+  const activityOrigin=activity?.projectId===projectId ? activity.activity?.repository.toLowerCase() : undefined
+  const origin=teamOrigin(data) ?? activityOrigin ?? entry?.repository.toLowerCase()
+  const shared=entry?.repository && entry.repository.toLowerCase()===origin &&
+    (!activityOrigin || activityOrigin===origin) ? entry : undefined
+  const presence=data.presence
+  const target=presence?.target
+  const current=target && target.projectId===projectId && target.fullName.toLowerCase()===origin &&
+    (!activityOrigin || activityOrigin===origin) && (!entry || entry.repository.toLowerCase()===origin) &&
+    [data.issueRepository,data.operatorRepository].every(repo=>!repo || scope(repo)===scope(target))
+  const at=report?.observedAt ?? 0
+  const {stations,ledger}=observedTeam(data,shared,at,current ? presence.rows : [])
+  return {projectId,repository:origin ?? '',stations,localInstallation:data.localInstallation ?? shared?.localInstallation,
+    claims:ledger?.claims ?? [],tasks:projectTasks(data,shared,at),
+    sources:{claims:ledger?.status==='current'?'current':'unavailable',
+      stations:shared?.sources.stations ?? (current && presence.status==='reported'?'current':'unavailable'),
+      tasks:shared && !data.onboarded ? shared.sources.tasks : completeRows(data,shared,at)?'current':'partial'}}
 }
 function projectTasks(data:DashboardSnapshot,shared:OverviewProject|undefined,at:number) {
   if (!shared || shared.sources.tasks==='unavailable') return data.tasks
@@ -1006,9 +1133,11 @@ function aggregateDashboard(all:ProjectInventory|null,coordinator:DashboardSnaps
       }
     }
   }
-  const localIds=new Set(projects.flatMap(p=>p.localInstallation?[p.localInstallation]:[]))
-  if (coordinator?.localInstallation) localIds.add(coordinator.localInstallation)
-  const team=connectedWorkstations(all,projects.flatMap(p=>p.stations),localIds)
+  const teamProjects:TeamProject[]=projects.filter(p=>p.projectId!==coordinator?.repositoryId)
+  if (coordinator?.repositoryId && (!selected || selected===coordinator.repositoryId) &&
+      (!all || eligibleRepository(all.projects.find(p=>p.id===coordinator.repositoryId)))) {
+    teamProjects.push(rosterProject(coordinator,read(overviewError) ? null : report))
+  }
   if (!selected) {
     const feed=timelineRows(projects)
     const names=new Map(all?.projects.map(p=>[p.id,p.name]))
@@ -1022,7 +1151,9 @@ function aggregateDashboard(all:ProjectInventory|null,coordinator:DashboardSnaps
     return <Stack gap="md">
       <Stack gap="sm"><Heading level={2}>Connected development team</Heading>
         {!all && read(inventoryLoading) && !projects.length ? <Spinner label="Reading active branches"/> :
-          compactTeamRoster(team,projects,all,coordinator?.status==='Paused'?coordinator.repositoryId ?? undefined:undefined)}
+          compactTeamRoster(connectedWorkstations(all,teamProjects),teamProjects,all,coordinator?.status==='Paused'?coordinator.repositoryId ?? undefined:undefined)}
+        {(failed || teamProjects.some(p=>p.repository && p.sources.stations!=='current')) &&
+          <Text size="xs" muted>Some project workstation reports are unavailable.</Text>}
       </Stack>
       <Separator/>
       <Stack gap="sm"><Heading level={2}>Live task pipeline</Heading>
@@ -1053,7 +1184,7 @@ function aggregateDashboard(all:ProjectInventory|null,coordinator:DashboardSnaps
     unavailable.length?'Activity unavailable for '+unavailable.map(p=>p.repository).join(', '):undefined)
   return <Stack key={selected ?? 'all'} gap="md">
     {metricStrip(reportedTasks,work,!partial || !!selection && !projects.length,projects.length>0 || !!work.sources.length)}
-    <Separator/>{teamSection(team,work,projects,all,selected,coordinator?.status==='Paused' ? coordinator.repositoryId ?? undefined : undefined)}
+    <Separator/>{teamSection(teamProjects,work,all,selected,coordinator?.status==='Paused' ? coordinator.repositoryId ?? undefined : undefined)}
     <Separator/><Stack key="project-pipeline" gap="sm">{projectPipelineHeading(work)}
     {read(overviewLoading) && !rows.length && !work.sources.length && <Spinner label="Loading task activity"/>}
     {read(overviewError) && <Text muted>{'Workflow overview unavailable · '+read(overviewError)}</Text>}
@@ -1204,7 +1335,7 @@ export default function Panel() {
     {data && !tab && <Stack key={project!.id} gap="md">
       {metricStrip(tasks,work,measured || !data.onboarded,true)}
       <Separator/>
-      {teamSection(connectedWorkstations(all,team?.stations ?? [],new Set(data.localInstallation?[data.localInstallation]:[])), work, [{projectId:project!.id,repository:repositoryOf(data) ?? '',localInstallation:data.localInstallation,tasks,claims:team?.ledger?.claims ?? [],sources:{tasks:measured?'current':'partial',claims:team?.ledger?.status==='current'?'current':'unavailable',stations:shared?.sources.stations ?? 'unavailable'}}], all,project!.id,data.status==='Paused'?project!.id:undefined)}
+      {teamSection([rosterProject(data,read(overviewError) ? null : report)],work,all,project!.id,data.status==='Paused'?project!.id:undefined)}
       <Separator/>
       {pipeline(data,pending,tasks,team?.ledger?.status==='current'?team.ledger.claims:[],work)}
       <Separator/>
