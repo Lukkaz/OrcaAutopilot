@@ -1,5 +1,9 @@
 # Implementation status
 
+## Branch progress layout (0.1.26)
+
+On Windows with Orca 1.4.287 and Node 26.12.1, `orca plugin test <fixture>` mounted the release checkout at `a8d8881` with its compactTeam scenario. An offscreen replay through the installed renderer measured both the percentage and the ETA ending at x=335 in a 360-pixel window and x=720 in a 745-pixel window. The assignment and ETA started four pixels below the bar. The README image uses the 360-pixel replay.
+
 ## Paired-server project picker (0.1.25)
 
 On Windows with Orca 1.4.287 and Node 26.12.1, `orca environment list --json` identified a paired server and `orca repo list --environment <server-id> --json` returned four project registrations. On the working tree based on `8785ceb`, `orca plugin test <probe-directory>` mounted the Autopilot worker and panel with a simulated local project and live paired-server discovery. The dropdown included the local project and the server-qualified remote project. Selecting the remote entry displayed its server without issuing a local repository activity request.

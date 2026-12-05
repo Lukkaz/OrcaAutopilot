@@ -229,6 +229,64 @@ test('an earlier idle workstation report does not hide a newer verified agent es
   try {assert.equal(view.find({type:'Progress'})?.props.value,25)} finally {await view.unmount()}
 })
 
+test('peer idle counts suppress assignments only for their own repository',async()=>{
+  const now=Date.now()
+  const atlas=project('atlas',[task(8,'Implement')],[claim(8,'peer',{branch:'feature',heartbeatAt:now-2000})],
+    {repositoryActivity:activity([8])})
+  const tools=project('tools',[],[])
+  for (const repository of [tools.repository,atlas.repository]) {
+    const peer={...station,key:'peer',assigned:0,observedAt:now,
+      counts:new Map([[repository,{assigned:0,at:now,empty:false}]])}
+    const stations=[station,peer]
+    for (const view of [await compact([atlas,tools],[],stations),await selectedBranches([atlas,tools],[],{stations})]) {
+      try {
+        assert.equal(!!view.find({text:'feature'}),repository!==atlas.repository)
+        assert.equal(!!view.find({type:'Progress',label:/#8 whole issue/}),repository!==atlas.repository)
+      } finally {await view.unmount()}
+    }
+  }
+})
+
+test('both views reconcile peer presence with the verified suspension heartbeat',async()=>{
+  const now=Date.now(), heartbeatAt=now-2000
+  const atlas=project('atlas',[task(8,'Implement',{effortState:'paused'})],[claim(8,'peer',{branch:'feature',heartbeatAt})],
+    {repositoryActivity:activity([8,9])})
+  for (const [offset,issue,execution,paused] of [
+    [-12*60_000,8,'run8',true],[-1,8,'run8',true],[0,8,'run8',true],
+    [1,8,'run8',false],[60_000,8,'run8',true],[-1,9,'run8',false],[-1,8,'replaced',false]
+  ] as const) {
+    const p={...atlas,claims:[{...atlas.claims[0],execution}]}
+    const stations=[station,{...station,key:'peer',observedAt:now,assigned:1,branchReports:[
+      {projectId:'atlas',branch:'feature',provider:'codex',issue,at:heartbeatAt+offset}]}]
+    const all=await compact([p],[],stations)
+    try {
+      assert.equal(!!all.find({text:'feature'}),!paused)
+      assert.equal(all.findAll({type:'Progress',label:new RegExp('#'+issue+' whole issue')}).length,paused ? 0 : 1)
+    } finally {await all.unmount()}
+    const selected=await selectedBranches([p],[],{stations})
+    try {
+      assert.ok(selected.find({text:'feature'}))
+      assert.equal(!!selected.find({text:'Paused · ETA paused'}),paused || issue===9)
+      assert.equal(selected.findAll({type:'Progress'}).length,issue===9 ? 2 : 1)
+      assert.ok(selected.find({type:'Progress',label:new RegExp('#'+issue+' whole issue')}))
+    } finally {await selected.unmount()}
+  }
+})
+
+test('the selected footer preserves the paused journal assignment role and All omits it',async()=>{
+  const role=task(8,'Review',{state:'Paused / REVIEWING',stage:'review',role:'reviewer',journal:true,
+    nativeSession:{workspace:'w',terminal:'term',branch:'review'}})
+  const p=project('atlas',[role],[claim(8,'mine',{branch:'review'})],{repositoryActivity:activity([8])})
+  const runs=[session('atlas','w',{branch:'review'})]
+  const selected=await selectedBranches([p],runs)
+  try {
+    assert.ok(selected.find({text:'#8 · Codex · Review · '+station.title}))
+    assert.ok(selected.find({text:'Paused · ETA paused'}))
+  } finally {await selected.unmount()}
+  const all=await compact([p],runs)
+  try {assert.equal(all.find({text:'review'}),null)} finally {await all.unmount()}
+})
+
 test('All requires a named connected workstation for each branch while selected projects retain unattributed active branches',async()=>{
   const uuid='01234567-89ab-cdef-0123-456789abcdef'
   const stations=[
@@ -392,19 +450,24 @@ test('confirmed closed issues leave branch progress on local and shared workstat
   const row=data.issues[0]
   const shared:RosterStation={...station,key:'peer',observedAt:now,branchReports:[{projectId:'atlas',branch:'shared',issue:8,provider:'codex'}]}
   const work=session('atlas','w',{branch:'local',linkedIssue:{repository:'studio/atlas',number:8}})
+  const pulls=['shared','local'].map((branch,index)=>({number:50+index,title:'Feature',url:'',author:'dev',
+    head:'a'.repeat(40),headRefName:branch,headRepository:data.repository,branchIssue:8,base:'main',
+    draft:false,merged:false,checks:'SUCCESS',review:'NONE',issues:[8]}))
   const cases:[NonNullable<OverviewProject['repositoryActivity']>,boolean][]=[
     [data,false],
     [{...data,issues:[],closedIssues:[row]},true],
+    [{...data,issues:[],closedIssues:[row],pulls},true],
     [{...data,issues:[],closedIssues:[{...row,completedGoal:true as const}]},true],
     [{...data,issues:[],closedIssues:[{...row,completedGoal:true as const}],observedAt:now-12*60_000},false]
   ]
   for (const [observed,closed] of cases) {
     const p=project('atlas',[],[],{repositoryActivity:observed})
-    const v=await compact([p],[work],[station,shared])
-    try {
-      assert.equal(!!v.find({text:'local'}),!closed)
-      assert.equal(!!v.find({text:'shared'}),!closed)
-    } finally { await v.unmount() }
+    for (const v of [await compact([p],[work],[station,shared]),await selectedBranches([p],[work],{stations:[station,shared]})]) {
+      try {
+        assert.equal(!!v.find({text:'local'}),!closed)
+        assert.equal(!!v.find({text:'shared'}),!closed)
+      } finally { await v.unmount() }
+    }
   }
 })
 
@@ -425,9 +488,13 @@ test('both rosters show one whole-issue median until it expires or the agent wai
   const run=session('atlas','w',{branch:'delivery'})
   for (const v of [await compact([p],[run]),await selectedBranches([p],[run])]) {
     try {
-      assert.ok(v.find({text:'40%'}))
       assert.equal(v.find({type:'Progress',label:/6 completed issues/})?.props.value,40)
-      assert.ok(v.find({text:'ETA 40 min left'}))
+      const detail=v.find({text:'Branch progress'}) ? '#9 · Codex · '+station.title : 'Atlas · Codex · #9'
+      const eta='ETA 40 min left'
+      const labels=['40%',detail,eta]
+      const order=v.findAll({}).filter(node=>node.type==='Progress' || node.type==='Text' && labels.includes(node.text))
+      assert.deepEqual(order.map(node=>node.type==='Progress' ? 'bar' : node.text),['40%','bar',detail,eta])
+      assert.equal(v.find({type:'Row',text:detail+' '+eta+' If this commit merges'})?.props.justify,'between')
     } finally {await v.unmount()}
   }
   const stale=await selectedBranches([{...p,repositoryActivity:{...p.repositoryActivity!,observedAt:now-13*minute}}],[run])
@@ -508,7 +575,7 @@ test('PR branches precede issue-only work and unassigned worktrees stay hidden',
   }
 })
 
-test('both views identify exact draft PR stages for unlinked native and shared branches',async()=>{
+test('both views use draft PRs to identify branch issues and omit PR status from progress rows',async()=>{
   const now=Date.now()
   const prs=[212,206,205].map((number,i)=>({
     number,title:'Feature',url:'',author:'dev',head:'a'.repeat(40),headRefName:'feat/'+i,headRepository:'studio/atlas',
@@ -521,7 +588,12 @@ test('both views identify exact draft PR stages for unlinked native and shared b
   const stations=[station,{...station,key:'other',observedAt:now,branchReports:[{projectId:'atlas',branch:'feat/2',provider:'codex'}]}]
   for (const view of [await compact([projectRow],runs,stations),await selectedBranches([projectRow],runs,{stations})]) {
     try {
-      for (const {number} of prs) assert.ok(view.find({text:'Draft PR #'+number+' · CI running'}))
+      const selected=!!view.find({type:'Heading',text:'Branch progress'})
+      for (const {branchIssue} of prs) {
+        const issue='#'+branchIssue
+        assert.ok(view.find({text:selected ? issue+' · Codex · '+station.title : 'Atlas · Codex · '+issue}))
+      }
+      assert.equal(view.find({type:'Text',text:/PR #|Draft|CI running/}),null)
       assert.equal(view.findAll({text:'Completion timing depends on pending checks.'}).length,3)
       assert.equal(view.find({type:'Progress'}),null)
     } finally { await view.unmount() }
@@ -530,7 +602,8 @@ test('both views identify exact draft PR stages for unlinked native and shared b
   data.pulls=[{...ordinary,branchIssue:undefined}]
   const partial=await selectedBranches([projectRow],runs,{stations})
   try {
-    assert.ok(partial.find({text:'Observed Draft PR #212 · CI running'}))
+    assert.ok(partial.find({text:'Codex · '+station.title}))
+    assert.equal(partial.find({type:'Text',text:/PR #|Draft|Observed branch match|CI running/}),null)
     assert.equal(partial.find({type:'Progress'}),null)
   } finally { await partial.unmount() }
   data.pulls=prs
