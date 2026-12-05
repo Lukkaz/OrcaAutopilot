@@ -5,6 +5,12 @@ import type { DashboardAction, DashboardSnapshot, DashboardTask, OperatorIntent,
 import type { RepositoryActivity } from './repository-activity'
 import * as panel from './panel'
 
+function metricMarkup(view:Awaited<ReturnType<typeof mount>>,label:string) {
+  const node=view.findAll({type:'Markdown'}).find(node=>String(node.props.content).includes('>'+label+'<h3>'))
+  assert.ok(node,label+' metric missing')
+  return String(node.props.content)
+}
+
 const projectSelect = {type:'Select' as const, label:'Orca project'}
 const projectField = {type:'Input' as const, label:'Search all projects'}
 const projectOption = (name:string) => ({type:'ListItem' as const, label:name})
@@ -530,7 +536,9 @@ test('All exposes the unified pipeline directly and project selection opens item
     'dashboard.action':()=>fresh,'dashboard.repositoryActivity':({projectId})=>{assert.equal(projectId,local.id);return activity}
   }})})
   const verify=async()=>{
-    assert.ok(view.find({type:'Grid',text:/Queued 2\s*Active\s*2\s*Working agents\s*Review\s*1\s*Merged\s*1/}))
+    for (const [label,count] of [['Queued',2],['Active',2],['Review',1],['Merged',1]]) {
+      assert.ok(metricMarkup(view,String(label)).includes('<h3>'+count+'</h3>'))
+    }
     const row={type:'ListItem',text:/^#144 Restore Windows cache.*Merge conflict.*@mira/}
     await view.toggle({type:'Collapsible',label:'GitHub contributors'})
     assert.ok(view.find({type:'Row',text:/@mira\s*1 open PR/}))
@@ -576,7 +584,8 @@ test('a tracked issue owns its linked pull and partial metrics stay lower bounds
   assert.equal(view.find({type:'Row',text:'Live task pipeline GitHub'})?.props.justify,'between')
   assert.equal(view.find({type:'Link',text:'GitHub'})?.props.href,'https://github.com/studio/tools')
   assert.equal(view.find({type:'Link',text:'PR #144'}),null)
-  assert.ok(view.find({type:'Grid',text:/Queued 2\+\s*Active\s*2\+\s*Working agents observed/}))
+  for (const label of ['Queued','Active']) assert.ok(metricMarkup(view,label).includes('<h3>2+</h3>'))
+  assert.ok(view.find({text:'Working agents observed'}))
   assert.deepEqual(view.findAll({type:'Tab'}).map(option=>option.label),['Open PRs 1','Issues 3','Merged 0'])
   assert.ok(view.find({type:'ListItem',text:/^#144 Restore Windows cache/}))
   assert.equal(view.find({text:'Partial repository activity'}),null)
@@ -596,7 +605,7 @@ test('project Merged metric uses the repository total independently of bounded h
     'dashboard.inventory':()=>inventory,'dashboard.repositoryActivity':()=>activity
   }})})
   await chooseProject(view,'Example')
-  assert.ok(view.find({type:'Grid',text:/Merged\s*143$/}))
+  assert.ok(metricMarkup(view,'Merged').includes('<h3>143</h3>'))
   assert.ok(view.find({type:'Tab',label:'Merged 143'}))
   assert.ok(view.find({type:'Tab',label:'Open PRs 51'}))
   await view.unmount()
@@ -622,7 +631,7 @@ test('periodic reads keep the selected tab, page and expanded issue until new ac
     const tabs={type:'Tabs' as const,label:'Repository work'}
     await view.select(tabs,'issues')
     await view.press({text:'Next items'})
-    await view.press({type:'ListItem',text:/Issue title 6/})
+    await view.press({type:'ListItem',text:/^#6 Issue title 6/})
     const detail={type:'Button' as const,text:'View on GitHub'}
     assert.ok(view.find(detail))
     const before=renders
@@ -1101,7 +1110,7 @@ test('origin replacement removes the previous repository from All and the select
     tasks:[{...task,id:'new-5',issue:'#5',title:'Replacement origin task'}]})
   assert.equal(view.find({text:'Previous origin task'}),null)
   assert.ok(view.find({text:'Replacement origin task'}))
-  assert.ok(view.find({text:'1+'}))
+  assert.ok(metricMarkup(view,'Queued').includes('<h3>1+</h3>'))
   await chooseProject(view,'All')
   assert.equal(view.find({text:'Previous origin task'}),null)
   assert.ok(view.find({text:'Replacement origin task'}))
@@ -1663,20 +1672,22 @@ test('Atlas open PRs count as distinct work even with capped history and no nati
     try {
       await chooseProject(view,'Example')
       const baseline=loads
-      const grid=view.find({type:'Grid',text:/Queued 9\s*Active\s*2\s*Working agents/})
+      const grid=view.find({type:'Grid',text:/Working agents/})
       assert.ok(grid)
       const cells=view.findAll({type:'ListItem'}).filter(item=>item.path.startsWith(grid.path+'/'))
       assert.equal(cells.length,4)
       for (const [index,label] of ['Queued','Active','Review','Merged'].entries()) {
         const cell=cells[index]
-        const title=view.findAll({type:'Text',text:label}).find(node=>node.path.startsWith(cell.path+'/'))
-        assert.deepEqual(title?.props,{size:'xs',muted:true})
-        const values=view.findAll({type:'Heading'}).filter(node=>node.path.startsWith(cell.path+'/'))
-        assert.equal(values.length,1)
+        const content=metricMarkup(view,label)
+        assert.ok(content.includes('>'+label+'<h3>'))
+        assert.equal(content.includes('tabindex="0"'),index===0)
         assert.equal(cell.props.onPress,undefined)
       }
-      const tile={type:'ListItem',text:'Queued 9'} as const
-      assert.ok(view.find(tile))
+      const queued=metricMarkup(view,'Queued')
+      assert.ok(queued.endsWith('>Queued<h3>9</h3></div>'))
+      assert.ok(queued.includes('1. PR #200 Atlas'))
+      assert.ok(queued.includes('9. PR #201 Atlas change 1 \u2014 Waiting on base'))
+      const tile=cells[0]
       const before=view.tree()
       await assert.rejects(view.press(tile))
       assert.deepEqual(view.tree(),before)
@@ -1702,8 +1713,8 @@ test('project distinguishes an observed zero and a lower bound and never adds ad
     }})})
     try {
       await chooseProject(view,'Example')
-      assert.ok(view.find({type:'ListItem',text:'Queued '+expected}))
-      assert.ok(view.find({type:'Grid',text:/Active\s*0\s*Working agents/}))
+      assert.ok(metricMarkup(view,'Queued').includes('<h3>'+expected+'</h3>'))
+      assert.ok(metricMarkup(view,'Active').includes('<h3>0</h3>'))
     } finally {await view.unmount()}
   }
 })

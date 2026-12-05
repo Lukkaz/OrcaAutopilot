@@ -1,12 +1,12 @@
 import {
-  atom, Badge, Box, Button, Card, Code, Collapsible, derived, env, Grid, Heading, IconButton, Image, Input, Textarea, Link, List, ListItem, on, plugin, read, Row, Select, Separator, set,
+  atom, Badge, Box, Button, Card, Code, Collapsible, derived, env, Grid, Heading, IconButton, Image, Input, Textarea, Link, List, ListItem, Markdown, on, plugin, read, Row, Select, Separator, set,
   Spinner, Stack, Text, type PanelContext, type Tone
 } from 'orca'
 import type { Overview, OverviewProject, ProjectInventory, IssuePreview, TaskRepository, AutomationMode, DashboardAction, DashboardSnapshot, DashboardTask, OperatorConfirmation, OperatorIntent } from './protocol'
 
 import type { Station } from './protocol'
 import type { RepositoryActivity } from './repository-activity'
-import { projectQueue } from './project-queue'
+import { projectQueue, type ProjectQueueRow } from './project-queue'
 import { projectWorkEvidence } from './project-work-evidence'
 import { projectActivity } from './project-activity'
 import { assignmentRoles } from './assignment-effort'
@@ -832,10 +832,33 @@ function glyph(src: string, size: number) {
   return <Box width={size} height={size} shrink={false}><Image src={src} size="full" fit="contain" alt=""/></Box>
 }
 
-function headlineMetric(label:string,value:string,caption?:string) {
+// The components renderer preserves native title and tabindex on sanitized Markdown HTML.
+function queueTitle(rows:ProjectQueueRow[],count:number,complete:boolean,observed:boolean) {
+  if (!rows.length && complete) return 'No work is queued.'
+  if (!observed) return 'Queue data unavailable.'
+  const lines=[complete ? 'Project work queue' : 'At least '+count+' work items observed']
+  let length=lines[0].length
+  for (const [index,row] of rows.entries()) {
+    const ref=row.pr ? 'PR #'+row.pr : row.issue ? 'Issue #'+row.issue : ''
+    const title=row.title.replace(/\s+/g,' ').trim()
+    const line=(index+1)+'. '+(ref && ref!==title ? ref+' ' : '')+title+' \u2014 '+row.state
+    const escaped=line.replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+    // Markdown documents are limited to 65,536 UTF-16 code units, including the markup.
+    if (length+escaped.length>64_000) {
+      lines.push((rows.length-index)+' more observed items')
+      break
+    }
+    lines.push(escaped)
+    length+=escaped.length+5
+  }
+  if (!complete && count>rows.length) lines.push('Details available for '+rows.length+' items.')
+  return lines.join('&#10;')
+}
+
+function headlineMetric(label:string,value:string,caption?:string,title?:string) {
+  const attributes=title ? ' title="'+title+'" tabindex="0"' : ''
   return <List><ListItem><Box gap="xs" minWidth={0}>
-    <Text size="xs" muted>{label}</Text>
-    <Heading>{value}</Heading>
+    <Markdown content={'<div'+attributes+'>'+label+'<h3>'+value+'</h3></div>'}/>
     {caption && <Text size="xs" muted>{caption}</Text>}
   </Box></ListItem></List>
 }
@@ -866,7 +889,7 @@ function metricStrip(tasks:DashboardTask[],work:RepositoryWork,complete:boolean,
   const exactMerges=activity && mergedTotal(activity,observedMerges)
   const mergedDisplay=!visible ? '\u2014' : exactMerges!==undefined ? String(exactMerges) : observedMerges ? observedMerges+'+' : '\u2014'
   return <Grid columns={4} gap="sm">
-    {headlineMetric('Queued',queued)}
+    {headlineMetric('Queued',queued,undefined,queueTitle(rows,observedCount,completeQueue,observed))}
     {headlineMetric('Active',active,evidence.activeComplete ? 'Working agents' : evidence.activeObserved ? 'Working agents observed' : 'Agent count unavailable')}
     {headlineMetric('Review',reviewDisplay)}
     {headlineMetric('Merged',mergedDisplay)}
