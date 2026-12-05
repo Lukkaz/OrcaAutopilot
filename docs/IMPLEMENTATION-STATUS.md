@@ -1,5 +1,11 @@
 # Implementation status
 
+## Per-agent branch estimates and workstation sharing
+
+On Windows with Orca 1.4.287 and Node 26.12.1, `npm ci` and `npm run verify` at `7517b4e` passed 576 plugin tests and 18 script tests. Mounted worker and panel tests showed distinct agents on the same branch, an unavailable ETA for an unlinked branch, and separate states for working and waiting agents. Simulated clock tests covered a burst of status events, a missed event, the two-minute change interval and the five-minute heartbeat.
+
+An `orca plugin test <fixture>` replay of the public sharing prompt, rendered at 360 and 720 pixels, displayed **Share activity** and **Keep private** with no connected badge before consent. A separate read-only `orca plugin test <fixture>` called the production presence reader against a GitHub repository with a previously published workstation report. Three GraphQL queries returned the named workstation. Cross-version publication and concurrent writes were exercised with a simulated GitHub service.
+
 ## Branch progress layout (0.1.27)
 
 On Windows with Orca 1.4.287 and Node 26.12.1, `orca plugin test <fixture>` mounted the release checkout at `a8d8881` with its compactTeam scenario. An offscreen replay through the installed renderer measured both the percentage and the ETA ending at x=335 in a 360-pixel window and x=720 in a 745-pixel window. The assignment and ETA started four pixels below the bar. The README image uses the 360-pixel replay.
