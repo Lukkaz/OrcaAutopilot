@@ -146,7 +146,7 @@ const repositoryQuery = (fields:string,compact=false) => `query RepositoryActivi
       totalCount edges { cursor } nodes { ...activityPull } pageInfo { hasNextPage }
     }
     goalHistory:pullRequests(first:${goalHistoryLimit}, states:[MERGED], orderBy:{field:UPDATED_AT,direction:DESC}) {
-      pageInfo { hasNextPage endCursor } nodes { number baseRefName mergedAt ${pullGoalFields} ${checkpointFields} ${compact ? '' : headChecks} }
+      pageInfo { hasNextPage endCursor } nodes { number baseRefName mergedAt ${pullGoalFields} ${checkpointFields} ${compact ? 'headRefOid' : headChecks} }
     }
   }
 }
@@ -296,15 +296,15 @@ export async function readRepositoryActivity(repository: string, gh: GhRunner = 
     forecastErrors.add(field)
     return false
   }) : undefined
+  const names=new Set([...(tracking?.branchNames ?? []),...(tracking?.branches ?? []).map(b=>b.branch),
+    ...(tracking?.records ?? []).filter(r=>!r.closedAt).map(r=>r.branch)])
   let inventory:OpenInventory|undefined
   if (!tracking || reply.data.repository.id===tracking.repositoryId && reply.data.viewer?.id===tracking.viewerId) {
-    const names=new Set([...(tracking?.branchNames ?? []),...(tracking?.branches ?? []).map(b=>b.branch),
-      ...(tracking?.records ?? []).filter(r=>!r.closedAt).map(r=>r.branch)])
     inventory=await readOpenInventory(reply,names,openFragments,(doc,after)=>queryRepository(repository,doc,gh,after))
     const cache=tracking?.archive ? tracking.archive.milestones ??= new Map() : new Map()
     await enrichMilestones(reply,doc=>queryRepository(repository,doc,gh),cache,inventory?.details)
   }
-  let activity=projectActivity(repository,{...reply,errors},undefined,[],undefined,inventory)
+  let activity=projectActivity(repository,{...reply,errors},undefined,[],undefined,inventory,names)
   if (!tracking) {
     for (const pr of activity.pulls) delete pr.repositoryMedian
     return activity
@@ -347,7 +347,7 @@ export async function readRepositoryActivity(repository: string, gh: GhRunner = 
       archive.cursor=archiveKey
       archive.at=activity.observedAt
     }
-    if (archive.rows?.length || archive.checkpoint?.rows.length) activity=projectActivity(repository,{...reply,errors},undefined,archive.rows,archive.checkpoint,inventory)
+    if (archive.rows?.length || archive.checkpoint?.rows.length) activity=projectActivity(repository,{...reply,errors},undefined,archive.rows,archive.checkpoint,inventory,names)
   }
   const observations=new Map()
   for (const {issue} of [...tracking.branches,...tracking.records]) {
@@ -441,7 +441,7 @@ export async function readRepositoryMergedPage(input:IssuePageRequest, gh:GhRunn
   return {repository,pulls,mergedPage}
 }
 
-function projectActivity(repository:string, reply:Awaited<ReturnType<typeof queryRepository>>, window?:'issues'|'merged',older:GoalTimeline[]=[],checkpoint?:CheckpointHistory,inventory?:OpenInventory):RepositoryActivity {
+function projectActivity(repository:string, reply:Awaited<ReturnType<typeof queryRepository>>, window?:'issues'|'merged',older:GoalTimeline[]=[],checkpoint?:CheckpointHistory,inventory?:OpenInventory,tracked:ReadonlySet<string>=new Set()):RepositoryActivity {
   const repo=reply.data.repository
   const errors:{path?:unknown}[]=Array.isArray(reply.errors) ? reply.errors : []
   const queueError=(error:{path?:unknown})=>Array.isArray(error?.path) &&
@@ -717,13 +717,18 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
     paths.set(row.number, names)
     return row
   }
-  collect(result.pulls, repo.open, openLimit, 32 * 1024, openRow)
+  const open=record(repo.open)
   const openTotal=exactPullCount('open')
   if (openTotal!==undefined) result.openPullTotal=openTotal
-  const open = record(repo.open)
-  const openPartial = record(open.pageInfo).hasNextPage !== false || !Array.isArray(open.nodes) ||
-    open.nodes.length !== result.pulls.length || openTotal!==undefined && openTotal!==open.nodes.length
-  const rawOpen = Array.isArray(open.nodes) ? open.nodes.slice(0,openLimit).map(record) : []
+  const rawOpen=Array.isArray(open.nodes) ? open.nodes.slice(0,openLimit).map(record) : []
+  const completeIndex=record(open.pageInfo).hasNextPage===false && Array.isArray(open.nodes) &&
+    rawOpen.length===open.nodes.length && (open.totalCount===undefined || openTotal===rawOpen.length) &&
+    new Set(rawOpen.map(p=>p.number)).size===rawOpen.length && rawOpen.every(p=>positive(p.number) &&
+      branch(p.baseRefName) && typeof p.isDraft==='boolean' && typeof p.headRefOid==='string' && /^[a-f0-9]{40}$/.test(p.headRefOid))
+  const candidates=[...(inventory?.details ?? []),...rawOpen]
+  if (tracked.size) candidates.sort((a,b)=>Number(tracked.has(b.headRefName as string))-Number(tracked.has(a.headRefName as string)))
+  collect(result.pulls,{...open,nodes:Array.isArray(open.nodes) ? candidates : undefined},candidates.length,32*1024,openRow)
+  const openPartial=!completeIndex || result.pulls.length!==rawOpen.length
   const completeLinks=rawOpen.every(row=>completePage(row.closingIssuesReferences,detailLimit) &&
     (record(row.closingIssuesReferences).nodes as Node[]).every(link=>positive(record(link).number) && typeof record(record(link).repository).nameWithOwner==='string'))
   const completeIssues=completePage(connection,issueLimit) && connection.totalCount===result.issues.length &&
@@ -736,11 +741,8 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
   // A fork may use the same branch name. Two PRs can also share one head across different bases.
   const heads = new Map<string,Node[]>()
   const allOpen=inventory?.peers ?? rawOpen
-  const recovered=(inventory?.details ?? []).flatMap(node=>openRow(node) ?? [])
-  // Reserve tracked off-page rows before the overview spends its branch-evidence budget.
-  result.pulls.unshift(...recovered)
   const byNumber=new Map(result.pulls.map(pr=>[pr.number,pr]))
-  let completeHeads = !responsePartial && (!openPartial || !!inventory)
+  let completeHeads = !responsePartial && (completeIndex || !!inventory)
   for (const pr of allOpen) {
     if (pr.isCrossRepository===true && !record(pr.headRepository).nameWithOwner) continue
     const source = record(pr.headRepository).nameWithOwner

@@ -47,6 +47,8 @@ test('matches joint CI and review state at the checkpoint and measures actual wa
   assert.equal(result.steps.basis,'history')
   assert.equal(result.range?.eta,t+60*m)
   assert.equal(result.range?.samples,3)
+  const unknown=[1,2,3].map(i=>({raw:{},opened:t-i*100*m}))
+  assert.equal(milestoneEstimate(current,policy,t+20*m,[...peers,...unknown],false)?.range,undefined)
   current.milestoneReviews.nodes[0].authorCanPushToRepository=false
   assert.equal(milestoneEstimate(current,policy,t+20*m,peers,false)?.steps.review,'waiting')
   current.milestoneReviews.nodes[0].authorCanPushToRepository=true

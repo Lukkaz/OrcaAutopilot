@@ -156,7 +156,7 @@ export function milestoneEstimate(raw:unknown,policy:GatePolicy,at:number,peers:
       if (!known.some(other=>other!==key && current[other]?.state==='rework')) comparisons.push([key])
     }
   }
-  const groups=comparisons.map(keys=>({keys,finished:[] as number[],censored:[] as number[]}))
+  const groups=comparisons.map(keys=>({keys,finished:[] as number[],censored:[] as number[],possible:[] as number[]}))
   const age=at-opened
   for (const peer of peers) {
     if (peer.opened>at || peer.closed!==undefined && (peer.closed>at || at-peer.closed>180*day)) continue
@@ -178,10 +178,12 @@ export function milestoneEstimate(raw:unknown,policy:GatePolicy,at:number,peers:
     }
     if (checkpoint>at || (peer.merged ?? at)<=checkpoint) continue
     const past=gates(obj(peer.raw),policy,checkpoint,false)
-    if (!past) continue
     for (const group of groups) {
-      if (!group.keys.every(k=>k==='ci' ? sameCheck(current,past) : current.review?.state===past.review?.state)) continue
-      if (peer.closed) group.finished.push(end-checkpoint)
+      const comparable=group.keys.filter(k=>past?.[k] && past[k]?.state!=='unknown')
+      if (past && comparable.some(k=>k==='ci' ? !sameCheck(current,past) : current.review?.state!==past.review?.state)) continue
+      if (comparable.length!==group.keys.length) {
+        if (!peer.closed) group.possible.push(at-checkpoint)
+      } else if (peer.closed) group.finished.push(end-checkpoint)
       else group.censored.push(at-checkpoint)
     }
   }
@@ -189,9 +191,12 @@ export function milestoneEstimate(raw:unknown,policy:GatePolicy,at:number,peers:
   const credit=shares.length>=3 ? median(shares) : parts.filter(g=>g.state==='passed').length/(parts.length+1)
   if (policy.known && parts.length && !parts.every(g=>g.state==='unknown'))
     steps.remaining=Math.max(1,100-Math.min(99,Math.round(100*credit)))
-  for (const {finished,censored} of groups.sort((a,b)=>b.keys.length-a.keys.length || b.finished.length-a.finished.length)) {
+  for (const {finished,censored,possible} of groups.sort((a,b)=>b.keys.length-a.keys.length || b.finished.length-a.finished.length)) {
     const delay=completionMedian(finished,censored)
-    if (delay!==undefined && delay>0 && delay<=7*day && censored.length<finished.length)
+    // An off-page unfinished peer with unknown gate state can still match.
+    // Publish only if including every such peer leaves the median supported and unchanged.
+    const stable=!possible.length || delay===completionMedian(finished,[...censored,...possible])
+    if (stable && delay!==undefined && delay>0 && delay<=7*day && censored.length+possible.length<finished.length)
       return {steps,range:{cohort:'ci-review' as const,issueStartedAt:opened,eta:at+delay,
         etaLow:at+Math.min(...finished),etaHigh:at+Math.max(...finished),samples:finished.length,censored:censored.length}}
   }
