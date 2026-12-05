@@ -15,8 +15,9 @@ type ReportedStation = Station & {branches?:Branch[]}
 export const maxPresenceBranches = 16
 export function validPresenceBranch(value:unknown): value is Branch {
   if (!value || typeof value!=='object') return false
-  const {branch,provider,forecast,state,issue,unavailable}=value as Branch
-  return Object.keys(value).every(k=>['branch','provider','forecast','issue','state','unavailable'].includes(k)) &&
+  const {branch,provider,forecast,state,issue,unavailable,dispatchedTask}=value as Branch
+  return Object.keys(value).every(k=>['branch','provider','forecast','issue','state','unavailable','dispatchedTask'].includes(k)) &&
+    (dispatchedTask===undefined || dispatchedTask===true && !state) &&
     (unavailable===undefined || (!state && !forecast && (unavailable==='insufficient-history' || unavailable==='insufficient-tail'))) &&
     (state===undefined || state==='waiting' || state==='blocked') &&
     (issue===undefined || (Number.isSafeInteger(issue) && issue>0)) &&
@@ -180,6 +181,10 @@ export async function syncPresence(gh: GhRunner, repositoryId: string, own?: Rep
               activity.every(b=>!b.forecast || b.forecast.observedAt<=row.at)
             if (requireCompleteRead && activity!==undefined && !valid) throw new Error('Invalid presence activity')
             const observed:Branch[]=valid ? activity : data.branches
+            if ((valid || activity===undefined) && Array.isArray(data.dispatchedTasks)) {
+              for (const index of data.dispatchedTasks)
+                if (Number.isInteger(index) && observed[index] && !observed[index].state) observed[index].dispatchedTask=true
+            }
             // Legacy reports can also omit active branches below the display limit.
             if (requireCompleteRead && data.complete!==true) throw new Error('Peer branch inventory is incomplete')
             if (data.complete!==true && (data.complete!==undefined || observed.length>=maxPresenceBranches)) incomplete.add(row.id)
@@ -235,9 +240,12 @@ export async function syncPresence(gh: GhRunner, repositoryId: string, own?: Rep
       variables.branchesPath=branchesPath(own.id)
       const legacy=workingBranches(own.branches)
       const extended=own.branches.some(b=>b.forecast || b.state || b.issue || b.unavailable)
+      // Older readers strictly validate activity rows. Keep dispatch evidence alongside them.
+      const dispatchedTasks=own.branches.flatMap((b,i)=>b.dispatchedTask ? [i] : [])
       variables.branches=Buffer.from(JSON.stringify({repositoryId,id:own.id,at:own.at,branches:legacy,complete:!own.branchesPartial,
         ...(own.workingAgents!==undefined ? {workingAgents:own.workingAgents} : {}),
-        ...(extended ? {activity:own.branches} : {})})).toString('base64')
+        ...(dispatchedTasks.length ? {dispatchedTasks} : {}),
+        ...(extended ? {activity:own.branches.map(({dispatchedTask,...branch})=>branch)} : {})})).toString('base64')
       extraVariables+=',$branches:Base64String!,$branchesPath:String!'
       extraFile+=',{path:$branchesPath,contents:$branches}'
     }

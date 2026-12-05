@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.24
+
+- Workstation cards show connection status. Refreshes keep existing workstation and task data visible until replacements arrive.
+- Branch progress prioritizes open PRs, shows linked issue numbers before a PR opens, and filters out unassigned worktrees. Longer estimates use hours and minutes.
+
 ## 0.1.23
 
 - The Live task pipeline keeps the same height when switching between Open PRs, Issues, and Merged, including tabs with fewer than five items. Expanded rows scroll inside the results area.

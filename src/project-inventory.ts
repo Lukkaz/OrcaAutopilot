@@ -141,6 +141,7 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
           const row: NativeSession = {
             projectId: project.id, workspaceId, workspaceName, local, ...(branch ? {branch} : {}),
             title: label(agent.task?.title, 120) || label(agent.title, 120) || null,
+            ...(agent.task && {dispatchedTask:true as const}),
             provider: label(agent.agent, 80) || 'Unknown', state: agent.state, terminalId: agent.terminalId || null
           }
           nativeSessions.push(row)

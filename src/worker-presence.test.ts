@@ -32,6 +32,7 @@ async function desktop(board:Board,storage:Record<string,JsonValue>={},inventory
   let nodePrefix='node-'
   let name=stationName
   let refuseWrites=false
+  let nextRead:(()=>Promise<void>)|undefined
   const calls:{node:string;own?:Station;account?:string}[]=[]
   let runtime!:ReturnType<typeof register>
   const unused=()=>{throw new Error('Unavailable scheduler configuration')}
@@ -49,6 +50,11 @@ async function desktop(board:Board,storage:Record<string,JsonValue>={},inventory
       presence:async (node,own,viewer)=>{
         calls.push({node,own,account:viewer})
         assert.equal(viewer,account)
+        if (!own && nextRead) {
+          const wait=nextRead
+          nextRead=undefined
+          await wait()
+        }
         if (own) {
           if (refuseWrites) throw new Error('Backpressure')
           board.set(node,[own])
@@ -64,9 +70,28 @@ async function desktop(board:Board,storage:Record<string,JsonValue>={},inventory
     await runtime.discoverySettled()
     return worker.request('dashboard.get')
   }
-  return {worker,host,runtime,select,origins,calls,identityReads,storage:()=>host.data().storage as Record<string,JsonValue>,setAccount:(v:string)=>{account=v},setName:(v:string)=>{name=v},
+  return {worker,host,runtime,select,origins,calls,identityReads,holdRead:(wait:()=>Promise<void>)=>{nextRead=wait},storage:()=>host.data().storage as Record<string,JsonValue>,setAccount:(v:string)=>{account=v},setName:(v:string)=>{name=v},
     setNode:(v:string)=>{nodePrefix=v},setBackpressure:(v:boolean)=>{refuseWrites=v}}
 }
+
+test('a workstation stays visible during refresh until its replacement arrives',async()=>{
+  const station={id:installation,name:'Before refresh',at:Date.now(),assigned:1}
+  const board:Board=new Map([['node-team/a',[station]]])
+  const reader=await desktop(board)
+  let release!:()=>void,started!:()=>void
+  const gate=new Promise<void>(resolve=>{release=resolve})
+  const entered=new Promise<void>(resolve=>{started=resolve})
+  try {
+    assert.equal((await reader.select('a')).presence?.rows[0]?.name,station.name)
+    reader.holdRead(()=>{started();return gate})
+    const refresh=reader.worker.request('dashboard.get',{refresh:true})
+    await entered
+    assert.equal((await reader.worker.request('dashboard.get')).presence?.rows[0]?.name,station.name)
+    board.set('node-team/a',[{...station,name:'After refresh'}])
+    release()
+    assert.equal((await refresh).presence?.rows[0]?.name,'After refresh')
+  } finally {release();await reader.worker.deactivate()}
+})
 
 test('fresh desktops exchange consented working branches while scheduler discovery is unavailable',async()=>{
   const board:Board=new Map()

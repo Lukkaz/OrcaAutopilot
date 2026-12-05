@@ -250,7 +250,7 @@ test('scoped worker overview supplies peer stations while one full repository re
       'dashboard.repositoryActivity':input=>worker.request('dashboard.repositoryActivity',input),
       'dashboard.issuePage':input=>worker.request('dashboard.issuePage',input)
     }})})
-    assert.ok(view.find({type:'Row',text:'Studio Peer Connected'}))
+    assert.ok(view.find({type:'Box',text:'Connected Studio Peer'}))
     await view.select(workFilter,'issues')
     assert.ok(view.find({type:'Tab',label:'Issues 47'}))
     for(let i=0;i<8;i++) await view.press({text:'Next items'})
@@ -665,7 +665,7 @@ test('periodic reads keep the selected tab, page and expanded issue until new ac
     const target={projectId:'one',fullName:activity.repository,nodeId:'sample'}
     await view.post('dashboard.changed',{...fresh,revision:4,presence:{enabled:false,target,status:'waiting',rows:[
       {id:'peer',name:'Review desktop',at:now,assigned:1}]}})
-    assert.ok(view.find({type:'Row',text:'Review desktop Connected'}))
+    assert.ok(view.find({type:'Box',text:'Connected Review desktop'}))
     assert.equal(view.valueOf(tabs),'issues')
     assert.ok(view.find(detail))
     assert.deepEqual(view.errors,[])
@@ -877,7 +877,7 @@ test('live scans keep expanded PR details while progress, ownership and expirati
     await view.post('dashboard.inventoryChanged',inventory)
     assert.ok(view.find({text:'ETA unavailable'}))
     assert.ok(view.find({type:'Text',text:/Ren · codex/}))
-    assert.ok(view.find({type:'Row',text:'Studio desktop Connected'}))
+    assert.ok(view.find({type:'Box',text:'Connected Studio desktop'}))
     assert.ok(view.find({text:'Checks failed'}))
     assert.ok(view.find(evidence))
 
@@ -1019,7 +1019,7 @@ test('assignment milestones alone cannot establish whole-issue progress in eithe
   function checkAssignmentHeader() {
     assert.ok(view.find({type:'Row',text:/Rebuild search index.*Implementing/}))
     assert.ok(view.find({type:'Text',text:'Studio Desktop'}))
-    assert.equal(view.find({type:'Row',text:'Mira Connected'}),null)
+    assert.equal(view.find({type:'Box',text:'Connected Mira'}),null)
   }
   checkAssignmentHeader()
   assert.equal(view.findAll(bar).length,0)
@@ -1492,8 +1492,8 @@ test('project stations require a fresh named report, ignore the local duplicate,
     'operator.accept':()=>true,'operator.selection':commands.select, 'operator.confirm':input=>{confirmations.push(input);return data}
   }})})
   await chooseProject(view,'Example')
-  assert.ok(view.find({type:'Row',text:'Local studio Connected'}))
-  assert.ok(view.find({type:'Row',text:'Studio Peer Connected'}))
+  assert.ok(view.find({type:'Box',text:'Connected Local studio'}))
+  assert.ok(view.find({type:'Box',text:'Connected Studio Peer'}))
   assert.equal(view.findAll({type:'Badge',text:'Connected'}).length,2)
   assert.equal(view.find({type:'Text',text:/This workstation|Obsolete local display|Stale host|Future host|anonymous/}),null)
   assert.deepEqual(confirmations,[])
@@ -1587,8 +1587,10 @@ test('manual refresh waits for the last All field after another read fails, then
   try {
     const refresh=view.press({label:'Refresh'})
     await started
-    await new Promise(resolve=>setTimeout(resolve,0))
-    assert.ok(view.find({type:'Spinner',label:'Refreshing'}))
+    const spinner={type:'Spinner' as const,label:'Refreshing'}
+    for (let attempt=0;attempt<50 && !view.find(spinner);attempt++)
+      await new Promise(resolve=>setTimeout(resolve,10))
+    assert.ok(view.find(spinner))
     assert.equal(view.find({label:'Refresh'}),null)
     finish()
     await refresh
@@ -1637,7 +1639,7 @@ test('All and selected views show active native work once with no completed sess
   const dashboardTask={id:'1',issue:'#1',title:'Review update',state:'REVIEWING',stage:'review' as const,
     workspace:'linked',validation:'Checks complete',pr:'https://github.com/team/repo/pull/3',activity:[],retries:0,actions:[],dependencies:[]}
   const session={projectId:'one',workspaceId:'other',workspaceName:'feature',branch:'feat/docs',provider:'codex',state:'working' as const,
-    local:true,terminalId:'terminal',title:'Edit documentation'}
+    local:true,terminalId:'terminal',title:'Edit documentation',dispatchedTask:true as const}
   const view=await mount(panel,{host:mockHost({requests:{
     'dashboard.inventory':()=>({...inventory,projects:[local,{...local,id:'two',name:'Second project'}],localStation:{name:'Main desktop',at:Date.now()},
       nativeSessions:[session,{...session,projectId:'two',workspaceId:'other-workspace',branch:'feat/another-project'},
@@ -1650,7 +1652,7 @@ test('All and selected views show active native work once with no completed sess
   }})})
   function verifyActiveWork() {
     assert.ok(view.find({type:'Heading',text:'Branch progress'}))
-    assert.ok(view.find({type:'Row',text:'Main desktop Connected'}))
+    assert.ok(view.find({type:'Box',text:'Connected Main desktop'}))
     assert.equal(view.find({text:'This workstation'}),null)
     assert.equal(view.findAll({type:'Text',text:'feat/docs'}).length,1)
     assert.equal(view.findAll({type:'Text',text:'feat/guide'}).length,1)

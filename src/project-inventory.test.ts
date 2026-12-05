@@ -166,7 +166,7 @@ test('native session rows expose only display metadata and deduplicate workspace
     return {agents:[agent, agent]}
   }))
   assert.deepEqual(inventory.nativeSessions, [{workspaceId:'w0', workspaceName:'Feature', projectId:'p0',
-    branch:'team/issue-16', title:'Build v2 [redacted]', local:true, provider:'codex', state:'working', terminalId:'t'}])
+    branch:'team/issue-16', title:'Build v2 [redacted]', dispatchedTask:true, local:true, provider:'codex', state:'working', terminalId:'t'}])
   assert.equal(inventory.nativeSessionsPartial,false)
   assert.equal(inventory.projects[0].working,1)
   assert.equal(inventory.projects[0].workspaces,1)

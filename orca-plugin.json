@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "autopilot",
   "name": "Autopilot for Orca",
-  "version": "0.1.23",
+  "version": "0.1.24",
   "description": "Track agent progress, coordinate GitHub work and automatically clean up eligible merged branches.",
   "engines": {
     "orca": ">=1.4.287"

@@ -64,7 +64,7 @@ export interface DashboardTask {
 }
 
 export type TurnForecast = {percentRemaining:number; finishAt:number; observedAt:number; samples:number}
-export type StationBranch = {branch:string; provider:string; forecast?:TurnForecast; issue?:number; state?:'waiting'|'blocked';
+export type StationBranch = {branch:string; provider:string; dispatchedTask?:true; forecast?:TurnForecast; issue?:number; state?:'waiting'|'blocked';
   unavailable?:'insufficient-history'|'insufficient-tail'}
 export type Station = { id: string; at: number; assigned: number; workingAgents?:number; name?: string; branches?: StationBranch[]; branchesPartial?: true }
 export type SourceStatus = 'current' | 'partial' | 'unavailable'
@@ -90,6 +90,7 @@ export type NativeSession = {
   projectId: string
   workspaceId: string
   workspaceName: string
+  dispatchedTask?:true
   linkedIssue?: {repository:string;number:number}
   branch?: string
   title: string | null
