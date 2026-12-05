@@ -170,8 +170,7 @@ export function pullGoalModel(repository:string, defaultBranch:string, rawOpenPr
   observedAt:number, eligible:boolean, openPeers:unknown[]=[], older:readonly GoalTimeline[]=[], milestones?:{policy:GatePolicy;live:boolean;stageOnly?:boolean},olderMerges:readonly MergeTime[]=[]):GoalModel {
   const model:GoalModel={}
   if (eligible!==true || !/^[\w.-]+\/[\w.-]+$/.test(repository) || !defaultBranch ||
-      !Number.isSafeInteger(observedAt) || !Array.isArray(rawMergedNodes) || rawMergedNodes.length>goalHistoryLimit ||
-      openPeers.length>30) return model
+      !Number.isSafeInteger(observedAt) || !Array.isArray(rawMergedNodes) || rawMergedNodes.length>goalHistoryLimit) return model
   const repo=repository.toLowerCase(), current=linked(rawOpenPr,repo,defaultBranch)
   if (!current || !openGoal(current)) return {goalForecastReason:'unverified'}
   const {pr,started,opened}=current, updated=sourceTime(pr.updatedAt)

@@ -415,7 +415,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     },()=>minute)
     const archive:NonNullable<PrePrRead['archive']>={}
     const cacheActivity=observationSlot<RepositoryActivity>(value=>value.partial || value.prePrPredictions?.length || value.pulls.some(p=>!p.merged) ? minute : 5*minute)
-    async function readActivity(branches:GoalBranch[]) {
+    async function readActivity(branches:GoalBranch[],branchNames:string[]) {
       if (!adapters.repositoryActivity) throw new Error('Repository activity is unavailable.')
       const key='branch.predictions.v1.'+createHash('sha256').update(JSON.stringify([identity.nodeId,identity.account])).digest('hex')
       const read=adapters.repositoryActivity
@@ -426,7 +426,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         let issued
         try { issued=readIssued(await orca.storage.get(key+'.pr')) }
         catch { return {...await read(repo),prePrTrackingUnavailable:true as const} }
-        return read(repo,{branches,records,archive,repositoryId:identity.nodeId,viewerId:identity.account,
+        return read(repo,{branches,branchNames,records,archive,repositoryId:identity.nodeId,viewerId:identity.account,
           journal:{records:issued,save:async rows=>{await orca.storage.set(key+'.pr',rows)}},
           save:async rows=>{await orca.storage.set(key,rows)}})
       }
@@ -462,15 +462,18 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
           version.stations && version.stations!=='absent' ? readStations().then(value=>value.rows).catch(()=>[]) : []
         ])
         const candidates=new Map<string,Set<number>>()
+        const names=new Set<string>()
         function add(branch:string|undefined, issue:number|undefined) {
-          if (!branch || branch.length>255 || !issue || !Number.isSafeInteger(issue) || issue<1) return
+          if (!branch || branch.length>255) return
+          names.add(branch)
+          if (!issue || !Number.isSafeInteger(issue) || issue<1) return
           const issues=candidates.get(branch) ?? new Set<number>()
           issues.add(issue)
           candidates.set(branch,issues)
         }
         for (const s of inventory?.nativeSessions ?? []) {
-          if (projectIds.includes(s.projectId) && s.local && s.state==='working' && s.linkedIssue?.repository.toLowerCase()===repo)
-            add(s.branch,s.linkedIssue.number)
+          if (projectIds.includes(s.projectId) && s.local && s.state==='working' && (!s.linkedIssue || s.linkedIssue.repository.toLowerCase()===repo))
+            add(s.branch,s.linkedIssue?.number)
         }
         const now=Date.now()
         for (const peer of peers) if (peer.name && peer.at<=now && now-peer.at<branchFreshFor)
@@ -480,7 +483,8 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
           const issues=candidates.get(branch)!
           if (issues.size===1 && branches.length<pendingLimit) branches.push({issue:[...issues][0],branch})
         }
-        return cacheActivity(JSON.stringify([updated,activityVersion,branches]),fresh,()=>budget.run(()=>readActivity(branches)))
+        const branchNames=[...names].sort()
+        return cacheActivity(JSON.stringify([updated,activityVersion,branches,branchNames]),fresh,()=>budget.run(()=>readActivity(branches,branchNames)))
       }}
     }}
   }

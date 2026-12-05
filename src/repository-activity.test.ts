@@ -103,6 +103,50 @@ function linkedPullFixture() {
   return {now,at,sample,one,current,run,history,skipped}
 }
 
+test('recovers an off-page worktree and includes unresolved peers beyond the rich activity feed',async()=>{
+  const {current,at,sample,history,one}=linkedPullFixture()
+  const target={...current,createdAt:at(25)}
+  const headOnly={...current,goalIssue:{nodes:[],totalCount:0},closingIssuesReferences:page([])}
+  const first=Array.from({length:30},(_,i)=>({...headOnly,number:200+i,headRefName:'other-'+i}))
+  const samplePeer=sample(18,false)
+  const unresolved={...headOnly,...samplePeer,headRefName:'older-work',createdAt:at(120),
+    goalIssue:one({...samplePeer.goalIssue.nodes[0] as object,createdAt:at(200)})}
+  const tracking={branches:[],branchNames:['feature'],records:[],repositoryId:'R',viewerId:'V',save:async()=>{}}
+  let mode='fork',continued=0,details=0
+  const read=()=>readRepositoryActivity('team/repo',async args=>{
+    const query=args[5]
+    const shared={id:'R',nameWithOwner:'team/repo'}
+    const collision={...headOnly,number:61,headRefName:'feature',baseRefName:'release',
+      isCrossRepository:mode!=='ambiguous',headRepository:{nameWithOwner:mode==='ambiguous' ? 'team/repo' : 'fork/repo'}}
+    let fields
+    if (query.includes('query OpenForecastPeers')) {
+      continued++
+      assert.ok(args.includes('after=cursor30'))
+      fields={...shared,open:{...page([mode==='duplicate' ? first[0] : target,unresolved,collision]),totalCount:33}}
+    } else if (query.includes('query OpenBranchDetails')) {
+      details++
+      fields={...shared,p12:{...target,headRefOid:mode==='moved' ? 'b'.repeat(40) : head},p61:collision}
+    } else fields={...repo,...shared,open:{totalCount:33,nodes:first,pageInfo:{hasNextPage:true,endCursor:'cursor30'}},
+      goalHistory:{nodes:history}}
+    return JSON.stringify({data:{viewer:{id:'V'},repository:fields}})
+  },tracking)
+  const result=await read(),observed=result.pulls.find(p=>p.number===12)
+  assert.equal(result.openPullTotal,33)
+  assert.equal(result.queueCoverage,'partial')
+  assert.equal(observed?.branchIssue,112)
+  assert.equal(observed?.goalForecastRange?.cohort,'checkpoint')
+  assert.equal(observed?.goalForecastRange?.censored,1)
+  assert.equal(observed?.pathsPartial,true)
+  assert.equal(continued,1)
+  assert.equal(details,1)
+  mode='ambiguous'
+  assert.equal((await read()).pulls.find(p=>p.number===12)?.branchIssue,undefined)
+  mode='moved'
+  assert.equal((await read()).pulls.some(p=>p.number===12),false)
+  mode='duplicate'
+  assert.equal((await read()).pulls.some(p=>p.number===12),false)
+})
+
 test('reads current-head milestones for a blocked review and rejects mismatched supplemental heads',async()=>{
   const {current,at}=linkedPullFixture()
   let sideHead=head

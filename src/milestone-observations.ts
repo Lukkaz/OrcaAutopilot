@@ -24,12 +24,12 @@ export type MilestoneCache=Map<number,{at:number;detail:Detail}>
 type Repository={id:string;nameWithOwner:string;defaultBranchRef?:{name:string};open?:{nodes?:Pull[];pageInfo?:{hasNextPage:boolean}};goalHistory?:{nodes?:Pull[]};milestoneBase?:unknown}
 type Reply={data:{viewer?:{id:string};repository:Repository};errors?:{path?:unknown[]}[]}
 
-export async function enrichMilestones(reply:Reply,fetch:(document:string)=>Promise<Reply>,cache:MilestoneCache) {
+export async function enrichMilestones(reply:Reply,fetch:(document:string)=>Promise<Reply>,cache:MilestoneCache,extra?:Record<string,unknown>[]) {
   const repo=reply.data.repository, base=repo.defaultBranchRef?.name, now=Date.now()
-  if (!base || repo.open?.pageInfo?.hasNextPage!==false || !Array.isArray(repo.open.nodes) || !repo.id ||
+  if (!base || (!extra && repo.open?.pageInfo?.hasNextPage!==false) || !Array.isArray(repo.open?.nodes) || !repo.id ||
       typeof repo.nameWithOwner!=='string' || !reply.data.viewer?.id) return
   const repository=repo.nameWithOwner.toLowerCase()
-  const open=repo.open.nodes.filter(p=>p?.commits?.totalCount && isOpenGoal(p,repository,base))
+  const open=[...repo.open.nodes,...(extra ?? []) as Pull[]].filter(p=>p?.commits?.totalCount && isOpenGoal(p,repository,base))
   if (!open.length) return
   const history=(Array.isArray(repo.goalHistory?.nodes) ? repo.goalHistory.nodes.slice(0,goalHistoryLimit) : [])
     .filter(p=>completedGoal(p,repository,base,now)).slice(0,36)

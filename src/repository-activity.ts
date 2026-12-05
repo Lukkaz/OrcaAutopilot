@@ -1,4 +1,5 @@
 import {checkpointAge,checkpointHistoryPages,checkpointFields,checkpointReviews,mergeTime,type CheckpointHistory} from './checkpoint-eta.ts'
+import {readOpenInventory,type OpenInventory} from './open-pr-inventory.ts'
 import {gatePolicy,type Steps} from './pr-milestones.ts'
 import {enrichMilestones} from './milestone-observations.ts'
 import {gateState,observedStepForecast,forecastStage,preferRepositoryMedian,recordForecasts,type Accuracy} from './pr-forecast-journal.ts'
@@ -110,7 +111,19 @@ const mergedPageQuery = `query ProjectMergedPage($owner:String!, $name:String!, 
   }
 }
 ${pullFragment}`
-const repositoryQuery = (fields:string) => `query RepositoryActivity($owner:String!, $name:String!) {
+const openFragments=`fragment openActivityPull on PullRequest {
+        ...activityPull
+        ${pullGoalFields}
+        ${checkpointReviews}
+        createdAt headRefName headRepository { nameWithOwner }
+        mergeable mergeStateStatus
+        latestReviews(first:${reviewLimit}) { nodes { ...submittedReview } pageInfo { hasNextPage } }
+        latestOpinionatedReviews(first:${reviewLimit}) { nodes { ...submittedReview } pageInfo { hasNextPage } }
+        files(first:${fileLimit}) { nodes { path } pageInfo { hasNextPage } }
+}
+fragment submittedReview on PullRequestReview { author { __typename login } state commit { oid } }
+${pullFragment}`
+const repositoryQuery = (fields:string,compact=false) => `query RepositoryActivity($owner:String!, $name:String!) {
   viewer { id } repository(owner:$owner, name:$name) {
     ${fields}
     id nameWithOwner defaultBranchRef { name }
@@ -123,31 +136,21 @@ const repositoryQuery = (fields:string) => `query RepositoryActivity($owner:Stri
         assignees(first:${detailLimit}) { nodes { login } pageInfo { hasNextPage } }
       } pageInfo { hasNextPage }
     }
-    closedPulls:pullRequests(first:${closedLimit}, states:[CLOSED], orderBy:{field:UPDATED_AT,direction:DESC}) {
+    closedPulls:pullRequests(first:${compact ? 4 : closedLimit}, states:[CLOSED], orderBy:{field:UPDATED_AT,direction:DESC}) {
       nodes { ...activityPull } pageInfo { hasNextPage }
     }
-    open:pullRequests(first:${openLimit}, states:[OPEN], orderBy:{field:UPDATED_AT,direction:DESC}) {
-      totalCount nodes {
-        ...activityPull
-        ${pullGoalFields}
-        ${checkpointReviews}
-        createdAt headRefName headRepository { nameWithOwner }
-        mergeable mergeStateStatus
-        latestReviews(first:${reviewLimit}) { nodes { ...submittedReview } pageInfo { hasNextPage } }
-        latestOpinionatedReviews(first:${reviewLimit}) { nodes { ...submittedReview } pageInfo { hasNextPage } }
-        files(first:${fileLimit}) { nodes { path } pageInfo { hasNextPage } }
-      } pageInfo { hasNextPage }
+    open:pullRequests(first:${compact ? 6 : openLimit}, states:[OPEN], orderBy:{field:UPDATED_AT,direction:DESC}) {
+      totalCount nodes { ...openActivityPull } pageInfo { hasNextPage endCursor }
     }
-    merged:pullRequests(first:${mergedLimit}, states:[MERGED], orderBy:{field:UPDATED_AT,direction:DESC}) {
+    merged:pullRequests(first:${compact ? 6 : mergedLimit}, states:[MERGED], orderBy:{field:UPDATED_AT,direction:DESC}) {
       totalCount edges { cursor } nodes { ...activityPull } pageInfo { hasNextPage }
     }
     goalHistory:pullRequests(first:${goalHistoryLimit}, states:[MERGED], orderBy:{field:UPDATED_AT,direction:DESC}) {
-      pageInfo { hasNextPage endCursor } nodes { number baseRefName mergedAt ${pullGoalFields} ${checkpointFields} ${headChecks} }
+      pageInfo { hasNextPage endCursor } nodes { number baseRefName mergedAt ${pullGoalFields} ${checkpointFields} ${compact ? '' : headChecks} }
     }
   }
 }
-fragment submittedReview on PullRequestReview { author { __typename login } state commit { oid } }
-${pullFragment}`
+${openFragments}`
 
 type Node = Record<string, unknown>
 function record(value: unknown): Node {
@@ -277,8 +280,13 @@ export async function readRepositoryActivity(repository: string, gh: GhRunner = 
     if (!positive(n)) throw new Error('Invalid forecast PR.')
     return 'forecastPull'+n+':pullRequest(number:'+n+'){number baseRefName mergedAt '+pullGoalFields+'}'
   })
-  const document=repositoryQuery([tracking ? forecastFields(tracking) : '',...lookups].join(' '))
-  const reply=await queryRepository(repository,document,gh)
+  const fields=[tracking ? forecastFields(tracking) : '',...lookups].join(' ')
+  let reply
+  try { reply=await queryRepository(repository,repositoryQuery(fields),gh) }
+  catch (error) {
+    if (!(error instanceof Error) || !/timeout|connectivity|exceeds read limit|HTTP 50[234]|resource limit/i.test(error.message)) throw error
+    reply=await queryRepository(repository,repositoryQuery(fields,true),gh)
+  }
   // A deleted tracked issue can have a NOT_FOUND error. Its alias is independent
   // of the issue and PR feeds that were successfully returned in the same read.
   const forecastErrors=new Set<string>()
@@ -288,11 +296,15 @@ export async function readRepositoryActivity(repository: string, gh: GhRunner = 
     forecastErrors.add(field)
     return false
   }) : undefined
+  let inventory:OpenInventory|undefined
   if (!tracking || reply.data.repository.id===tracking.repositoryId && reply.data.viewer?.id===tracking.viewerId) {
+    const names=new Set([...(tracking?.branchNames ?? []),...(tracking?.branches ?? []).map(b=>b.branch),
+      ...(tracking?.records ?? []).filter(r=>!r.closedAt).map(r=>r.branch)])
+    inventory=await readOpenInventory(reply,names,openFragments,(doc,after)=>queryRepository(repository,doc,gh,after))
     const cache=tracking?.archive ? tracking.archive.milestones ??= new Map() : new Map()
-    await enrichMilestones(reply,doc=>queryRepository(repository,doc,gh),cache)
+    await enrichMilestones(reply,doc=>queryRepository(repository,doc,gh),cache,inventory?.details)
   }
-  let activity=projectActivity(repository,{...reply,errors})
+  let activity=projectActivity(repository,{...reply,errors},undefined,[],undefined,inventory)
   if (!tracking) {
     for (const pr of activity.pulls) delete pr.repositoryMedian
     return activity
@@ -335,7 +347,7 @@ export async function readRepositoryActivity(repository: string, gh: GhRunner = 
       archive.cursor=archiveKey
       archive.at=activity.observedAt
     }
-    if (archive.rows?.length || archive.checkpoint?.rows.length) activity=projectActivity(repository,{...reply,errors},undefined,archive.rows,archive.checkpoint)
+    if (archive.rows?.length || archive.checkpoint?.rows.length) activity=projectActivity(repository,{...reply,errors},undefined,archive.rows,archive.checkpoint,inventory)
   }
   const observations=new Map()
   for (const {issue} of [...tracking.branches,...tracking.records]) {
@@ -429,7 +441,7 @@ export async function readRepositoryMergedPage(input:IssuePageRequest, gh:GhRunn
   return {repository,pulls,mergedPage}
 }
 
-function projectActivity(repository:string, reply:Awaited<ReturnType<typeof queryRepository>>, window?:'issues'|'merged',older:GoalTimeline[]=[],checkpoint?:CheckpointHistory):RepositoryActivity {
+function projectActivity(repository:string, reply:Awaited<ReturnType<typeof queryRepository>>, window?:'issues'|'merged',older:GoalTimeline[]=[],checkpoint?:CheckpointHistory,inventory?:OpenInventory):RepositoryActivity {
   const repo=reply.data.repository
   const errors:{path?:unknown}[]=Array.isArray(reply.errors) ? reply.errors : []
   const queueError=(error:{path?:unknown})=>Array.isArray(error?.path) &&
@@ -687,7 +699,7 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
   }
   const paths = new Map<number, Set<string>>()
   const incompleteBases = new Set<string>()
-  collect(result.pulls, repo.open, openLimit, 32 * 1024, node => {
+  function openRow(node:Node) {
     const row = pull(node, false)
     if (!row) return
     const files = record(node.files)
@@ -704,12 +716,13 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
     }
     paths.set(row.number, names)
     return row
-  })
+  }
+  collect(result.pulls, repo.open, openLimit, 32 * 1024, openRow)
   const openTotal=exactPullCount('open')
   if (openTotal!==undefined) result.openPullTotal=openTotal
   const open = record(repo.open)
   const openPartial = record(open.pageInfo).hasNextPage !== false || !Array.isArray(open.nodes) ||
-    open.nodes.length !== result.pulls.length
+    open.nodes.length !== result.pulls.length || openTotal!==undefined && openTotal!==open.nodes.length
   const rawOpen = Array.isArray(open.nodes) ? open.nodes.slice(0,openLimit).map(record) : []
   const completeLinks=rawOpen.every(row=>completePage(row.closingIssuesReferences,detailLimit) &&
     (record(row.closingIssuesReferences).nodes as Node[]).every(link=>positive(record(link).number) && typeof record(record(link).repository).nameWithOwner==='string'))
@@ -722,12 +735,18 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
   // Certify the branch binding here, before the overview truncates its PR window.
   // A fork may use the same branch name. Two PRs can also share one head across different bases.
   const heads = new Map<string,Node[]>()
-  let completeHeads = !responsePartial && !openPartial
-  for (const pr of rawOpen) {
+  const allOpen=inventory?.peers ?? rawOpen
+  const recovered=(inventory?.details ?? []).flatMap(node=>openRow(node) ?? [])
+  // Reserve tracked off-page rows before the overview spends its branch-evidence budget.
+  result.pulls.unshift(...recovered)
+  const byNumber=new Map(result.pulls.map(pr=>[pr.number,pr]))
+  let completeHeads = !responsePartial && (!openPartial || !!inventory)
+  for (const pr of allOpen) {
+    if (pr.isCrossRepository===true && !record(pr.headRepository).nameWithOwner) continue
     const source = record(pr.headRepository).nameWithOwner
     if (typeof source !== 'string' || !branch(pr.headRefName)) { completeHeads=false; continue }
     if (source.toLowerCase() !== repository) {
-      const fork=result.pulls.find(row=>row.number===pr.number)
+      const fork=byNumber.get(pr.number as number)
       if (fork && /^[\w.-]+\/[\w.-]+$/.test(source)) {fork.headRepository=source.toLowerCase(); fork.headRefName=pr.headRefName}
       continue
     }
@@ -738,7 +757,7 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
   const mergedHistory=record(repo.goalHistory).nodes
   for (const [name,matches] of heads) {
     for (const raw of matches) {
-      const pr=result.pulls.find(p=>p.number===raw.number)
+      const pr=byNumber.get(raw.number as number)
       if (!pr) continue
       pr.headRepository=repository
       pr.headRefName=name
@@ -746,7 +765,7 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
       if (completeHeads && matches.length===1 && completePage(references,detailLimit) && (references.nodes as Node[]).length===0) {
         pr.goalLinkMissing=true
         if (!pr.baseStatus && pr.review!=='CHANGES_REQUESTED' && verifiedGoalChecks.has(raw) && Array.isArray(mergedHistory)) {
-          const estimate=estimatePullMerge(raw,mergedHistory,rawOpen,repository,result.observedAt)
+          const estimate=estimatePullMerge(raw,mergedHistory,allOpen,repository,result.observedAt)
           if (estimate) pr.prMergeForecast=estimate
         }
       }
@@ -774,10 +793,10 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
       const goalNodes=record(raw.goalIssue).nodes
       if (Array.isArray(mergedHistory) && (eligible || stageOnly) && Array.isArray(goalNodes) &&
           goalNodes.length===1 && record(goalNodes[0]).number===pr.branchIssue) {
-        const first=pullGoalModel(repository,pr.base,raw,mergedHistory,result.observedAt,true,rawOpen,[],milestones)
+        const first=pullGoalModel(repository,pr.base,raw,mergedHistory,result.observedAt,true,allOpen,[],milestones)
         const extra=eligible && pr.createdAt && checkpointAge(result.observedAt-pr.createdAt) ? checkpoint : undefined
         const expand=extra || older.length && (first.goalForecastReason==='history' || first.goalForecastReason==='uncertain')
-        Object.assign(pr,expand ? pullGoalModel(repository,pr.base,raw,mergedHistory,result.observedAt,true,rawOpen,
+        Object.assign(pr,expand ? pullGoalModel(repository,pr.base,raw,mergedHistory,result.observedAt,true,allOpen,
           extra?.rows ?? older,milestones,extra?.merges) : first)
       }
     }
