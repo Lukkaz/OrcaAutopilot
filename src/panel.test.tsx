@@ -1166,6 +1166,53 @@ test('shared server projects can be selected and searched by server without chan
   await view.unmount()
 })
 
+test('an unavailable paired selection keeps its server identity and refreshes only inventory until recovery', async () => {
+  let remote={...local,id:'paired:north:orchard',name:'Orchard',local:false,sharedServer:'Studio'}
+  const directory=(online:boolean)=>({projects:online ? [local,remote] : [local],partial:!online,directoryPartial:!online})
+  const running:DashboardSnapshot={...fresh,status:'Running',controls:['emergencyStop']}
+  let online=true
+  const reads:string[]=[]
+  const actions:DashboardAction[]=[]
+  const view=await mount(panel,{host:mockHost({requests:{
+    'dashboard.inventory':()=>{reads.push('inventory');return directory(online)},
+    'dashboard.overview':()=>{reads.push('overview');return {projects:[],partial:false,observedAt:1}},
+    'dashboard.repositoryActivity':()=>{reads.push('activity');return ordinary()},
+    'dashboard.get':()=>{reads.push('get');return running},
+    'dashboard.action':action=>{actions.push(action);return running}
+  }})})
+  try {
+    await chooseProject(view,'Orchard (Studio)')
+    reads.length=0
+    online=false
+    await view.post('dashboard.inventoryWake',null)
+    await view.press({label:'Refresh'})
+    assert.deepEqual(reads,['inventory','inventory'])
+    assert.equal(view.valueOf(projectSelect),'project:'+remote.id)
+    const options=view.find(projectSelect)?.props.options as {value:string;label:string}[]
+    assert.equal(options.find(o=>o.value==='project:'+remote.id)?.label,'Orchard (Studio)')
+    assert.ok(view.find({text:'Orchard is unavailable on Studio.'}))
+    assert.equal(view.find(activityButton),null)
+    assert.equal(view.find({text:'Branch progress'}),null)
+    assert.equal(view.find(workFilter),null)
+    assert.deepEqual(actions,[])
+    await view.press({text:'Emergency stop · Example'})
+    assert.deepEqual(actions,[{type:'emergencyStop',projectId:local.id}])
+    online=true
+    remote={...remote,name:'Orchard Tools'}
+    await view.press({label:'Refresh'})
+    assert.equal(view.valueOf(projectSelect),'project:'+remote.id)
+    assert.ok(view.find({text:'Orchard Tools is shared by Studio.'}))
+    online=false
+    await view.post('dashboard.inventoryChanged',directory(false))
+    assert.ok(view.find({text:'Orchard Tools is unavailable on Studio.'}))
+    assert.deepEqual(reads,['inventory','inventory','inventory'])
+    await chooseProject(view,'Example')
+    assert.ok(view.find(activityButton))
+    assert.ok(reads.includes('activity'))
+    assert.deepEqual(view.errors,[])
+  } finally {await view.unmount()}
+})
+
 test('the first interaction is a native dropdown; browsing and optional search preserve the active coordinator', async () => {
   const projects = [
     {...local,id:'ten',name:'Project 10'}, {...local,id:'z',name:'Alpha',local:false},

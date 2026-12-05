@@ -122,7 +122,8 @@ const inventoryStore=observations<ProjectInventory>()
 const inventory=inventoryStore.value
 const inventoryError = atom('')
 const inventoryLoading = atom(false)
-const selectedProject = atom<string | null>(null)
+const projectSelection = atom<{id:string; shared?:Project} | null>(null)
+const selectedProject = derived(()=>read(projectSelection)?.id ?? null)
 const projectMenu = atom<{query:string; page:number} | null>(null)
 const overviewStore=observations<Overview>()
 const overview=overviewStore.value
@@ -167,7 +168,7 @@ function overviewContent(report:Overview) {
 }
 async function refreshOverview(fresh=false) {
   const selected=read(selectedProject)
-  if (selected && read(inventory)?.projects.some(p=>p.id===selected && p.sharedServer)) return
+  if (read(projectSelection)?.shared) return
   if (!panelVisible() || readingOverview && overviewScope===selected && !fresh) return
   const version=++overviewVersion
   overviewScope=selected
@@ -273,6 +274,13 @@ function inventoryUpdate(value: ProjectInventory) {
   const selected=read(selectedProject)
   const previous=read(inventory)
   const before=previous?.projects.find(p=>p.id===selected)
+  const after=value.projects.find(p=>p.id===selected)
+  // Retain the shared registration through a missing or partial inventory. A new
+  // observation can update its name or server without changing the selection.
+  if (after) {
+    const shared=after.sharedServer ? after : undefined
+    if (!samePayload(read(projectSelection)?.shared,shared)) set(projectSelection,{id:after.id,shared})
+  }
   const now=Date.now()
   const stationVisible=(sample:ProjectInventory|null,at:number)=>!!sample?.localStation &&
     sample.localStation.at<=at && at-sample.localStation.at<30*60_000
@@ -283,7 +291,6 @@ function inventoryUpdate(value: ProjectInventory) {
     stationVisible(previous,lastInventoryAt)!==stationVisible(value,now))
   lastInventoryAt=now
   if (read(inventoryError)) set(inventoryError,'')
-  const after=value.projects.find(p=>p.id===selected)
   const followup=observationsStarted && selected && eligibleRepository(before)!==eligibleRepository(after)
     ? refreshRepository(selected) : undefined
   syncFocusedProject?.()
@@ -321,7 +328,7 @@ function refreshManually() {
   const projectId=read(selectedProject)
   const active=read(manualRefresh)
   if (active?.projectId===projectId) return active.done
-  const shared=read(inventory)?.projects.some(p=>p.id===projectId && p.sharedServer)
+  const shared=read(projectSelection)?.shared
   const reads=[refreshInventory(false,true)]
   if (!shared) reads.push(refreshOverview(true),refreshRepository(projectId,false,true),request(undefined,undefined,true))
   const done=Promise.allSettled(reads).then(()=>{
@@ -677,7 +684,7 @@ export function setup(ctx: PanelContext) {
   snapshotStore.replace(null)
   set(busy,false)
   set(stopping,false)
-  set(selectedProject,null)
+  set(projectSelection,null)
   pendingProfile=null
   repositoryVersion++
   repositoryStore.replace(null)
@@ -1247,7 +1254,8 @@ function displayProject(id:string|null,refresh=true) {
   set(manualRefresh,null)
   pendingProfile=null
   set(projectMenu,null)
-  set(selectedProject,id)
+  const project=read(inventory)?.projects.find(p=>p.id===id)
+  set(projectSelection,id ? {id,shared:project?.sharedServer ? project : undefined} : null)
   resetOperatorSelection()
   reconcileOperatorSelection()
   set(expandedTask,null)
@@ -1506,10 +1514,10 @@ function projectOptions(projects: Project[]) {
   })]
 }
 
-function projectPicker(projects: Project[], selected: string | null) {
-  const options = projectOptions(projects)
+function projectPicker(projects: Project[], selected: string | null, unavailableShared?:Project) {
   const current = selected ? 'project:'+selected : 'all'
   const menu = read(projectMenu)
+  const options = projectOptions(!menu && unavailableShared ? [...projects,unavailableShared] : projects)
   const choose = (value:string) => {
     if (value === 'all') return selectProject(null)
     const project = read(inventory)?.projects.find(item=>'project:'+item.id===value)
@@ -1572,6 +1580,7 @@ export default function Panel() {
   const all = read(inventory)
   const selected = read(selectedProject)
   const project = all?.projects.find(item=>item.id===selected)
+  const sharedProject = read(projectSelection)?.shared
   const data = project && current?.repositoryId === project.id && project.local && !project.hidden && project.kind === 'git' ? current : null
   const stopPending = read(stopping)
   const opened=read(openIntent)
@@ -1614,16 +1623,18 @@ export default function Panel() {
       </Row>
       {stopProject && <Button disabled={stopPending} onPress={()=>request({type:'emergencyStop',projectId:stopProject})}>{stopLabel}</Button>}
       {failure && <Card title="Request failed"><Text>{failure}</Text></Card>}
-      {projectPicker(all?.projects ?? [],selected)}
+      {projectPicker(all?.projects ?? [],selected,project ? undefined : sharedProject)}
       {all?.directoryPartial && <Text size="xs" muted>Some projects could not be listed.</Text>}
       {all && !all.directoryPartial && !all.projects.length && <Text muted>No Orca projects found.</Text>}
     </Stack>
     {read(inventoryError) && <Card title="Inventory unavailable"><Text>{read(inventoryError)}</Text></Card>}
     {selected && !all && read(inventoryLoading) && <Spinner label="Loading project inventory"/>}
-    {selected && !project && all && <Text muted>The current inventory does not include this project.</Text>}
-    {project?.sharedServer ? <Card title={project.kind==='git' ? 'Shared Git repository' : 'Shared folder'}>
-      <Text>{project.name+' is shared by '+project.sharedServer+'.'}</Text>
-      <Text muted>Workspace and agent activity are unavailable in this view.</Text>
+    {selected && !project && !sharedProject && all && <Text muted>The current inventory does not include this project.</Text>}
+    {sharedProject ? <Card title={sharedProject.kind==='git' ? 'Shared Git repository' : 'Shared folder'}>
+      {project ? <>
+        <Text>{sharedProject.name+' is shared by '+sharedProject.sharedServer+'.'}</Text>
+        <Text muted>Workspace and agent activity are unavailable in this view.</Text>
+      </> : <Text muted>{sharedProject.name+' is unavailable on '+sharedProject.sharedServer+'.'}</Text>}
     </Card> : !data && (!tab || !project) && aggregateDashboard(all,current,selected,project)}
     {data && !tab && <Stack key={project!.id} gap="md">
       {metricStrip(tasks,work,measured || !data.onboarded,true,project!.id,all,roster ?? undefined,queueTasksComplete(data,shared,at))}
