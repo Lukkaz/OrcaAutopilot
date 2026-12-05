@@ -260,8 +260,7 @@ export function pullGoalModel(repository:string, defaultBranch:string, rawOpenPr
     const state=checkpointState(checkpointTrace(pr),observedAt)
     const forecast=checkpointEstimate({pull:current.prNumber,opened,started,reviewed:state.reviewed,draft:typeof pr.isDraft==='boolean' ? pr.isDraft : undefined,
       author:typeof author==='string' ? author.toLowerCase() : undefined},
-      goals,[...merges.values()],observedAt,candidate?.gateFactor,
-      broad.censored ? broad.eta-observedAt : undefined)
+      goals,[...merges.values()],observedAt,candidate?.gateFactor)
     if (forecast) return {...model,goalForecastRange:{...forecast,cohort:'checkpoint',issueStartedAt:started,censored:broad.censored}}
   }
   if (candidate?.range || checkedRange) return {...model,goalForecastRange:candidate?.range ?? checkedRange}

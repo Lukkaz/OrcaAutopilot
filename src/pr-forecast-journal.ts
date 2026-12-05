@@ -4,9 +4,11 @@ import type {Steps} from './pr-milestones.ts'
 import type {RepositoryActivity} from './repository-activity.ts'
 import type {GoalTimeline} from './pull-goal.ts'
 
+export const checkpointGeneration=3
+export type CheckpointGeneration=true|2|typeof checkpointGeneration
 export type IssuedForecast={
   pull:number;issue:number;opened:number;at:number;stage:'opening'|'20-minute'|'later'
-  checkpointModel?:true|2;gateState?:string;head?:string;remaining?:number
+  checkpointModel?:CheckpointGeneration;gateState?:string;head?:string;remaining?:number
   source?:'model'|'earlier'|'repository';modelEta?:number;simpleEta?:number;eta?:number;low?:number;high?:number;closed?:number
 }
 export type Accuracy={issued:number;observed:number;scored:number;inside:number;intervals:number;medianErrorMinutes?:number;medianWidthMinutes?:number}
@@ -16,7 +18,7 @@ export function readIssued(value:unknown):IssuedForecast[] {
   if (value==null) return []
   if (!Array.isArray(value) || value.length>256 || !value.every(r=>r && positive(r.pull) && positive(r.issue) &&
       positive(r.opened) && positive(r.at) && r.opened<=r.at && ['opening','20-minute','later'].includes(r.stage) &&
-      (r.checkpointModel===undefined || r.checkpointModel===true || r.checkpointModel===2) &&
+      (r.checkpointModel===undefined || r.checkpointModel===true || r.checkpointModel===2 || r.checkpointModel===checkpointGeneration) &&
       (r.gateState===undefined || typeof r.gateState==='string' && r.gateState.length<=512) &&
       (r.head===undefined || typeof r.head==='string' && /^[a-f0-9]{40}$/i.test(r.head)) &&
       (r.remaining===undefined || Number.isInteger(r.remaining) && r.remaining>=1 && r.remaining<=100) &&
@@ -28,7 +30,7 @@ export function readIssued(value:unknown):IssuedForecast[] {
 export function forecastStage(age:number):IssuedForecast['stage'] {
   return age<20*minute ? 'opening' : age<40*minute ? '20-minute' : 'later'
 }
-export function preferRepositoryMedian(records:readonly IssuedForecast[],stage:IssuedForecast['stage'],now:number,checkpointModel?:true|2) {
+export function preferRepositoryMedian(records:readonly IssuedForecast[],stage:IssuedForecast['stage'],now:number,checkpointModel?:CheckpointGeneration) {
   const first=new Map<number,IssuedForecast>()
   for (const r of records) {
     if (r.checkpointModel!==checkpointModel || r.stage!==stage || !r.closed || r.closed>now) continue

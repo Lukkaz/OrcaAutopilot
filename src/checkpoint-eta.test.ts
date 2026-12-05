@@ -55,7 +55,7 @@ test('merge timing transfers author-specific waits only from known surviving mer
   assert.ok(predict('quick')<predict('slow'))
   assert.equal(predict('quick',[...merges,{pull:903,author:'quick',opened:start-day,merged:at+minute}]),predict('quick'))
   assert.equal(preferRepositoryMedian(goals.map(g=>({stage:'20-minute',issue:g.issue,pull:g.pull,opened:1,
-    at:10,modelEta:80,simpleEta:50,closed:53,checkpointModel:true})), '20-minute',100,2),false)
+    at:10,modelEta:80,simpleEta:50,closed:53,checkpointModel:true})), '20-minute',100,3),false)
 })
 
 test('selecting a checkpoint forecast uses scores from the same algorithm generation',()=>{

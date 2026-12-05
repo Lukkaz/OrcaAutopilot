@@ -2,7 +2,7 @@ import {checkpointAge,checkpointHistoryPages,checkpointFields,checkpointReviews,
 import {readOpenInventory,type OpenInventory} from './open-pr-inventory.ts'
 import {gatePolicy,type Steps} from './pr-milestones.ts'
 import {enrichMilestones} from './milestone-observations.ts'
-import {gateState,observedStepForecast,forecastStage,preferRepositoryMedian,recordForecasts,type Accuracy} from './pr-forecast-journal.ts'
+import {checkpointGeneration,type CheckpointGeneration,gateState,observedStepForecast,forecastStage,preferRepositoryMedian,recordForecasts,type Accuracy} from './pr-forecast-journal.ts'
 import { completedGoal, type GoalTimeline, type ForecastReason, goalHistoryLimit, prePrIssueHistory, pullGoalFields, pullGoalModel, type GoalForecastRange, type GoalHistoryEvidence } from './pull-goal.ts'
 import { sourceTime } from './activity-time.ts'
 import { lastPrePrEstimate, forecastFields, scorePrePr, type PrePrRead, type PrePrAccuracy, type PrePrDisplay } from './pre-pr-estimate.ts'
@@ -62,7 +62,7 @@ export type RepositoryActivity = {
     goalLinkMissing?:true
     prMergeForecast?:PullMergeEstimate
     repositoryMedian?:GoalForecastRange
-    checkpointModel?:true|2
+    checkpointModel?:CheckpointGeneration
     originalModelEta?:number
     usedRepositoryMedian?:true
     goalForecastReason?:ForecastReason
@@ -387,7 +387,7 @@ export async function readRepositoryActivity(repository: string, gh: GhRunner = 
   if (result.predictions.length) activity.prePrPredictions=result.predictions
   if (tracking.journal) {
     for (const pr of activity.pulls) {
-      if (pr.goalForecastRange?.cohort==='checkpoint') pr.checkpointModel=2
+      if (pr.goalForecastRange?.cohort==='checkpoint') pr.checkpointModel=checkpointGeneration
       const modeled=pr.goalForecast ?? pr.goalForecastRange
       if (modeled && pr.repositoryMedian && pr.createdAt && preferRepositoryMedian(tracking.journal.records,
           forecastStage(activity.observedAt-pr.createdAt),activity.observedAt,pr.checkpointModel)) {

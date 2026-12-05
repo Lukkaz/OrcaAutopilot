@@ -4,7 +4,7 @@ import {resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {checkpointState,checkpointTrace,checkpointHistoryPages,mergeTime} from '../src/checkpoint-eta.ts'
 import {gatePolicy} from '../src/pr-milestones.ts'
-import {gateState,observedStepForecast,preferRepositoryMedian} from '../src/pr-forecast-journal.ts'
+import {checkpointGeneration,gateState,observedStepForecast,preferRepositoryMedian} from '../src/pr-forecast-journal.ts'
 import {completedGoal,pullGoalModel,goalHistoryLimit} from '../src/pull-goal.ts'
 
 const [snapshot,baselinePath]=process.argv.slice(2)
@@ -71,7 +71,7 @@ for (const {pr,goal} of verified.sort((a,b)=>a.goal.opened-b.goal.opened)) {
       observedStepForecast(journal,steps,goal.pull,goal.opened,at) : undefined
     const modelPoint=observed ?? output.goalForecast ?? output.goalForecastRange
     const simple=output.repositoryMedian
-    const checkpointModel=modelPoint?.cohort==='checkpoint' ? (key==='current' ? 2 : true) : undefined
+    const checkpointModel=modelPoint?.cohort==='checkpoint' ? (key==='current' ? checkpointGeneration : true) : undefined
     const useSimple=simple && modelPoint && preferRepositoryMedian(journal,'20-minute',at,checkpointModel)
     journal.push({checkpointModel,pull:goal.pull,opened:goal.opened,gateState:key==='current' ? gateState(steps) : undefined,stage:'20-minute',at,modelEta:modelPoint?.eta,simpleEta:simple?.eta,closed:goal.closed})
     if (key==='current') usedMilestones=!useSimple && modelPoint?.cohort==='ci-review'

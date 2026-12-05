@@ -158,7 +158,7 @@ function mergeDelay(target:CheckpointTarget,history:MergeTime[],age:number,at:nu
 }
 
 export function checkpointEstimate(target:CheckpointTarget,goals:readonly GoalTimeline[],merges:readonly MergeTime[],at:number,
-  gateFactor=1,censorDelay?:number) {
+  gateFactor=1) {
   const age=at-target.opened
   if (!checkpointAge(age)) return
   const eligible=goals.filter(g=>g.pull!==target.pull && g.closed<=at && at-g.closed<=180*day && g.merged-g.opened>age)
@@ -187,10 +187,9 @@ export function checkpointEstimate(target:CheckpointTarget,goals:readonly GoalTi
   const linkedDelay=prior*Math.pow(context/prior,trust)
   const transfer=mergeDelay(target,history,age,at,median(eligible.map(g=>g.closed-g.merged)),prior)
   const combined=transfer===undefined ? linkedDelay : Math.sqrt(linkedDelay*transfer)
-  // Unfinished peers can lengthen the risk-set median. Only the supported
-  // upward adjustment is used; an even-sized lower median cannot shorten it.
-  const censorFactor=censorDelay===undefined ? 1 : Math.sqrt(Math.max(1,censorDelay/prior))
-  const estimate=combined*closurePace(eligible)*gateFactor*censorFactor
+  // The caller checks support in the open risk set. The age of an unrelated
+  // unfinished branch does not measure this author's remaining review time.
+  const estimate=combined*closurePace(eligible)*gateFactor
   const delay=Math.max(low,Math.min(high,Math.round(estimate)))
   if (delay<=0 || delay>7*day) return
   return {eta:at+delay,etaLow:at+low,etaHigh:at+high,samples:eligible.length}
