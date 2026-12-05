@@ -48,6 +48,15 @@ export function branchProgress({goal,state}:BranchEvidence={},now:number) {
   return {remaining,modeledEta}
 }
 
+function timingText(message:string) {
+  if (message.length<=24) return <Text size="xs" muted>{message}</Text>
+  // SDK Text aligns wrapped lines to the start. Wrap phrases in the row, keeping each duration unit together.
+  const phrases=message.includes(' hr ') ? message.split(/(?<= hr )/) : message.match(/(?:\S+\s*){1,2}/g) ?? [message]
+  return <Row gap="xs" wrap justify="end">
+    {phrases.map((phrase,index)=><Text key={index} size="xs" muted>{phrase}</Text>)}
+  </Row>
+}
+
 export function compactEffort(heading:string|undefined, detail:string, wrapDetail:boolean, evidence:BranchEvidence|undefined, now:number) {
   const {goal,state}=evidence ?? {}
   const {remaining,modeledEta}=branchProgress(evidence,now)
@@ -71,7 +80,7 @@ export function compactEffort(heading:string|undefined, detail:string, wrapDetai
     <Row gap="sm" align="start" justify="between">
       <Box grow minWidth={0}><Text size="xs" muted truncate={!wrapDetail}>{detail}</Text></Box>
       <Box align="end" shrink={false} maxWidth="60%">
-        <Text size="xs" muted>{timing}</Text>
+        {timingText(timing)}
         {modeledEta && goal?.window?.cohort==='green-head' && <Text size="xs" muted>If this commit merges</Text>}
       </Box>
     </Row>
