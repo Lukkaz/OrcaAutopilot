@@ -63,7 +63,7 @@ test('uses one host-pinned read with independent PR feeds and literal observatio
     assert.ok(args[5].includes('issueDependenciesSummary { blockedBy }'))
     assert.ok(args[5].includes('states:[OPEN]') && args[5].includes('states:[MERGED]'))
     assert.match(args[5],/merged:pullRequests\(first:20,[^)]*\)\s*\{\s*totalCount edges \{ cursor \} nodes \{ \.\.\.activityPull \}/)
-    assert.match(args[5],/goalHistory:pullRequests\(first:60,[^)]*\)\s*\{\s*nodes \{ number baseRefName mergedAt/)
+    assert.match(args[5],/goalHistory:pullRequests\(first:60,[^)]*\)\s*\{\s*pageInfo \{ hasNextPage endCursor \} nodes \{ number baseRefName mergedAt/)
     assert.ok(args[5].includes('headRefName headRepository { nameWithOwner }'))
     assert.ok(!/mutation|labels:\s*\[/i.test(args[5]))
     return JSON.stringify({data: {repository: {...repo,
@@ -82,7 +82,7 @@ test('uses one host-pinned read with independent PR feeds and literal observatio
   assert.equal(activity.pulls[1].base, 'release')
 })
 
-test('clean successful checks with skips can use history beyond the rendered PR window',async()=>{
+function linkedPullFixture() {
   const now=Date.now(), at=(minutesAgo:number)=>new Date(now-minutesAgo*60_000).toISOString()
   const source={nameWithOwner:'team/repo'}, one=(node:unknown)=>({nodes:[node],totalCount:1})
   const sample=(number:number,merged:boolean)=>{
@@ -100,6 +100,46 @@ test('clean successful checks with skips can use history beyond the rendered PR 
     reviewDecision:null,commits:commit(head,[successful,skipped])}
   const history=[...Array(20).fill(null),...Array.from({length:3},(_,i)=>sample(i+20,true))]
   const run=(overrides:Record<string,unknown>,rows:unknown[]=history)=>read({open:page([{...current,...overrides}]),goalHistory:{nodes:rows}})
+  return {now,at,sample,one,current,run,history,skipped}
+}
+
+test('carries an earlier estimate, caches verified older timelines and scores closure after the PR leaves the feed',async()=>{
+  const {now,at,sample,current,history}=linkedPullFixture()
+  const archive:NonNullable<import('./pre-pr-estimate').PrePrRead['archive']>={}
+  const journal:import('./pr-forecast-journal').IssuedForecast[]=[]
+  const initial={branch:'feature',issue:112,startedAt:now-40*60_000,eta:now+40*60_000,basis:'issues' as const,samples:3}
+  const tracking={branches:[],records:[initial],repositoryId:'repo',viewerId:'viewer',archive,save:async()=>{},
+    journal:{records:journal,save:async(rows:typeof journal)=>{journal.splice(0,journal.length,...rows)}}}
+  let archiveCalls=0
+  const tracked=async (secondPage:boolean,completion?:ReturnType<typeof sample>)=>{
+    const item={...current,createdAt:at(25)}
+    return readRepositoryActivity('team/repo',async args=>{
+      const older=args[5].includes('query OlderGoalHistory')
+      if (older) archiveCalls++
+      const goalHistory=older ? {nodes:history} : {nodes:[],pageInfo:{hasNextPage:secondPage,endCursor:'next'}}
+      return JSON.stringify({data:{viewer:{id:'viewer'},repository:{...repo,id:'repo',open:page(completion ? [] : [item]),
+        goalHistory,...(completion && {forecastPull12:completion})}}})
+    },tracking)
+  }
+  const carried=await tracked(false)
+  assert.equal(carried.prePrPredictions?.[0].eta,initial.eta)
+  assert.equal(carried.checkpointAccuracy?.issued,1)
+  assert.equal(journal[0].source,'earlier')
+  const extended=await tracked(true)
+  assert.equal(extended.pulls[0].goalForecastRange?.cohort,'repository')
+  assert.equal(extended.prePrPredictions,undefined)
+  await tracked(true)
+  assert.equal(archiveCalls,1)
+  const completed=sample(12,true)
+  completed.createdAt=at(25)
+  completed.mergedAt=new Date().toISOString()
+  Object.assign(completed.goalIssue.nodes[0] as object,{closedAt:completed.mergedAt})
+  const scored=await tracked(false,completed)
+  assert.equal(scored.checkpointAccuracy?.scored,1)
+})
+
+test('clean successful checks with skips can use history beyond the rendered PR window',async()=>{
+  const {run,at,one,current,sample,history,skipped}=linkedPullFixture()
   const result=await run({})
   assert.equal(result.pulls.length,1)
   assert.equal(result.pulls[0].goalForecast?.samples,3)

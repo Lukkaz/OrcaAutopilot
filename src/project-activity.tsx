@@ -1,5 +1,6 @@
 import { atom, Badge, Box, Button, env, Heading, Link, List, ListItem, read, Row, set, Stack, Text, type Tone } from 'orca'
 import { latestTime, sourceTime } from './activity-time'
+import {roughDuration} from './forecast-display'
 import type { DashboardSnapshot, TaskStage } from './protocol'
 import type { RepositoryActivity } from './repository-activity'
 import { pullState } from './repository-work'
@@ -96,6 +97,8 @@ export function projectActivity(repository:string | undefined, activity:Reposito
   const scope=valid ? repository.toLowerCase() : ''
   const github=scope && activity?.repository.toLowerCase()===scope ? activity : undefined
   const dashboard=scope ? scopedDashboard(scope,data) : null
+  const checkpoint=github?.checkpointAccuracy
+  const accuracy=github?.prePrAccuracy, latest=accuracy?.latest
   const rows=entries(scope,github,dashboard)
   const pages=Math.ceil(rows.length/pageSize)
   const saved=read(paging)
@@ -108,6 +111,19 @@ export function projectActivity(repository:string | undefined, activity:Reposito
     <Stack gap="xs"><Heading level={2}>Project activity</Heading>{valid && <Text muted size="xs">{repository}</Text>}</Stack>
     {github?.pulls.some(pr=>pr.goalForecast) && <Text muted size="sm">A modeled branch percentage estimates the share of time remaining from issue creation to closure. The ETA uses comparable issues closed by merged PRs in this repository.</Text>}
     {notice && <Text muted size="sm">{notice}</Text>}
+    {github?.prePrTrackingUnavailable && <Text size="xs" muted>Pre-PR prediction history is unavailable on this workstation.</Text>}
+    {checkpoint && <Stack gap="xs"><Text size="sm" weight="semibold">Issue ETA at 20–40 minutes after PR opening</Text>
+      <Text size="xs" muted>{checkpoint.issued+' estimates across '+checkpoint.observed+' observed PRs · '+checkpoint.scored+' scored'+
+        (checkpoint.medianErrorMinutes===undefined ? '' : ' · median absolute error '+checkpoint.medianErrorMinutes+' min')+
+        (checkpoint.intervals ? ' · '+checkpoint.inside+'/'+checkpoint.intervals+' within historical range (median width '+checkpoint.medianWidthMinutes+' min)' : '')}</Text>
+    </Stack>}
+    {accuracy && <Stack gap="xs"><Text size="sm" weight="semibold">Pre-PR estimate accuracy</Text>
+      <Text size="xs" muted>{accuracy.pending+' pending Â· '+accuracy.completed+' scored'+
+        (accuracy.medianErrorMs!==undefined ? ' Â· median absolute error '+roughDuration(accuracy.medianErrorMs) : '')}</Text>
+      {latest?.closedAt && <Text size="xs" muted>{'Issue #'+latest.issue+' Â· '+latest.branch+' Â· predicted '+
+        format.format(latest.eta)+' Â· completed '+format.format(latest.closedAt)+' Â· '+
+        (latest.closedAt===latest.eta ? 'on time' : roughDuration(latest.closedAt-latest.eta)+(latest.closedAt<latest.eta ? ' early' : ' late'))}</Text>}
+    </Stack>}
     {!!rows.length && <List label="Observed project activity">{rows.slice(page*pageSize,(page+1)*pageSize).map(row=>
       <ListItem key={row.key}><Stack gap="xs">
         <Row align="start" gap="sm">

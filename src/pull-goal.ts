@@ -49,7 +49,7 @@ function linked(value:unknown, repository:string, base:string) {
 }
 
 export type GoalForecastRange = {
-  cohort:'green-head'|'similar-intake'
+  cohort:'green-head'|'similar-intake'|'repository'
   issueStartedAt:number
   eta:number
   etaLow:number
@@ -68,6 +68,26 @@ export type GoalHistoryEvidence = {
 }
 
 type Link = NonNullable<ReturnType<typeof linked>>
+export type GoalTimeline={pull:number;issue:number;started:number;opened:number;merged:number;closed:number}
+export function completedGoal(raw:unknown,repository:string,base:string,now:number):GoalTimeline|undefined {
+  const past=linked(raw,repository,base)
+  if (!past || past.pr.state!=='MERGED' || past.issue.state!=='CLOSED' || past.issue.stateReason!=='COMPLETED') return
+  const changes=issueChanges(past.issue)
+  const event=row(changes?.[0]), closer=row(event.closer)
+  const closed=sourceTime(past.issue.closedAt), merged=sourceTime(past.pr.mergedAt)
+  if (changes?.length!==1 || event.__typename!=='ClosedEvent' || closer.__typename!=='PullRequest' ||
+      identity(closer,repository)!==past.prNumber || closed===undefined || merged===undefined ||
+      merged<past.opened || closed<merged || closed>now) return
+  return {pull:past.prNumber,issue:past.issueNumber,started:past.started,opened:past.opened,merged,closed}
+}
+export function prePrIssueHistory(raw:unknown,repository:string,base:string,now:number) {
+  const samples=new Map<number,{ageAtPull:number;duration:number}>()
+  for (const node of Array.isArray(raw) ? raw.slice(0,goalHistoryLimit) : []) {
+    const past=completedGoal(node,repository,base,now)
+    if (past && now-past.closed<=30*day) samples.set(past.issue,{ageAtPull:past.opened-past.started,duration:past.closed-past.started})
+  }
+  return [...samples.values()]
+}
 function openGoal(link:Link) {
   return link.pr.state==='OPEN' && link.pr.mergedAt===null && link.issue.state==='OPEN' &&
     link.issue.stateReason===null && link.issue.closedAt===null && issueChanges(link.issue)?.length===0
@@ -123,7 +143,10 @@ function historicalRange(group:Cohort, landmark:number, issueStartedAt:number, n
   return {eta:landmark+duration,etaLow,etaHigh,samples,censored,cohort,issueStartedAt}
 }
 
+export type ForecastReason='history'|'stale'|'uncertain'|'unverified'
 type GoalModel = {
+  repositoryMedian?:GoalForecastRange
+  goalForecastReason?:ForecastReason
   goalHistoryEvidence?:GoalHistoryEvidence
   goalForecastRange?:GoalForecastRange
   goalForecast?:{percentComplete:number; eta:number; etaLow:number; etaHigh:number; samples:number}
@@ -133,21 +156,22 @@ type GoalModel = {
  * lower bounds only. A green-head range additionally assumes the same head goes on to merge.
  */
 export function pullGoalModel(repository:string, defaultBranch:string, rawOpenPr:unknown, rawMergedNodes:unknown,
-  observedAt:number, eligible:boolean, openPeers:unknown[]=[]):GoalModel {
+  observedAt:number, eligible:boolean, openPeers:unknown[]=[], older:readonly GoalTimeline[]=[]):GoalModel {
   const model:GoalModel={}
   if (eligible!==true || !/^[\w.-]+\/[\w.-]+$/.test(repository) || !defaultBranch ||
       !Number.isSafeInteger(observedAt) || !Array.isArray(rawMergedNodes) || rawMergedNodes.length>goalHistoryLimit ||
       openPeers.length>30) return model
   const repo=repository.toLowerCase(), current=linked(rawOpenPr,repo,defaultBranch)
-  if (!current || !openGoal(current)) return model
+  if (!current || !openGoal(current)) return {goalForecastReason:'unverified'}
   const {pr,started,opened}=current, updated=sourceTime(pr.updatedAt)
   if (updated===undefined || updated<opened || updated>observedAt || observedAt-updated>day ||
-      observedAt-started>30*day) return model
+      observedAt-started>30*day) return {goalForecastReason:'stale'}
 
   const age=observedAt-opened, lead=Math.max(hour,opened-started), green=greenHeadAt(current,observedAt)
-  const intake=cohort(), checked=cohort()
+  const intake=cohort(), checked=cohort(), repositoryPeers=cohort()
   const pulls=new Set([current.prNumber]), issues=new Set([current.issueNumber])
   function add(link:Link, merged:number|undefined, end:number) {
+    if (merged===undefined) observe(repositoryPeers,link.opened,age,undefined,end)
     const pastLead=Math.max(hour,link.opened-link.started)
     if (pastLead>=lead/4 && pastLead<=lead*4) observe(intake,link.opened,age,merged,end)
     if (green===undefined) return
@@ -164,21 +188,23 @@ export function pullGoalModel(repository:string, defaultBranch:string, rawOpenPr
   for (const raw of rawMergedNodes) {
     const past=linked(raw,repo,defaultBranch)
     if (!past || past.pr.state!=='MERGED' || past.issue.state!=='CLOSED' || past.issue.stateReason!=='COMPLETED') continue
-    const changes=issueChanges(past.issue)
-    if (changes?.length!==1) continue
-    const event=row(changes[0]), closer=row(event.closer)
-    if (event.__typename!=='ClosedEvent' || closer.__typename!=='PullRequest' || identity(closer,repo)!==past.prNumber) continue
-    if (!unique(past)) return {}
-    const merged=sourceTime(past.pr.mergedAt), closed=sourceTime(past.issue.closedAt)
-    if (merged===undefined || closed===undefined || merged<past.opened || closed<merged ||
-        closed>observedAt || observedAt-closed>30*day) continue
-    add(past,merged,closed)
+    const timeline=completedGoal(raw,repo,defaultBranch,observedAt)
+    if (!timeline) continue
+    if (!unique(past)) return {goalForecastReason:'unverified'}
+    if (observedAt-timeline.closed<=180*day) observe(repositoryPeers,past.opened,age,timeline.merged,timeline.closed)
+    if (observedAt-timeline.closed<=30*day) add(past,timeline.merged,timeline.closed)
+  }
+  for (const timeline of older) {
+    if (pulls.has(timeline.pull) || issues.has(timeline.issue) || timeline.closed>observedAt || observedAt-timeline.closed>180*day) continue
+    pulls.add(timeline.pull)
+    issues.add(timeline.issue)
+    observe(repositoryPeers,timeline.opened,age,timeline.merged,timeline.closed)
   }
   for (const raw of openPeers) {
     if (raw===rawOpenPr) continue
     const peer=linked(raw,repo,defaultBranch)
     if (!peer || !openGoal(peer) || peer.opened>observedAt) continue
-    if (!unique(peer)) return {}
+    if (!unique(peer)) return {goalForecastReason:'unverified'}
     add(peer,undefined,observedAt)
   }
 
@@ -186,6 +212,13 @@ export function pullGoalModel(repository:string, defaultBranch:string, rawOpenPr
     completed:intake.durations.length,stillOpenAtAge:intake.survivors.length,censored:intake.censored.length,
     issueStartedAt:started,prOpenedAt:opened,
     shortestPrToCloseMs:Math.min(...intake.durations),longestPrToCloseMs:Math.max(...intake.durations)
+  }
+  const broad=historicalRange(repositoryPeers,opened,started,observedAt,'repository')
+  if (broad && age<=7*day) {
+    // Score the ordinary repository median alongside the censor-adjusted forecast.
+    // It is eligible only when open peers still allow a median to be estimated.
+    const eta=opened+median([...repositoryPeers.survivors])
+    if (eta-observedAt<=7*day) model.repositoryMedian={...broad,eta}
   }
   const checkedRange=green===undefined ? undefined : historicalRange(checked,green,started,observedAt,'green-head')
   if (checkedRange) {
@@ -204,6 +237,23 @@ export function pullGoalModel(repository:string, defaultBranch:string, rawOpenPr
         etaLow:range.etaLow,etaHigh:range.etaHigh,samples:range.samples}
     } else model.goalForecastRange=range
   }
+  const narrow=model.goalForecast ?? model.goalForecastRange
+  // When the matched cohort is too sparse for an independent forecast, blend its
+  // observed duration with the broader repository estimate. Each issue counts once.
+  if (broad && age<=7*day && !narrow) {
+    const local=completionMedian(intake.survivors,intake.censored) ??
+      (!intake.censored.length && intake.survivors.length ? median([...intake.survivors]) : undefined)
+    if (local!==undefined) {
+      const weight=intake.survivors.length/(intake.survivors.length+5)
+      broad.eta=Math.round(weight*(opened+local)+(1-weight)*broad.eta)
+    }
+    if (broad.eta-observedAt<=7*day) {
+      delete model.goalForecast
+      model.goalForecastRange=broad
+    }
+  }
+  if (!model.goalForecast && !model.goalForecastRange)
+    model.goalForecastReason=repositoryPeers.survivors.length<3 ? 'history' : 'uncertain'
   return model
 }
 

@@ -636,7 +636,9 @@ test('both rosters show one whole-issue median until it expires or the agent wai
       const labels=['40%',detail,eta]
       const order=v.findAll({}).filter(node=>node.type==='Progress' || node.type==='Text' && labels.includes(node.text))
       assert.deepEqual(order.map(node=>node.type==='Progress' ? 'bar' : node.text),['40%','bar',detail,eta])
-      assert.equal(v.find({type:'Row',text:detail+' '+eta+' If this commit merges'})?.props.justify,'between')
+      assert.ok(v.find({text:'Approved'}))
+      assert.ok(v.find({text:/Prior finishes/}))
+      assert.ok(v.find({text:'If this commit merges'}))
     } finally {await v.unmount()}
   }
   const stale=await selectedBranches([{...p,repositoryActivity:{...p.repositoryActivity!,observedAt:now-13*minute}}],[run])
@@ -718,7 +720,7 @@ test('PR branches precede issue-only work and agents without an assignment or PR
   }
 })
 
-test('both views use draft PRs to identify branch issues and omit PR status from progress rows',async()=>{
+test('both views use draft PRs to identify branch issues and show pending CI separately from timing',async()=>{
   const now=Date.now()
   const prs=[212,206,205].map((number,i)=>({
     number,title:'Feature',url:'',author:'dev',head:'a'.repeat(40),headRefName:'feat/'+i,headRepository:'studio/atlas',
@@ -737,7 +739,7 @@ test('both views use draft PRs to identify branch issues and omit PR status from
         assert.ok(view.find({text:selected ? issue+' · Codex · '+station.title : 'Atlas · Codex · '+issue}))
       }
       assert.equal(view.find({type:'Text',text:/PR #|Draft|CI running/}),null)
-      assert.equal(view.findAll({text:'Completion timing depends on pending checks.'}).length,3)
+      assert.equal(view.findAll({text:'Waiting for CI'}).length,3)
       assert.equal(view.find({type:'Progress'}),null)
     } finally { await view.unmount() }
   }

@@ -1,5 +1,5 @@
 import { Box, Progress, Row, Stack, Text } from 'orca'
-import { relativeEta } from './forecast-display'
+import { relativeEta, roughDuration } from './forecast-display'
 import type {GoalForecastRange} from './pull-goal'
 import type {PullMergeEstimate} from './pr-merge-forecast'
 
@@ -9,6 +9,9 @@ export type BranchGoal = {
   window?:GoalForecastRange
   mergeWindow?:PullMergeEstimate
   pull?:number
+  stage?:string
+  prior?:import('./pre-pr-estimate').PrePrDisplay
+  interval?:{etaLow?:number;etaHigh?:number}
   timingHint?:string
   issue?:number
   completedGoal?:true
@@ -67,6 +70,15 @@ export function compactEffort(heading:string|undefined, detail:string, wrapDetai
   const timing=goal?.completedGoal ? 'Complete' : goal?.closed ? 'Closed' :
     state ? paused[state]+' Â· ETA paused' : directEta!=='ETA unavailable' ? directEta :
     modeledEta ? (prMerge ? 'PR merge ' : '')+relativeEta(modeledEta,now) : 'ETA unavailable'
+  const prior=goal?.prior
+  const carried=timing==='ETA unavailable' && prior && (!goal?.hasPull || prior.eta>now)
+  const priorLabel=goal?.hasPull ? 'Earlier issue estimate' : prior?.revised ? 'Updated issue estimate' :
+    prior?.basis==='initial' ? 'Planning default' : 'Issue estimate'
+  const timingLabel=carried ? priorLabel+' · '+roughDuration(prior.eta-now)+(prior.eta>now ? ' left' : ' overdue') : timing
+  const interval=goal?.interval
+  const historical=!state && (modeledEta || directEta!=='ETA unavailable') && interval?.etaLow && interval.etaHigh &&
+    interval.etaLow>now && interval.etaHigh>=interval.etaLow ?
+    'Prior finishes: '+roughDuration(interval.etaLow-now)+'–'+roughDuration(interval.etaHigh-now)+' left' : undefined
   const samples=goal?.samples ?? goal?.window?.samples
   let label='#'+goal?.issue+' whole issue, '+remaining+'% remaining'
   if (prMerge) label='PR #'+goal?.pull+' time to merge, estimated '+remaining+'% remaining'
@@ -79,10 +91,11 @@ export function compactEffort(heading:string|undefined, detail:string, wrapDetai
     </Row>}
     {remaining!==undefined && <Progress label={label} labelHidden value={remaining}/>}
     <Row gap="sm" align="start" justify="between">
-      <Box grow minWidth={0}><Text size="xs" muted truncate={!wrapDetail}>{detail}</Text></Box>
+      <Box grow minWidth={0}><Stack gap="xs"><Text size="xs" muted truncate={!wrapDetail}>{detail}</Text>{!state && goal?.stage && <Text size="xs" muted>{goal.stage}</Text>}</Stack></Box>
       <Box align="end" shrink={false} maxWidth="60%">
-        {timingText(timing)}
-        {timing==='ETA unavailable' && goal?.timingHint && timingText(goal.timingHint)}
+        {timingText(timingLabel)}
+        {historical && timingText(historical)}
+        {!carried && timing==='ETA unavailable' && goal?.timingHint && timingText(goal.timingHint)}
         {modeledEta && goal?.window?.cohort==='green-head' && <Text size="xs" muted>If this commit merges</Text>}
       </Box>
     </Row>
