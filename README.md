@@ -4,6 +4,8 @@ Autopilot is an independent Orca Desktop plugin for developers who share a GitHu
 
 ## Install
 
+In Orca Desktop, open **Settings → Plugins** and enter `autopilot` in **Search plugins**. Look for **Autopilot for Orca** in **Orca Community Plugins**. If it is already installed, it also appears under **Installed**. Its plugin ID is `lukkaz.autopilot`.
+
 Run this on the computer running Orca Desktop **1.4.287 or later**. Review the access request and run the approval command Orca prints.
 
 ```sh

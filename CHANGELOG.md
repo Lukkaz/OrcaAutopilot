@@ -3,6 +3,8 @@
 ## 0.1.26
 
 - Branch progress shows the branch and percentage above the bar, with assignment details below on the left and the ETA on the right. PR and CI status stay in the task pipeline.
+- Paused assignments retain their role. The roster checks the issue state and the latest activity for the same repository before displaying a branch.
+- A disconnected paired project stays selected and displays its server name until it returns. Server discovery reserves time for later servers if earlier ones time out.
 
 ## 0.1.25
 
