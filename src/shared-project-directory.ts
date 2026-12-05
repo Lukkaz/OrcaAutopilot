@@ -11,6 +11,7 @@ type Query = (args: string[], timeout: number) => Promise<unknown>
 const maxBytes = 48 * 1024
 const scanTimeout = 5000
 const cacheDuration = 60_000
+const maxConcurrentServers = 4
 
 const queryOrca: Query = async (args, timeout) => {
   const {stdout} = await promisify(execFile)(orcaExecutable(), [...args, '--json'], {
@@ -50,9 +51,12 @@ async function readDirectory(query: Query, now: () => number): Promise<Directory
 
   const listings = new Map<string, Directory['projects']>()
   const remaining = servers.entries()
+  // Reserve time for later servers even when every request in the first batch times out.
+  const batches = Math.max(1, Math.ceil(servers.size / maxConcurrentServers))
+  const serverTimeout = Math.max(1, Math.floor((deadline - now()) / batches))
   async function readServer() {
     for (const [serverId, sharedServer] of remaining) {
-      const timeout = deadline - now()
+      const timeout = Math.min(serverTimeout, deadline - now())
       if (timeout <= 0) { partial = true; return }
       try {
         const repos = list(await query(['repo', 'list', '--environment', serverId], timeout), 'repos')
@@ -77,7 +81,7 @@ async function readDirectory(query: Query, now: () => number): Promise<Directory
       } catch { partial = true }
     }
   }
-  await Promise.all(Array.from({length: Math.min(4, servers.size)}, readServer))
+  await Promise.all(Array.from({length: Math.min(maxConcurrentServers, servers.size)}, readServer))
 
   const projects: Directory['projects'] = []
   let bytes = 2

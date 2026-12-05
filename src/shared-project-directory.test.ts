@@ -62,3 +62,19 @@ test('malformed replies, truncated lists and oversized projections report incomp
   assert.ok(bounded.projects.length > 0 && bounded.projects.length < many.length)
   assert.ok(Buffer.byteLength(JSON.stringify(bounded.projects)) <= 48 * 1024)
 })
+
+test('four timed-out servers leave time to list a fifth', async () => {
+  let clock = 0
+  const ids = ['a','b','c','d','online']
+  const read = createSharedProjectReader(async (args,timeout) => {
+    if (args[0] === 'environment') return ok({environments: ids.map(id=>env(id))})
+    if (args[3] === 'online') return ok({repos: [orchard]})
+    const end = clock + timeout
+    await Promise.resolve()
+    clock = Math.max(clock, end)
+    throw new Error('Timed out')
+  }, () => clock)
+  const result = await read()
+  assert.equal(result.partial,true)
+  assert.deepEqual(result.projects.map(p=>p.sharedServer),['online'])
+})
