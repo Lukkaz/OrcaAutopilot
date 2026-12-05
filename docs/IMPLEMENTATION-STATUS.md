@@ -1,5 +1,11 @@
 # Implementation status
 
+## 0.1.21 branch estimates
+
+On Windows with Orca 1.4.287, an SDK mount of both **All** and the selected project at `23c6f26` used one read-only production GraphQL response and an inventory from `orca worktree ps` and `orca worktree list`. Of eight working branches, the two with estimates appeared first in both views. The first bar and its visible label both read 15%, with an ETA of 35 minutes. The second read 20%, with an ETA of 30 minutes. Both estimates were conditional on the current head merging.
+
+A retrospective replay of 30 completed issue/PR pairs used only completions available by each forecast checkpoint. At the final successful CI check, the model produced 25 estimates with median absolute error of one minute. Five minutes after that check, nine PRs were still open. Four had estimates, with median absolute error of 46 minutes. Twenty minutes after PR creation, 17 of 23 had estimates, with median absolute error of 90 minutes. These are conditional results on one repository with reconstructed historical states. In a live session, a further commit can replace the green head.
+
 ## 0.1.20 branch evidence and navigation
 
 On Windows with Orca 1.4.287, the mounted panel at `e89cd0e` displayed a separately labeled PR merge window for a working branch on a read-only production repository. A fresh snapshot contained ten working branches. One had a supported timing interval. A separate replay with three test sessions bound to verified closing issues exercised two issue-completion intervals and one point estimate. The repository scan made one GraphQL request. The expanded response measured 151 KB on the same project, compared with 109 KB on 0.1.19.

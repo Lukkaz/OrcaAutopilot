@@ -28,7 +28,7 @@ const forecast=(pr:unknown,mergedNodes:unknown=history(),openNodes:unknown=[pr])
 test('pending head CI and ordinary review are included in PR calendar time',()=>{
   const current=open()
   assert.deepEqual(forecast(current),{
-    prOpenedAt:now-10*minute,eta:now+20*minute,etaLow:now+10*minute,etaHigh:now+30*minute,samples:4})
+    prOpenedAt:now-10*minute,eta:now+20*minute,samples:4})
   const green={__typename:'StatusContext',state:'SUCCESS'}
   const commit={oid,statusCheckRollup:{state:'SUCCESS',contexts:{...page([green]),totalCount:1}}}
   assert.deepEqual(forecast({...current,mergeStateStatus:'CLEAN',commits:{nodes:[{commit}]}}),forecast(current))
@@ -55,11 +55,12 @@ test('uses matching case-sensitive targets and unlinked intake in the same repos
   }
 })
 
-test('open survivors can widen a bound or leave no measurable upper bound',()=>{
+test('open peers influence the median even when the upper quartile is unknown',()=>{
   const current=open(), long=open(20,1000)
   assert.deepEqual(forecast(current,history(),[current,long]),{
-    prOpenedAt:now-10*minute,eta:now+30*minute,etaLow:now+20*minute,etaHigh:now+40*minute,samples:4})
-  assert.equal(forecast(current,history(),[current,long,open(21,90)]),undefined)
+    prOpenedAt:now-10*minute,eta:now+30*minute,samples:4})
+  assert.equal(forecast(current,history(),[current,long,open(21,90)])?.eta,now+30*minute)
+  assert.equal(forecast(current,history(),[current,long,...[21,22,23,24].map(id=>open(id,90))]),undefined)
   assert.deepEqual(forecast(current,history(),[current,open(20,8),open(21,1000,'side')]),forecast(current))
   assert.equal(forecast(current,history(),[current,{...long,createdAt:null}]),undefined)
   assert.equal(forecast(current,history(),[current,{...long,goalIssue:null}]),undefined)

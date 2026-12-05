@@ -119,7 +119,7 @@ function historicalRange(group:Cohort, landmark:number, issueStartedAt:number, n
   if (samples<(cohort==='green-head' ? 5 : 3) || censored>=samples) return
   const etaLow=landmark+Math.min(...group.survivors), etaHigh=landmark+Math.max(...group.survivors)
   const duration=completionMedian(group.survivors,group.censored)
-  if (duration===undefined || etaHigh-now>7*day) return
+  if (duration===undefined || landmark+duration-now>7*day) return
   return {eta:landmark+duration,etaLow,etaHigh,samples,censored,cohort,issueStartedAt}
 }
 
