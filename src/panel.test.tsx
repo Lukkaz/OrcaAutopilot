@@ -198,7 +198,7 @@ test('deep issue refresh is demand-driven, coalesces repeated presses and keeps 
     const refreshing=view.press({label:'Refresh'})
     const repeat=view.press({label:'Refresh'})
     await started
-    await new Promise(resolve=>setTimeout(resolve,0))
+    await new Promise<void>(resolve=>setImmediate(resolve))
     assert.ok(view.find({type:'Spinner',label:'Refreshing'}))
     assert.equal(view.find({type:'IconButton',label:'Refresh'}),null)
     release!()
