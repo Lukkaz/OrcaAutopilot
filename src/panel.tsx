@@ -230,8 +230,8 @@ function freshnessChanged(from:number, now:number) {
     for (const pr of [...activity.pulls,...(activity.branchEvidence?.pulls ?? [])]) {
       if (pr.merged || !pr.headRefName || pr.headRepository!==repository) continue
       const window=pr.goalForecastRange ?? pr.prMergeForecast
-      if (expiry || minuteChanged(pr.goalForecast?.eta) || minuteChanged(window?.etaLow) ||
-          minuteChanged(window?.etaHigh) || pr.branchIssue && changed.has(pr.branchIssue)) changedHeads.set(pr.headRefName,pr.branchIssue ?? 0)
+      if (expiry || minuteChanged(pr.goalForecast?.eta) || minuteChanged(window?.eta) ||
+          pr.branchIssue && changed.has(pr.branchIssue)) changedHeads.set(pr.headRefName,pr.branchIssue ?? 0)
     }
     if (!changed.size && !changedHeads.size) return false
     function headChanged(branch:string,issue?:number) {

@@ -1,4 +1,5 @@
 import { sourceTime } from './activity-time.ts'
+import { completionMedian } from './completion-median.ts'
 import { goalHistoryLimit } from './pull-goal.ts'
 
 type Row = Record<string, unknown>
@@ -64,7 +65,7 @@ function ordinaryReviews(pr:Row) {
 }
 
 const day=86_400_000
-export type PullMergeEstimate = {prOpenedAt:number; etaLow:number; etaHigh:number; samples:number}
+export type PullMergeEstimate = {prOpenedAt:number; eta:number; etaLow:number; etaHigh:number; samples:number}
 
 /** Conditional calendar time from PR creation to merge. The caller certifies a
  * complete open window and a unique active head before exposing this estimate.
@@ -134,5 +135,7 @@ export function estimatePullMerge(rawOpenPr:unknown, rawMergedNodes:unknown, raw
   const high=durations[Math.ceil(0.75*lower.length)-1]
   if (high===undefined || prOpenedAt+high-observedAt>7*day) return
   const low=lower[Math.ceil(0.25*lower.length)-1]
-  return {prOpenedAt,etaLow:prOpenedAt+low,etaHigh:prOpenedAt+high,samples:durations.length}
+  const duration=completionMedian(durations,unresolved)
+  if (duration===undefined) return
+  return {prOpenedAt,eta:prOpenedAt+duration,etaLow:prOpenedAt+low,etaHigh:prOpenedAt+high,samples:durations.length}
 }

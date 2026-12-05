@@ -20,7 +20,7 @@ Installing or updating also starts periodic cleanup for eligible merged branches
 
 ## What the team sees
 
-Choose **All** for active branches or select a project to include waiting work. A linked issue shows the percentage of its sub-issues still open, or an estimate of the calendar time remaining until the issue closes. A completed issue shows **0%**. **ETA** refers to issue completion. **PR merge ETA** refers to the merge of a pull request with no linked closing issue. A range shows how long comparable work took in this repository. The bar reaches the upper end of that range. Waiting work pauses its estimate.
+Choose **All** for active branches or select a project to include waiting work. Working branches with measurable progress appear first. A linked issue shows the percentage of its sub-issues still open, or the estimated percentage of calendar time left until closure. A completed issue shows **0%**. **ETA** refers to issue completion. **PR merge ETA** refers to a pull request with no linked closing issue. Each bar shows one percentage. Historical estimates use comparable work in this repository that was still open at the same age or CI milestone. Waiting work pauses its estimate.
 
 Open the same repository on both computers. Autopilot automatically shares the workstation name and active branches in writable private and internal repositories registered in Orca. For a public repository, each developer chooses whether to share. **Manage sharing** lets you stop future reports for a repository. [Team setup](docs/TEAM-SETUP.md)
 

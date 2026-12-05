@@ -111,7 +111,7 @@ test('clean successful checks with skips can use history beyond the rendered PR 
   assert.equal(after.goalHistoryEvidence?.stillOpenAtAge,0)
   assert.equal(after.goalForecast,undefined)
   assert.deepEqual(after.goalForecastRange,{cohort:'green-head',issueStartedAt:Date.parse(at(210)),samples:5,
-    censored:0,etaLow:Date.parse(at(-7)),etaHigh:Date.parse(at(-27))})
+    censored:0,eta:Date.parse(at(-17)),etaLow:Date.parse(at(-7)),etaHigh:Date.parse(at(-27))})
   const blocked=(await run({...olderCurrent,mergeStateStatus:'BLOCKED'},afterChecks)).pulls[0]
   assert.equal(blocked.goalForecastRange,undefined)
   assert.equal(blocked.goalHistoryEvidence,undefined)

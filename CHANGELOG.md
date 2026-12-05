@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.21
+
+- Branches show one percentage and one completion estimate. Comparable work still in progress contributes to the timing model. Issue completion and PR merge estimates retain their own labels.
+- Working branches with progress bars appear first in **All** and individual projects, including branches on teammates’ machines.
+
 ## 0.1.20
 
 - Branches linked to a single issue can show a range for time remaining until the issue closes. The range comes from comparable issues in the same repository and includes time spent in review and waiting to merge. An ETA appears only when there is enough recent history.

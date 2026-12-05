@@ -1,6 +1,6 @@
 import {pagedSection} from './item-pager'
 import { atom, Box, Heading, Image, read, Row, set, Stack, Text, type Tone } from 'orca'
-import { assignmentRoles, compactEffort, type BranchEvidence, type BranchGoal } from './assignment-effort'
+import { assignmentRoles, branchProgress, compactEffort, type BranchEvidence, type BranchGoal } from './assignment-effort'
 import {branchFreshFor} from './forecast-display'
 import type {BranchPull} from './repository-activity'
 import type { DashboardTask, OverviewProject, Ownership, ProjectInventory, StationBranch } from './protocol'
@@ -97,7 +97,6 @@ function issueProgress(project:Project|undefined, issue:number|undefined, now:nu
   const forecast=!gated && estimate && Number.isSafeInteger(estimate.percentComplete) &&
     estimate.percentComplete>=0 && estimate.percentComplete<100 && Number.isSafeInteger(estimate.samples) && estimate.samples>=3 &&
     Number.isSafeInteger(estimate.eta) && estimate.eta>now && estimate.eta-now<=7*86400_000 ? estimate : undefined
-  const range=forecast?.etaLow && forecast.etaHigh ? [forecast.etaLow,forecast.etaHigh].map(at=>Math.max(0,Math.ceil((at-now)/60_000))) : undefined
   const window=!gated && !forecast ? pr?.goalForecastRange : undefined
   const timingHint=pr && pr.base!==activity.base ? 'ETA depends on the base branch merging.' :
     pr?.baseStatus==='conflict' ? 'Resolve the merge conflict for an ETA.' :
@@ -106,7 +105,6 @@ function issueProgress(project:Project|undefined, issue:number|undefined, now:nu
     pr?.review==='CHANGES_REQUESTED' ? 'Completion timing depends on review changes.' :
     pr?.goalEligible && !checklist ? 'Too few comparable issue completions for an ETA.' : undefined
   return {issue,checklist,stage,window,timingHint,forecastRemaining:forecast ? 100-forecast.percentComplete : undefined, samples:forecast?.samples,
-    range:range?.join('–'),
     eta:gated ? undefined : forecast?.eta ?? (checklist && (!stage || pr?.goalEligible) ? row?.goalEta : undefined)}
 }
 
@@ -242,7 +240,15 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
     if (members) members.push(row)
     else byBranch.set(key,[row])
   }
-  const branches=[...byBranch.values()]
+  // Partition before paging, preserving workstation, project and branch order within each tier.
+  const measured:BranchRow[][]=[], other:BranchRow[][]=[]
+  for (const members of byBranch.values()) {
+    const activeBar=members.some(({evidence})=>evidence && !evidence.state && !evidence.goal?.closed &&
+      branchProgress(evidence,now).remaining!==undefined)
+    if (activeBar) measured.push(members)
+    else other.push(members)
+  }
+  const branches=measured.concat(other)
   const scope=JSON.stringify([projectId ?? null,projects.map(p=>[p.projectId,p.repository.toLowerCase()]).sort()])
   read(branchPageVersion)
   const pages=Math.ceil(branches.length/branchesPerPage)
@@ -278,12 +284,12 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
         const detail=projectId===undefined ? [row.project,provider,members.length>1?task?.issue:undefined] :
           [task?.issue,provider,task && assignmentRoles.get(task.state),stationByKey.get(member.station)?.title]
         return <Box key={task?.id ?? JSON.stringify([member.station,member.sessionKey,provider,index])}>
-          {compactEffort(detail.filter(Boolean).join(' · '),projectId!==undefined,member.evidence)}</Box>
+          {compactEffort(detail.filter(Boolean).join(' · '),projectId!==undefined,member.evidence,now)}</Box>
       })}
       {[...unmanaged].map(([station,providers])=><Box key={station}>{compactEffort([projectId===undefined && row.project,
         [...providers].map(([name,count])=>count===1?name:name+' ×'+count).join(', '),
         projectId!==undefined && stationByKey.get(station)?.title].filter(Boolean).join(' · '),projectId!==undefined,
-        members.find(member=>member.station===station && !individual(member))?.evidence)}</Box>)}
+        members.find(member=>member.station===station && !individual(member))?.evidence,now)}</Box>)}
     </Box>}),{height:212,gap:'xs'})}
     {branches.length===0 && <Text muted size="sm">{projectId===undefined ? 'No active branches reported.' : locallyIdle ?
       'No local agents are working on a branch in '+selectedName+'.' : 'No active branches reported for '+selectedName+'.'}</Text>}
