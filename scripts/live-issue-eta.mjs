@@ -70,6 +70,9 @@ if (mode==='capture') {
     if (r.issuedAt<r.checkpoint || r.issuedAt>=r.checkpoint+minute) {rows.push({...row,status:'outside checkpoint minute'});continue}
     if (r.error) {rows.push({...row,status:'read failed'});continue}
     const fields=r.eta ? 'number baseRefName mergedAt '+pullGoalFields : 'number state createdAt closedAt'
+    // GitHub timestamps have second precision. Use the start of the read so network
+    // latency cannot inflate the minimum error on a still-open goal.
+    const checkedAt=Math.floor(Date.now()/1000)*1000
     const {repository,viewer}=await inspect(r.repo,r.number,fields)
     if (repository.id!==r.repositoryId || viewer.id!==r.viewerId) throw Error('Trial repository or viewer changed')
     const p=repository.pullRequest
@@ -84,7 +87,15 @@ if (mode==='capture') {
     if (!g || g.opened!==r.opened || g.issue!==r.issue || g.closed<=r.issuedAt || g.merged<=r.issuedAt) {
       const issue=p?.goalIssue?.nodes?.find(i=>i.number===r.issue && i.repository?.nameWithOwner?.toLowerCase()===r.repo)
       const pending=issue?.state==='OPEN' && (p.state==='OPEN' || p.state==='MERGED' && Date.parse(p.mergedAt)>r.issuedAt)
-      rows.push({...row,status:pending ? 'pending' : 'no verified post-forecast closure'});continue
+      if (!pending) {rows.push({...row,status:'no verified post-forecast closure'});continue}
+      // For a future verified closure the nearest point can no longer change after
+      // the midpoint between the two estimates. Keep this separate from scored errors.
+      const pastMidpoint=r.medianEta && checkedAt>(r.eta+r.medianEta)/2
+      const closerForFutureClosure=pastMidpoint && r.eta!==r.medianEta
+        ? (r.eta>r.medianEta ? 'model' : 'repository median') : undefined
+      rows.push({...row,status:'pending',checkedAt:new Date(checkedAt).toISOString(),
+        minimumAbsoluteErrorMinutes:Math.max(0,checkedAt-r.eta)/minute,closerForFutureClosure})
+      continue
     }
     rows.push({...row,status:'scored',issue:r.issue,eta:new Date(r.eta).toISOString(),closedAt:new Date(g.closed).toISOString(),
       absoluteErrorMinutes:Math.abs(r.eta-g.closed)/minute,
