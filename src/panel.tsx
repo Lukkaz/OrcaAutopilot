@@ -37,7 +37,7 @@ const repositoryRead=repositoryStore.value
 let repositoryVersion = 0
 let lastRepositoryRead = 0
 let readingRepository = false
-let manualRefresh: {projectId:string|null; done:Promise<void>}|undefined
+const manualRefresh=atom<{projectId:string|null; done:Promise<void>}|null>(null)
 // Independent readers can build the same JSON record in a different field order.
 function samePayload(previous:unknown, next:unknown):boolean {
   if (previous===next) return true
@@ -186,10 +186,10 @@ async function refreshOverview(fresh=false) {
       !samePayload(workflowContent(data,previous),workflowContent(data,result)) ||
       !!cached && identityExpired(cached.projectId,cached.activity,previous)!==identityExpired(cached.projectId,cached.activity,result))
     const previousOrigin=before?.repository ?? read(repositoryRead)?.activity?.repository
-    if (selected && previousOrigin && previousOrigin.toLowerCase()!==after?.repository?.toLowerCase() && (before || after)) {
-      void refreshRepository(selected,true)
-    }
     if (read(overviewError)) set(overviewError,'')
+    if (selected && previousOrigin && previousOrigin.toLowerCase()!==after?.repository?.toLowerCase() && (before || after)) {
+      await refreshRepository(selected,true)
+    }
   } catch (cause) {
     if (version!==overviewVersion) return
     set(overviewError,cause instanceof Error ? cause.message : String(cause))
@@ -283,9 +283,11 @@ function inventoryUpdate(value: ProjectInventory) {
   lastInventoryAt=now
   if (read(inventoryError)) set(inventoryError,'')
   const after=value.projects.find(p=>p.id===selected)
-  if (observationsStarted && selected && eligibleRepository(before)!==eligibleRepository(after)) void refreshRepository(selected)
+  const followup=observationsStarted && selected && eligibleRepository(before)!==eligibleRepository(after)
+    ? refreshRepository(selected) : undefined
   syncFocusedProject?.()
   reconcileOperatorSelection()
+  return followup
 }
 let inventoryPending:Promise<void>|undefined
 function refreshInventory(announce=true) {
@@ -301,7 +303,7 @@ async function readInventory(announce:boolean) {
   if (announce) set(inventoryLoading,true)
   try {
     const value = await plugin.request('dashboard.inventory')
-    if (version === inventoryVersion) inventoryUpdate(value)
+    if (version === inventoryVersion) await inventoryUpdate(value)
   } catch (cause) {
     if (version === inventoryVersion) {
       inventoryUpdate({partial:true,directoryPartial:true,projects:[]})
@@ -312,12 +314,13 @@ async function readInventory(announce:boolean) {
 function refreshManually() {
   if (!panelVisible()) return
   const projectId=read(selectedProject)
-  if (manualRefresh?.projectId===projectId) return manualRefresh.done
-  const done=Promise.all([refreshInventory(),refreshOverview(true),refreshRepository(projectId,false,true),
-    request(undefined,undefined,true)]).then(()=>{}).finally(()=>{
-    if (manualRefresh?.done===done) manualRefresh=undefined
+  const active=read(manualRefresh)
+  if (active?.projectId===projectId) return active.done
+  const done=Promise.allSettled([refreshInventory(false),refreshOverview(true),refreshRepository(projectId,false,true),
+    request(undefined,undefined,true)]).then(()=>{
+    if (read(manualRefresh)?.done===done) set(manualRefresh,null)
   })
-  manualRefresh={projectId,done}
+  set(manualRefresh,{projectId,done})
   return done
 }
 const snapshotStore=observations<DashboardSnapshot>()
@@ -542,6 +545,7 @@ function receive(next: DashboardSnapshot) {
   const report=read(overview)
   snapshotStore.replace(next,!current || !samePayload(snapshotContent(current),snapshotContent(next)) ||
     !samePayload(workflowContent(current,report),workflowContent(next,report)))
+  let followup:Promise<void>|undefined
   if (next.repositoryId && next.repositoryId===read(selectedProject)) {
     const cachedOrigin=read(repositoryRead)?.activity?.repository.toLowerCase()
     const nextOrigin=repositoryOrigin(next)
@@ -550,11 +554,12 @@ function receive(next: DashboardSnapshot) {
     const changedNode=sameProject && !!current.issueRepository && current.issueRepository.nodeId!==next.issueRepository?.nodeId
     const changedOrigin=previousOrigin!==nextOrigin && (!nextOrigin || nextOrigin!==cachedOrigin)
     if (observationsStarted && (changedNode || changedOrigin)) {
-      void refreshRepository(next.repositoryId,true)
+      followup=refreshRepository(next.repositoryId,true)
     }
   }
   reconcileOperatorSelection()
   void alignSelectedProfile()
+  return followup
 }
 
 function repositoryOrigin(data:DashboardSnapshot) {
@@ -575,7 +580,7 @@ async function request(action?: Extract<DashboardAction,{type:'emergencyStop'|'s
   if (read(error)) set(error, '')
   try {
     const answer = action ? await plugin.request('dashboard.action', action) : await plugin.request('dashboard.get',fresh?{refresh:true}:{})
-    if (version===panelVersion) receive(answer)
+    if (version===panelVersion) await receive(answer)
   } catch (cause) {
     if (version===panelVersion && (action?.type!=='selectRepository' || action.repositoryId===read(selectedProject)))
       set(error, cause instanceof Error ? cause.message : String(cause))
@@ -652,7 +657,7 @@ export function setup(ctx: PanelContext) {
   readingOverview=false
   observationsStarted=false
   inventoryPending=undefined
-  manualRefresh=undefined
+  set(manualRefresh,null)
   overviewScope=undefined
   loadedOverviewScope=undefined
   overviewVersion++
@@ -749,6 +754,7 @@ export function setup(ctx: PanelContext) {
   start()
   return ()=>{
     if (operatorPanel!==ctx) return
+    set(manualRefresh,null)
     syncFocusedProject=undefined
     pendingProfile=null
     const prior=binding
@@ -1225,7 +1231,7 @@ async function alignSelectedProfile() {
   if (coordinator.repositoryId!==id) await request({type:'selectRepository',repositoryId:id})
 }
 function displayProject(id:string|null,refresh=true) {
-  manualRefresh=undefined
+  set(manualRefresh,null)
   pendingProfile=null
   set(projectMenu,null)
   set(selectedProject,id)
@@ -1580,8 +1586,12 @@ export default function Panel() {
               if (read(openIntent)) { resetOperatorSelection(); reconcileOperatorSelection() }
               set(drawer,tab ? null : 'activity')
             }}>{tab ? 'Back to dashboard' : 'Activity'}</Button>}
-          <IconButton icon="refresh" label="Refresh" variant="ghost" size="sm" disabled={read(inventoryLoading)}
-            onPress={refreshManually}/>
+          <Box width={28} height={28} shrink={false} align="center" justify="center">
+            {read(manualRefresh) ?
+              <Spinner label="Refreshing" labelHidden/> :
+              <IconButton icon="refresh" label="Refresh" variant="ghost" size="sm" disabled={read(inventoryLoading)}
+                onPress={refreshManually}/>}
+          </Box>
         </Row>
       </Row>
       {stopProject && <Button disabled={stopPending} onPress={()=>request({type:'emergencyStop',projectId:stopProject})}>{stopLabel}</Button>}

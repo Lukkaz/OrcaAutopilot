@@ -75,7 +75,7 @@ async function setup(temp: string) {
   const head = git(path,'rev-parse','HEAD')
   const author: Workspace = {id:'w',kind:'worktree',projectId:'p',hostId:'local',branch:'refs/heads/' + localBranch,path}
   const workspaces = [author]
-  const state = {agent:'waiting' as AgentState, reviewerStartedAt:5, foreign:false, sameWorkspace:false}
+  const state = {agent:'waiting' as AgentState, reviewerStartedAt:5, foreign:false, sameWorkspace:false, replaced:false}
   const removed: string[] = []
   const prompts: string[] = []
   const host = {async call(method: string, input: Record<string,string>) {
@@ -109,7 +109,7 @@ async function setup(temp: string) {
   },undefined,undefined,async (workspace,_agent,prompt) => {
     prompts.push(prompt)
     return {terminal:workspace.id === 'r' ? 'reader' : 'writer',paneKey:'pane',operation:'operation'}
-  })
+  },async target=>state.replaced ? 'replacement' : target.id)
   async function launch() {
     task.reviewer = await execution.launch(config,task,'review')
     task.terminals.push(task.reviewer)
@@ -418,6 +418,23 @@ test('cleanup verifies both worktrees before removal and preserves unrelated pan
   assert.ok(f.task.cleanupJournal?.w.confirmed)
   await f.execution.cleanup(f.config,f.task)
   assert.deepEqual(f.removed,['r','w'])
+}))
+
+test('owned cleanup keeps a paused Git operation even with a clean working directory', () => localReview(async f => {
+  await f.launch()
+  f.state.agent='done'
+  const gitDir=git(f.workspaces[0].path,'rev-parse','--absolute-git-dir')
+  await writeFile(join(gitDir,'BISECT_START'),'main\n')
+  await assert.rejects(f.execution.cleanup(f.config,f.task),/unfinished Git operation/)
+  assert.deepEqual(f.removed,[])
+}))
+
+test('a replacement native instance between preflight and removal preserves both checkouts', () => localReview(async f => {
+  await f.launch()
+  f.state.agent='done'
+  await assert.rejects(f.execution.cleanup(f.config,f.task,undefined,async()=>{ f.state.replaced=true }),/instance changed/)
+  assert.deepEqual(f.removed,[])
+  assert.equal(f.task.cleanupJournal?.r.instance,'r')
 }))
 
 test('recovers a removed reviewer from a durable intent after an interrupted checkpoint', () => localReview(async f => {

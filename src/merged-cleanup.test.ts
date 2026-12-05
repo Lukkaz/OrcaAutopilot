@@ -101,7 +101,7 @@ for(const change of ['new commit','dirty file']) integration('keeps the worktree
     if (method==='terminal.list') return {terminals:[],truncated:false}
     throw Error('Unexpected host call')
   }}
-  const execution=createExecution({host} as unknown as OrcaWorkerApi,async()=>{removed=true})
+  const execution=createExecution({host} as unknown as OrcaWorkerApi,async()=>{removed=true},undefined,undefined,undefined,async target=>target.id)
   const task:PipelineTask={workspace:'w',number:1,pr:2,localBranch:branch,branch,title:'Feature',head:f.head,approvedHead:f.head,
     authoredHead:f.head,dependsOn:[],phase:'cleanup',attempts:0,activity:[],terminals:[],createdBranches:{w:f.proof}}
   await assert.rejects(execution.cleanup({projectId:'p',repository,id:'run',base,agent:'codex',maxRemediations:0},task,undefined,async()=>{

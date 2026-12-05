@@ -196,10 +196,15 @@ test('deep issue refresh is demand-driven, coalesces repeated presses and keeps 
     await view.post('dashboard.inventoryChanged',inventory)
     assert.deepEqual(after,['five'])
     const refreshing=view.press({label:'Refresh'})
-    await started
     const repeat=view.press({label:'Refresh'})
+    await started
+    await new Promise(resolve=>setTimeout(resolve,0))
+    assert.ok(view.find({type:'Spinner',label:'Refreshing'}))
+    assert.equal(view.find({type:'IconButton',label:'Refresh'}),null)
     release!()
     await Promise.all([refreshing,repeat])
+    assert.equal(view.find({type:'Spinner',label:'Refreshing'}),null)
+    assert.equal(view.find({type:'IconButton',label:'Refresh'})?.disabled,false)
     assert.deepEqual(after,['five','five'])
     assert.deepEqual(flags.work,[{projectId:'one'},{projectId:'one'},{projectId:'one',refresh:true}])
     assert.deepEqual(flags.overview,flags.work)
@@ -1565,6 +1570,31 @@ test('locked coordinator leaves other projects inspectable and All targets emerg
   await view.press({text:/Emergency stop.*Example/})
   assert.deepEqual(actions,[{type:'emergencyStop',projectId:'one'}])
   await view.unmount()
+})
+
+test('manual refresh waits for the last All field after another read fails, then enables retry',async()=>{
+  let finish!:()=>void, entered!:()=>void
+  const slow=new Promise<void>(resolve=>{finish=resolve})
+  const started=new Promise<void>(resolve=>{entered=resolve})
+  const view=await mount(panel,{host:mockHost({requests:{
+    'dashboard.get':async input=>{if(input?.refresh){entered();await slow}return fresh},
+    'dashboard.overview':async input=>{
+      if(input?.refresh) throw Error('Overview temporarily unavailable')
+      return {observedAt:1,partial:false,projects:[]}
+    },
+    'dashboard.inventory':()=>inventory
+  }})})
+  try {
+    const refresh=view.press({label:'Refresh'})
+    await started
+    await new Promise(resolve=>setTimeout(resolve,0))
+    assert.ok(view.find({type:'Spinner',label:'Refreshing'}))
+    assert.equal(view.find({label:'Refresh'}),null)
+    finish()
+    await refresh
+    assert.equal(view.find({type:'Spinner',label:'Refreshing'}),null)
+    assert.equal(view.find({type:'IconButton',label:'Refresh'})?.disabled,false)
+  } finally {finish();await view.unmount()}
 })
 
 test('failed inventory can refresh without selecting a project',async()=>{
