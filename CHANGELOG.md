@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.22
+
+- Pressing Refresh shows a muted rotating indicator until the dashboard fields and the visible page have finished refreshing. The control becomes available again after success or failure.
+- Before retiring its own merged worktrees, Autopilot now rechecks the Orca workspace instance, selected workspace, schedules, tabs and sessions.
+
 ## 0.1.21
 
 - Branches show one percentage and one completion estimate. Comparable work still in progress contributes to the timing model. Issue completion and PR merge estimates retain their own labels.
