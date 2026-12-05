@@ -68,10 +68,19 @@ if (mode==='capture') {
     if (r.repo!==plan.repo || r.number!==plan.number || r.checkpoint!==plan.checkpoint || r.revision!==plan.revision) throw Error('Mismatched trial records')
     const row={repo:r.repo,number:r.number,ageSeconds:(r.issuedAt-r.opened)/1000}
     if (r.issuedAt<r.checkpoint || r.issuedAt>=r.checkpoint+minute) {rows.push({...row,status:'outside checkpoint minute'});continue}
-    if (!r.eta) {rows.push({...row,status:r.error?'read failed':'no forecast'});continue}
-    const {repository,viewer}=await inspect(r.repo,r.number,'number baseRefName mergedAt '+pullGoalFields)
+    if (r.error) {rows.push({...row,status:'read failed'});continue}
+    const fields=r.eta ? 'number baseRefName mergedAt '+pullGoalFields : 'number state createdAt closedAt'
+    const {repository,viewer}=await inspect(r.repo,r.number,fields)
     if (repository.id!==r.repositoryId || viewer.id!==r.viewerId) throw Error('Trial repository or viewer changed')
-    const p=repository.pullRequest,g=completedGoal(p,r.repo,repository.defaultBranchRef.name,Date.now())
+    const p=repository.pullRequest
+    if (!r.eta) {
+      const closedAt=Date.parse(p?.closedAt)
+      const closedBefore=p?.number===r.number && Date.parse(p.createdAt)===r.opened &&
+        ['CLOSED','MERGED'].includes(p.state) && closedAt>=r.opened && closedAt<=r.checkpoint
+      rows.push({...row,status:closedBefore ? 'closed before checkpoint' : 'no forecast'})
+      continue
+    }
+    const g=completedGoal(p,r.repo,repository.defaultBranchRef.name,Date.now())
     if (!g || g.opened!==r.opened || g.issue!==r.issue || g.closed<=r.issuedAt || g.merged<=r.issuedAt) {
       const issue=p?.goalIssue?.nodes?.find(i=>i.number===r.issue && i.repository?.nameWithOwner?.toLowerCase()===r.repo)
       const pending=issue?.state==='OPEN' && (p.state==='OPEN' || p.state==='MERGED' && Date.parse(p.mergedAt)>r.issuedAt)
