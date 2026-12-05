@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.25
+
+- The project picker includes visible Git repositories and folders from paired Orca servers. Search by project or server name and select a registration to see where it is hosted. The local scheduler keeps its current project.
+
 ## 0.1.24
 
 - Workstation cards show connection status. Refreshes keep existing workstation and task data visible until replacements arrive.

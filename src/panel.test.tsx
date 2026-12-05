@@ -1130,6 +1130,42 @@ test('origin replacement removes the previous repository from All and the select
   await view.unmount()
 })
 
+test('shared server projects can be selected and searched by server without changing the local coordinator', async () => {
+  const shared={...local,id:'shared-orchard',name:'Orchard',local:false,sharedServer:'Studio',
+    workspaces:null,working:null,waiting:null,partial:true}
+  const projects=[{...local,name:'Orchard'}, shared, {...shared,id:'second-orchard',sharedServer:'Office'}]
+  const inventories:unknown[]=[]
+  const actions:DashboardAction[]=[]
+  const repoReads:string[]=[]
+  const overviewReads:(string|undefined)[]=[]
+  const view=await mount(panel,{host:mockHost({requests:{
+    'dashboard.get':()=>fresh,'dashboard.inventory':input=>{inventories.push(input);return {projects,partial:false}},
+    'dashboard.overview':input=>{overviewReads.push(input?.projectId);return {projects:[],partial:false,observedAt:1}},
+    'dashboard.repositoryActivity':input=>{repoReads.push(input.projectId);return ordinary()},
+    'dashboard.action':action=>{actions.push(action);return fresh}
+  }})})
+  await chooseProject(view,'Orchard (Studio)')
+  assert.equal(view.valueOf(projectSelect),'project:shared-orchard')
+  assert.ok(view.find({text:'Orchard is shared by Studio.'}))
+  assert.equal(view.find(activityButton),null)
+  assert.equal(view.find(workFilter),null)
+  assert.deepEqual(inventories,[undefined])
+  await view.press({label:'Refresh'})
+  assert.deepEqual(inventories,[undefined,{refresh:true}])
+  await view.select(projectSelect,'search')
+  await view.type(projectField,'office',{replace:true})
+  await view.submit(projectField)
+  assert.ok(view.find({text:'Orchard is shared by Office.'}))
+  assert.deepEqual(actions,[])
+  assert.deepEqual(repoReads,[])
+  assert.ok(overviewReads.every(id=>!id))
+  await chooseProject(view,'Orchard')
+  assert.equal(view.valueOf(projectSelect),'project:one')
+  assert.ok(view.find(activityButton))
+  assert.deepEqual(view.errors,[])
+  await view.unmount()
+})
+
 test('the first interaction is a native dropdown; browsing and optional search preserve the active coordinator', async () => {
   const projects = [
     {...local,id:'ten',name:'Project 10'}, {...local,id:'z',name:'Alpha',local:false},

@@ -44,6 +44,8 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
   let localName='Studio 2'
   const worker = await mountWorker({ default(orca) {
     runtime = register(orca, {
+      sharedProjectReader:()=>async()=>({partial:true,projects:[{id:'paired:north:orchard',name:'Orchard',kind:'git',
+        sharedServer:'North',local:false,hidden:false,partial:true,workspaces:null,working:null,waiting:null}]}),
       revealOperatorPanel:async ()=>{},
       localName: async()=>localName,
       repositoryActivity: async repo=>{
@@ -183,6 +185,9 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
     if (mode === 'observe') {
       assert.equal(samples.filter(sample=>sample!==undefined).length,0)
       const inventory=await worker.request('dashboard.inventory')
+      assert.deepEqual(inventory.projects.map(p=>p.name),['Local','Remote','Orchard'])
+      assert.equal(inventory.directoryPartial,true)
+      await assert.rejects(worker.request('dashboard.action',{type:'selectRepository',repositoryId:'paired:north:orchard'}),/Unknown local Git repository/)
       assert.equal(inventory.localStation?.name,localName)
       assert.ok(inventory.localStation!.at<=Date.now())
       const repository = onboarded.issueRepository!

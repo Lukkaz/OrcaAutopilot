@@ -1,5 +1,9 @@
 # Implementation status
 
+## Paired-server project picker (0.1.25)
+
+On Windows with Orca 1.4.287 and Node 26.12.1, `orca environment list --json` identified a paired server and `orca repo list --environment <server-id> --json` returned four project registrations. On the working tree based on `8785ceb`, `orca plugin test <probe-directory>` mounted the Autopilot worker and panel with a simulated local project and live paired-server discovery. The dropdown included the local project and the server-qualified remote project. Selecting the remote entry displayed its server without issuing a local repository activity request.
+
 ## 0.1.22 refresh feedback and owned cleanup
 
 On Windows with Orca 1.4.287, `orca plugin test` at `94030d7` held the visible issue-page continuation open after inventory had returned. Refresh stayed unavailable through that read. A separate All-view test failed one read and delayed another, then verified that Refresh returned after the last read settled. In an offscreen replay of the captured panel trees, the installed native renderer ran its rotation animation at 360 and 740 pixels. The indicator stayed centered at the button’s original position and used the theme’s muted foreground.

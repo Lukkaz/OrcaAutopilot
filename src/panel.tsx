@@ -167,6 +167,7 @@ function overviewContent(report:Overview) {
 }
 async function refreshOverview(fresh=false) {
   const selected=read(selectedProject)
+  if (selected && read(inventory)?.projects.some(p=>p.id===selected && p.sharedServer)) return
   if (!panelVisible() || readingOverview && overviewScope===selected && !fresh) return
   const version=++overviewVersion
   overviewScope=selected
@@ -290,19 +291,23 @@ function inventoryUpdate(value: ProjectInventory) {
   return followup
 }
 let inventoryPending:Promise<void>|undefined
-function refreshInventory(announce=true) {
+function refreshInventory(announce=true,fresh=false):Promise<void>|undefined {
   if (!panelVisible()) return
-  if (inventoryPending) return inventoryPending
-  const pending=readInventory(announce).finally(()=>{if (inventoryPending===pending) inventoryPending=undefined})
+  if (inventoryPending) {
+    if (!fresh) return inventoryPending
+    const generation=panelVersion
+    return inventoryPending.then(()=>{if (generation===panelVersion) return refreshInventory(announce,true)})
+  }
+  const pending=readInventory(announce,fresh).finally(()=>{if (inventoryPending===pending) inventoryPending=undefined})
   inventoryPending=pending
   return pending
 }
-async function readInventory(announce:boolean) {
+async function readInventory(announce:boolean,fresh:boolean) {
   const version = inventoryVersion
   const generation = panelVersion
   if (announce) set(inventoryLoading,true)
   try {
-    const value = await plugin.request('dashboard.inventory')
+    const value = fresh ? await plugin.request('dashboard.inventory',{refresh:true}) : await plugin.request('dashboard.inventory')
     if (version === inventoryVersion) await inventoryUpdate(value)
   } catch (cause) {
     if (version === inventoryVersion) {
@@ -316,8 +321,10 @@ function refreshManually() {
   const projectId=read(selectedProject)
   const active=read(manualRefresh)
   if (active?.projectId===projectId) return active.done
-  const done=Promise.allSettled([refreshInventory(false),refreshOverview(true),refreshRepository(projectId,false,true),
-    request(undefined,undefined,true)]).then(()=>{
+  const shared=read(inventory)?.projects.some(p=>p.id===projectId && p.sharedServer)
+  const reads=[refreshInventory(false,true)]
+  if (!shared) reads.push(refreshOverview(true),refreshRepository(projectId,false,true),request(undefined,undefined,true))
+  const done=Promise.allSettled(reads).then(()=>{
     if (read(manualRefresh)?.done===done) set(manualRefresh,null)
   })
   set(manualRefresh,{projectId,done})
@@ -1488,12 +1495,13 @@ function selectedWork(project:Project|undefined, workflows:{repository?:string;t
 
 function projectOptions(projects: Project[]) {
   const names = new Intl.Collator(env.locale, { sensitivity:'base', numeric:true })
-  const ordered = [...projects].sort((a,b) => names.compare(a.name,b.name) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-  return [{value:'all',label:'All'}, ...ordered.map((p,i) => {
-    const ambiguous = names.compare(p.name,'All') === 0 ||
-      (i > 0 && names.compare(p.name,ordered[i-1].name) === 0) ||
-      (i+1 < ordered.length && names.compare(p.name,ordered[i+1].name) === 0)
-    const label = ambiguous ? p.name+' ('+(p.local?'local':'remote')+', '+p.kind+', '+p.id+')' : p.name
+  const ordered = projects.map(p=>({p,name:p.sharedServer ? p.name+' ('+p.sharedServer+')' : p.name}))
+    .sort((a,b) => names.compare(a.name,b.name) || (a.p.id < b.p.id ? -1 : a.p.id > b.p.id ? 1 : 0))
+  return [{value:'all',label:'All'}, ...ordered.map(({p,name},i) => {
+    const ambiguous = names.compare(name,'All') === 0 ||
+      (i > 0 && names.compare(name,ordered[i-1].name) === 0) ||
+      (i+1 < ordered.length && names.compare(name,ordered[i+1].name) === 0)
+    const label = ambiguous ? name+' ('+(p.local?'local':'remote')+', '+p.kind+', '+p.id+')' : name
     return {value:'project:'+p.id,label}
   })]
 }
@@ -1591,7 +1599,7 @@ export default function Panel() {
       <Row justify="between" align="center" gap="xs" wrap>
         <Row gap="sm" align="center">{glyph('assets/autopilot.png',28)}<Stack gap="none"><Heading>Autopilot</Heading><Text muted size="xs">Team dashboard</Text></Stack></Row>
         <Row gap="xs" align="center">
-          {project && <Button variant="ghost" size="sm" icon={tab?undefined:'activity'}
+          {project && !project.sharedServer && <Button variant="ghost" size="sm" icon={tab?undefined:'activity'}
             onPress={()=>{
               if (read(openIntent)) { resetOperatorSelection(); reconcileOperatorSelection() }
               set(drawer,tab ? null : 'activity')
@@ -1613,7 +1621,10 @@ export default function Panel() {
     {read(inventoryError) && <Card title="Inventory unavailable"><Text>{read(inventoryError)}</Text></Card>}
     {selected && !all && read(inventoryLoading) && <Spinner label="Loading project inventory"/>}
     {selected && !project && all && <Text muted>The current inventory does not include this project.</Text>}
-    {!data && (!tab || !project) && aggregateDashboard(all,current,selected,project)}
+    {project?.sharedServer ? <Card title={project.kind==='git' ? 'Shared Git repository' : 'Shared folder'}>
+      <Text>{project.name+' is shared by '+project.sharedServer+'.'}</Text>
+      <Text muted>Workspace and agent activity are unavailable in this view.</Text>
+    </Card> : !data && (!tab || !project) && aggregateDashboard(all,current,selected,project)}
     {data && !tab && <Stack key={project!.id} gap="md">
       {metricStrip(tasks,work,measured || !data.onboarded,true,project!.id,all,roster ?? undefined,queueTasksComplete(data,shared,at))}
       <Separator/>
@@ -1627,7 +1638,7 @@ export default function Panel() {
         {policyRow('assets/merge.png','Quality-gated merging',queue && !stale ? 'Automatic' : data.mode === 'automatic' ? 'Unavailable' : modeLabels[data.mode],queue && !stale ? 'success' : 'neutral')}
       </Stack>
     </Stack>}
-    {project && tab==='activity' && projectActivity(work.sources[0]?.activity.repository ?? (data ? repositoryOrigin(data) : undefined),
+    {project && !project.sharedServer && tab==='activity' && projectActivity(work.sources[0]?.activity.repository ?? (data ? repositoryOrigin(data) : undefined),
       work.sources[0]?.activity,data,{loading:work.loading,unavailable:work.unavailable})}
     {data && intent && tab==='presence' && presenceSettings(data,intent)}
     {data?.issueRepository && intent && tab==='readiness' && studioReadiness(intent,pending)}
