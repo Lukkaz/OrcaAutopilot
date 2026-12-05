@@ -1,6 +1,6 @@
 // Walk-forward evaluation of the issue ETA conditional on an eligible PR at +20m.
-import {readFileSync} from 'node:fs'
-import {resolve,join} from 'node:path'
+import {existsSync,readFileSync} from 'node:fs'
+import {dirname,resolve,join} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {completedGoal,isOpenGoal,pullGoalModel,goalHistoryLimit} from '../src/pull-goal.ts'
 import {checkpointHistoryPages,checkpointTrace,checkpointState,mergeTime} from '../src/checkpoint-eta.ts'
@@ -20,6 +20,16 @@ const readTime=s=>typeof s==='string' ? Date.parse(s) : NaN
 function active(p,at) {
   if (readTime(p.createdAt)>at || readTime(p.mergedAt)<=at) return false
   if (!p.prHistory?.nodes || p.prHistory.pageInfo?.hasNextPage!==false) return false
+  if (process.env.CHECKPOINT_OPENING_ONLY==='1' || process.env.CHECKPOINT_ARCHIVED_INPUTS==='1') {
+    if (p.prHistory.nodes.some(e=>e.__typename==='BaseRefChangedEvent')) return false
+    let isOpen=true
+    for (const e of p.prHistory.nodes) {
+      if (!(readTime(e.createdAt)<=at)) continue
+      if (e.__typename==='ClosedEvent' || e.__typename==='MergedEvent') isOpen=false
+      if (e.__typename==='ReopenedEvent') isOpen=true
+    }
+    return isOpen
+  }
   if (p.prHistory.nodes.some(e=>['ReopenedEvent','BaseRefChangedEvent'].includes(e.__typename))) return false
   return !(readTime(p.closedAt)<=at)
 }
@@ -63,7 +73,17 @@ function run(file,recentIds) {
   const snapshot=JSON.parse(readFileSync(file,'utf8'))
   if (!snapshot.collection?.complete) throw Error('Incomplete corpus: '+file)
   const repo=snapshot.data.repository,name=repo.nameWithOwner.toLowerCase(),base=repo.defaultBranchRef.name
-  const panel=snapshot.collection.outcomeCutoff ? 'mature' : 'recent'
+  const panel=snapshot.collection.cutoff.slice(0,10)
+  const archivedPath=join(dirname(file),'archived-reviews.json')
+  const archivedInputs=process.env.CHECKPOINT_ARCHIVED_INPUTS==='1'
+  if (archivedInputs && !existsSync(archivedPath)) throw Error('Missing archived review sidecar: '+archivedPath)
+  const reviewsAtOpening=archivedInputs ? JSON.parse(readFileSync(archivedPath,'utf8')).archivedReviews : {}
+  function reviewsAt(p,at) {
+    const page=reviewsAtOpening[name+'/'+p.number]
+    if (!page || page.pageInfo?.hasNextPage!==false || page.totalCount!==page.nodes?.length) return p.checkpointReviews
+    const visible=page.nodes.filter(r=>readTime(r.createdAt)<=at).sort((a,b)=>readTime(a.createdAt)-readTime(b.createdAt))
+    return {nodes:visible.slice(0,8),pageInfo:{hasNextPage:visible.length>8}}
+  }
   // The collector requested a common timeline including draft transitions.
   for (const p of repo.pulls.nodes) {
     const h=p.prHistory
@@ -87,7 +107,7 @@ function run(file,recentIds) {
     if (inFold) open++
     const projection=projections.get(p.number)
     if (!projection || !isOpenGoal(projection,name,base)) continue
-    const target={...projection,isDraft:checkpointState(checkpointTrace(p),at).draft,checkpointReviews:p.checkpointReviews}
+    const target=process.env.CHECKPOINT_OPENING_ONLY==='1' ? projection : {...projection,isDraft:checkpointState(checkpointTrace(p),at).draft,checkpointReviews:reviewsAt(p,at)}
     const past=merged.filter(q=>readTime(q.mergedAt)<=at),page=past.slice(0,goalHistoryLimit)
     const extra=past.slice(goalHistoryLimit,goalHistoryLimit+100*checkpointHistoryPages)
     const older=extra.flatMap(q=>completedGoal(q,name,base,at) ?? [])
@@ -110,8 +130,11 @@ function run(file,recentIds) {
     if (currentJournal.length>256) currentJournal.pop()
     if (previousJournal.length>256) previousJournal.pop()
     if (!inFold) continue
-    if (name===overlap?.nameWithOwner.toLowerCase() && seen.has(p.number) || panel==='mature' && recentIds.has(name+'/'+p.number)) {overlapTargets++;continue}
-    results.push({name,pull:p.number,opened,outcome,model:current.record.modelEta,archive:current.record.simpleEta,linkWitness:witnessed(p,at,name),context:current.contextual,
+    if (name===overlap?.nameWithOwner.toLowerCase() && seen.has(p.number) || snapshot.collection.outcomeCutoff && recentIds.has(name+'/'+p.number)) {overlapTargets++;continue}
+    // This is a lower bound because PRs opened before the archive may also be open.
+    const definitelyOpen=rows.filter(q=>active(q,at) && !q.prHistory.nodes.some(e=>
+      ['ClosedEvent','ReopenedEvent'].includes(e.__typename) && readTime(e.createdAt)<=at)).length
+    results.push({name,pull:p.number,opened,outcome,overOpenLimit:definitelyOpen>30,model:current.record.modelEta,archive:current.record.simpleEta,linkWitness:witnessed(p,at,name),context:current.contextual,
       current:current.eta,previous:old.eta,simple:duration===undefined ? undefined : opened+duration,
       bounded:bounded===undefined ? undefined : opened+bounded})
   }
@@ -125,7 +148,7 @@ function score(rows,key) {
 function report(rows) {
   const paired=rows.filter(r=>r.current && r.simple && r.outcome)
   const old=rows.filter(r=>r.current && r.previous && r.outcome)
-  return {targets:rows.length,verified:rows.filter(r=>r.outcome).length,issued:rows.filter(r=>r.current).length,
+  return {targets:rows.length,overOpenLimit:rows.filter(r=>r.overOpenLimit).length,verified:rows.filter(r=>r.outcome).length,issued:rows.filter(r=>r.current).length,
     current:score(rows,'current'),simple:score(rows,'simple'),
     paired:{current:score(paired,'current'),simple:score(paired,'simple'),bounded:score(paired,'bounded')},
     priorPaired:{current:score(old,'current'),previous:score(old,'previous')},
@@ -165,6 +188,6 @@ function uncertainty(rows) {
   return {clusters:blocks.length,medianImprovement95PercentMinutes:[rounded(deltas[Math.floor(deltas.length*.025)]),
     rounded(deltas[Math.floor(deltas.length*.975)])]}
 }
-console.log(JSON.stringify({split,checkpointMinutes:20,repositories:samples.map(({results,...s})=>({...s,...report(results)})),
+console.log(JSON.stringify({split,archivedInputs:process.env.CHECKPOINT_ARCHIVED_INPUTS==='1',openingOnly:process.env.CHECKPOINT_OPENING_ONLY==='1',checkpointMinutes:20,repositories:samples.map(({results,...s})=>({...s,...report(results)})),
   panels:Object.fromEntries([...new Set(samples.map(s=>s.panel))].map(p=>[p,report(samples.filter(s=>s.panel===p).flatMap(s=>s.results))])),
   combined:report(all),uncertainty:uncertainty(all),witnessed:report(all.filter(r=>r.linkWitness)),...(process.env.CHECKPOINT_EVAL_ROWS==='1' && {forecasts:all})},null,2))

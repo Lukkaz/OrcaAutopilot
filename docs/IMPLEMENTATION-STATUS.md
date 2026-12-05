@@ -1,5 +1,36 @@
 # Implementation status
 
+## Repository median comparison at PR age 20 minutes
+
+The estimator frozen at `6571851` predicts the time when the verified linked issue closes. From PR age 20 to 40 minutes it compares completed PRs which were still open at the same age. It weights earlier issue closures using the opening author's identity, the age of the issue when the PR opened, draft transitions and whether another human had submitted a review by that age. A review submission supplies timing context. GitHub's review decision still controls the approval milestone.
+
+The estimator measures each historical wait in both wall time and the repository's weekly pattern of merge activity. It forecasts from the weighted median and the midpoint of the shortest interval containing half the weight. It shrinks that estimate toward the repository median when the effective number of peers is small. Same-base merges without linked issues can inform working hours. Only verified linked-issue closures supply completion outcomes. The tracked activity read can cache up to four additional pages of 100 merged PRs beyond the initial 60. The journal compares the new forecast with the repository median using only previously scored forecasts from this estimator. Existing milestone, rework and issue closure handling still applies.
+
+### Chronological test
+
+The first panel took the latest 1,000 consecutively opened PRs per repository through December 5, 2026 at 17:00 UTC from microsoft/vscode, microsoft/TypeScript, microsoft/playwright and angular/components. The October panel took 500 per repository through October 1. After freezing the model and scoring those panels, the independent replication took 1,000 per repository through June 30 from microsoft/vscode, microsoft/playwright, github/gh-aw and zed-industries/zed. The three panels included 10,000 records, or 9,118 distinct PRs, across all PR states. Outcomes were observed through the December cutoff. In each repository and panel the oldest 60% by opening time supplied development data or warm-up. The newest 40% supplied the holdout. Scoring excluded targets from the earlier VS Code study and duplicates across panels. Angular contributed zero qualifying completions under the existing same-repository PR rule.
+
+The unrestricted comparator uses the median opening-to-issue-closure duration of every earlier verified completion in that repository whose PR survived beyond 20 minutes. It accepts even one prior observation. A second comparator uses the same 180-day and 460-merged-PR limits as the new estimator. Both see the target at exactly 20 minutes. Past outcome times must precede the checkpoint to train a model or influence forecast selection. The replay orders past merged candidates by merge time as a proxy for their historical update ordering.
+
+| Held-out sample | PRs forecast by both | Median error, new / unrestricted median | Mean error, new / unrestricted median | Within one hour, new / unrestricted median |
+| --- | ---: | ---: | ---: | ---: |
+| December | 76 | 475 / 495 min | 1,201 / 1,205 min | 10 / 6 |
+| October | 25 | 149 / 161 min | 1,414 / 1,431 min | 6 / 5 |
+| Independent June replication | 84 | 58 / 75 min | 954 / 954 min | 43 / 33 |
+| All distinct scored PRs | 185 | 150 / 195 min | 1,117 / 1,122 min | 59 / 44 |
+
+The new estimator issued forecasts for 185 of the 195 held-out cases with a verified closure. The unrestricted median issued 194. On the 185 shared cases the bounded repository median missed by 231 minutes at the median. On the 158 cases also forecast by the previous estimator (`9d586f9`), median error fell from 161 to 123 minutes. The pooled 95% repo-week block-bootstrap interval for the median improvement over the unrestricted baseline spanned −53 to +178 minutes across 18 time blocks. Results varied by repository. For example, the June sample improved from 76 to 38 minutes on 35 VS Code PRs and worsened from 50 to 58 minutes on 40 github/gh-aw PRs.
+
+The timing replay assumes an eligible PR with the observed issue link. Of the 185 pairs, 156 had dated closing-link evidence by the checkpoint. Their median errors were 123 minutes for the model and 161 for the unrestricted median. The dashboard also requires a complete open-PR scan to bind a branch. At least 110 paired cases exceeded its 30-open-PR limit. On the 75 remaining paired cases, median error was 123 versus 205 minutes. The archive cannot certify the complete live feed, mergeability or CI policy for these cases either. Live display coverage and prospective dashboard accuracy must be measured from actual observations.
+
+The first frozen run excluded PRs that reopened later and could represent review status as unknown because reviews submitted later filled the eight-review page. It scored 100 cases in the initial panels (432 / 434 minutes) and 81 in the independent panel (63 / 77 minutes). The table uses the frozen predictor with corrected checkpoint inputs. It determines open/closed state from events through minute 20 and reconstructs the first eight reviews actually created by that point from complete archived histories for all 40 truncated pages. Cohort membership and point forecasts were recalculated without fitting new model parameters.
+
+### Reproduction and integration
+
+On Windows with Node 26.12.1, GitHub CLI 2.103.3 and Orca 1.4.287, set `CHECKPOINT_ARCHIVED_INPUTS=1` and run `node scripts/evaluate-checkpoint-eta.mjs holdout <previous-src> <previous-vscode-snapshot> <twelve-corpus-files...>`. The previous source directory contains the unmodified `pull-goal.ts`, `pr-forecast-journal.ts`, `pr-milestones.ts`, `completion-median.ts` and `activity-time.ts` from `9d586f9`. Each panel directory includes its `archived-reviews.json` sidecar. Set `CHECKPOINT_EVAL_ROWS=1` to include per-PR predictions. The snapshots, input hashes, collectors and scored results are retained outside the checkout under the local application data directory in `OrcaAutopilot/eta-replay`.
+
+At `6571851`, `node <temp>/issue-eta-checkpoint-live-smoke.mjs` used a synthetic eligible PR aged 25 minutes and read live public microsoft/playwright history. The initial query and four production history pages returned 400 distinct older PRs with zero errors across five requests. The parser accepted 78 verified closures with draft and review evidence and 206 merge times. This read was separate from the accuracy test. After `npm ci`, `npm run verify` passed 598 plugin tests, 18 script tests, five panel renders and TypeScript checks.
+
 ## CI and review progress through issue closure
 
 At `b6f4d72`, a verified issue-linked PR on the default base can earn progress when named required checks pass and when GitHub reports that required review has passed. The read checks the PR number, head SHA and repository identity across requests. It checks app identity for app-bound CI. A failed check or a request for changes leaves work outstanding. Waiting alone earns no credit. The last step is the linked issue's verified completed closure.
