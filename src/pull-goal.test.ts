@@ -136,6 +136,33 @@ test('a recent verified green head can support a closure range after a long in-f
   assert.equal(run(current,history,[current,peer,...[7,8,9,10].map(i=>checked(longOpen(i,700),now-50*minute))]).goalForecastRange,undefined)
 })
 
+test('a supported checkpoint on a waiting CI gate records paired ETAs and preserves earned progress',()=>{
+  function withCheck(p:ReturnType<typeof pull>,state:string) {
+    const opened=Date.parse(p.createdAt)
+    const check={__typename:'CheckRun',name:'tests',startedAt:iso(opened+minute),status:state,
+      completedAt:state==='COMPLETED' ? iso(opened+35*minute) : null,conclusion:state==='COMPLETED' ? 'SUCCESS' : null}
+    return {...p,headRefOid:sha,milestoneHeadEvents:{nodes:[],pageInfo:{hasNextPage:false}},
+      milestoneReviews:{nodes:[],totalCount:0,pageInfo:{hasNextPage:false}},
+      milestoneCommits:{totalCount:1,nodes:[{commit:{oid:sha,statusCheckRollup:{contexts:{
+        nodes:[check],totalCount:1,pageInfo:{hasNextPage:false}}}}}]}}
+  }
+  const current=withCheck(longOpen(1,20),'IN_PROGRESS')
+  const history=[50,70,90,110].map((minutes,i)=>withCheck(pull(i+2,minutes),'COMPLETED'))
+  const policy={checks:[{name:'tests'}],approvals:0,known:true,specialReview:false}
+  const run=()=>pullGoalModel(repository,'main',current,history,now,true,[current],[],{live:true,policy,stageOnly:true})
+  const observed=run()
+  assert.equal(observed.goalSteps?.ci,'waiting')
+  assert.equal(observed.goalSteps?.passedChecks,0)
+  assert.equal(observed.goalForecastRange?.cohort,'checkpoint')
+  assert.equal(observed.repositoryMedian?.eta,now+60*minute)
+  const check=current.milestoneCommits.nodes[0].commit.statusCheckRollup.contexts.nodes[0]
+  Object.assign(check,{status:'COMPLETED',completedAt:iso(now-minute),conclusion:'FAILURE'})
+  const failed=run()
+  assert.equal(failed.goalSteps?.ci,'rework')
+  assert.equal(failed.goalForecastRange,undefined)
+  assert.equal(failed.repositoryMedian,undefined)
+})
+
 test('unresolved comparable peers bound the intake median without becoming completed samples',()=>{
   const current=pull(1)
   const run=(peerAge:number)=>pullGoalModel(repository,'main',current,history(),now,true,[current,longOpen(8,peerAge)])
