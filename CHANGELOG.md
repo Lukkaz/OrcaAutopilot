@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.26
+
+- Branch progress shows the branch and percentage above the bar, with assignment details below on the left and the ETA on the right. PR and CI status stay in the task pipeline.
+
 ## 0.1.25
 
 - The project picker includes visible Git repositories and folders from paired Orca servers. Search by project or server name and select a registration to see where it is hosted. The local scheduler keeps its current project.

@@ -437,10 +437,10 @@ test('an exact PR head updates the calendar estimate and expires stage evidence 
     assert.equal(reads,1)
     now=at+12*60_000-1
     await view.post('dashboard.inventoryChanged',directory)
-    assert.ok(view.find({type:'Text',text:'PR #144'}))
+    assert.ok(view.find({type:'Text',text:'release'}))
     now++
     await view.post('dashboard.inventoryChanged',directory)
-    assert.equal(view.find({type:'Text',text:'PR #144'}),null)
+    assert.equal(view.find({type:'Text',text:'release'}),null)
     assert.equal(reads,2)
   } finally {Date.now=clock;await view?.unmount()}
 })

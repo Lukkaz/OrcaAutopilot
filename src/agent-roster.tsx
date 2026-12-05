@@ -2,7 +2,6 @@ import {pagedSection} from './item-pager'
 import { atom, Box, Heading, Image, read, Row, set, Stack, Text, type Tone } from 'orca'
 import { assignmentRoles, branchProgress, compactEffort, type BranchEvidence, type BranchGoal } from './assignment-effort'
 import {branchFreshFor} from './forecast-display'
-import type {BranchPull} from './repository-activity'
 import type { DashboardTask, OverviewProject, Ownership, ProjectInventory, StationBranch } from './protocol'
 
 export type RosterStation = { key:string; title:string; detail:string; state:string; tone:Tone; observedAt?:number; assigned?:number;
@@ -48,17 +47,6 @@ const branchesPerPage = 3
 type BranchRow = {station:string; branch:string; projectId:string; project:string; provider?:string; task?:DashboardTask; claimed:boolean;
   evidence?:BranchEvidence; sessionKey?:string}
 
-function branchStage(pr:BranchPull,base:string,pulls:readonly BranchPull[],repository:string) {
-  const ci:Record<string,string>={PENDING:'CI running',FAILURE:'CI failed',SUCCESS:'CI passed'}
-  const reviews:Record<string,string>={REVIEW_REQUIRED:'Awaiting review',CHANGES_REQUESTED:'Changes requested'}
-  const target=pr.base!==base && base ? (pulls.some(other=>!other.merged &&
-    other.headRepository===repository && other.headRefName===pr.base) ?
-    'Waiting for '+pr.base+' to merge' : 'Targets '+pr.base) : undefined
-  const merge={conflict:'Merge conflict',blocked:'Merge blocked',behind:'Branch behind base'}
-  return [(pr.draft?'Draft PR #':'PR #')+pr.number,ci[pr.checks],reviews[pr.review],pr.baseStatus && merge[pr.baseStatus],target]
-    .filter(Boolean).join(' · ')
-}
-
 function issueProgress(project:Project|undefined, issue:number|undefined, now:number, branch?:string):BranchGoal|undefined {
   const activity=project?.repositoryActivity
   if (!project || !activity || activity.repository.toLowerCase()!==project.repository.toLowerCase() ||
@@ -69,16 +57,15 @@ function issueProgress(project:Project|undefined, issue:number|undefined, now:nu
   const matches=branch ? pulls.filter(p=>!p.merged && p.headRepository===repository && p.headRefName===branch) : []
   const pr=matches.length===1 && matches[0].branchIssue &&
     (!issue || issue===matches[0].branchIssue && matches[0].issues.includes(issue)) ? matches[0] : undefined
-  const stage=matches.length===1 ? (pr ? '' : 'Observed ')+branchStage(matches[0],activity.base,pulls,repository) :
-    matches.length ? 'Open PRs '+matches.map(p=>'#'+p.number).join(', ') : undefined
+  const hasPull=matches.length>0
   issue ??= pr?.branchIssue
   if (!issue) {
     if (matches.length===1 && matches[0].goalLinkMissing) {
       const observed=matches[0]
-      return {stage,pull:observed.number,mergeWindow:observed.prMergeForecast,timingHint:observed.base!==activity.base ?
+      return {hasPull,pull:observed.number,mergeWindow:observed.prMergeForecast,timingHint:observed.base!==activity.base ?
         'PR merge timing depends on the base branch.' : 'PR merge ETA needs more comparable history.'}
     }
-    if (stage) return {stage}
+    if (hasPull) return {hasPull}
     return
   }
   const row=activity.issues.find(item=>item.number===issue) ?? activity.branchEvidence?.issues.find(item=>item.number===issue)
@@ -87,7 +74,7 @@ function issueProgress(project:Project|undefined, issue:number|undefined, now:nu
   const counts=row?.subIssues ?? pr?.goalChecklist
   const checklist=counts && Number.isSafeInteger(counts.total) && Number.isSafeInteger(counts.completed) &&
     counts.total>0 && counts.completed>=0 && counts.completed<=counts.total ? counts : undefined
-  if (!stage && !checklist) return row ? {issue,timingHint:'Issue #'+issue+' has no measured completion estimate.'} : undefined
+  if (!hasPull && !checklist) return row ? {issue,timingHint:'Issue #'+issue+' has no measured completion estimate.'} : undefined
   const task=project.tasks.find(t=>t.issue==='#'+issue)
   const gated=(checklist && checklist.completed===checklist.total) || task && (project.policy?.mode!=='automatic' ||
     !assignmentRoles.has(task.state) || task.effortState || task.dependencies.length>0)
@@ -102,8 +89,8 @@ function issueProgress(project:Project|undefined, issue:number|undefined, now:nu
     pr?.checks==='PENDING' ? 'Completion timing depends on pending checks.' :
     pr?.review==='CHANGES_REQUESTED' ? 'Completion timing depends on review changes.' :
     pr?.goalEligible && !checklist ? 'Too few comparable issue completions for an ETA.' : undefined
-  return {issue,checklist,stage,window,timingHint,forecastRemaining:forecast ? 100-forecast.percentComplete : undefined, samples:forecast?.samples,
-    eta:gated ? undefined : forecast?.eta ?? (checklist && (!stage || pr?.goalEligible) ? row?.goalEta : undefined)}
+  return {issue,checklist,hasPull,window,timingHint,forecastRemaining:forecast ? 100-forecast.percentComplete : undefined, samples:forecast?.samples,
+    eta:gated ? undefined : forecast?.eta ?? (checklist && (!hasPull || pr?.goalEligible) ? row?.goalEta : undefined)}
 }
 
 export function compactTeamRoster(stations:readonly RosterStation[], projects:readonly Project[], inventory:ProjectInventory|null,
@@ -204,8 +191,8 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
     const linkedTask=issue && issue.repository.toLowerCase()===project?.repository.toLowerCase()
     const goal=issueProgress(project,linkedTask ? issue.number : undefined,now,session.branch) ??
       (linkedTask ? {issue:issue.number} : undefined)
-    if (goal?.closed || (!goal?.stage && !linkedTask && !session.dispatchedTask)) continue
-    if (session.state!=='working' && !(projectId && (goal?.issue || goal?.stage))) continue
+    if (goal?.closed || (!goal?.hasPull && !linkedTask && !session.dispatchedTask)) continue
+    if (session.state!=='working' && !(projectId && (goal?.issue || goal?.hasPull))) continue
     if (session.terminalId && linked.has(sessionKey(session.projectId,session.workspaceId,session.terminalId))) continue
     rows.push({station:'local',branch:session.branch,projectId:session.projectId,project:projectNames.get(session.projectId) ||
       project?.repository || 'Unknown project',provider:session.provider,claimed:false,sessionKey:JSON.stringify([session.workspaceId,session.terminalId]),
@@ -223,8 +210,8 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
       const at=report.at ?? station.observedAt
       if (at===undefined || at>now || now-at>=branchFreshFor) continue
       const goal=issueProgress(project,report.issue,now,report.branch) ?? (report.issue ? {issue:report.issue} : undefined)
-      if (goal?.closed || (!report.issue && !goal?.stage && !report.dispatchedTask)) continue
-      if (report.state && !(projectId && (goal?.issue || goal?.stage))) continue
+      if (goal?.closed || (!report.issue && !goal?.hasPull && !report.dispatchedTask)) continue
+      if (report.state && !(projectId && (goal?.issue || goal?.hasPull))) continue
       const key=reportKey(station.key,project.repository,report.branch,report.provider)
       if (reported.has(key)) continue
       reported.add(key)
@@ -247,7 +234,7 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
   for (const members of byBranch.values()) {
     const activeBar=members.some(({evidence})=>evidence && !evidence.state && !evidence.goal?.closed &&
       branchProgress(evidence,now).remaining!==undefined)
-    if (members.some(row=>row.evidence?.goal?.stage)) pullRequests.push(members)
+    if (members.some(row=>row.evidence?.goal?.hasPull)) pullRequests.push(members)
     else if (activeBar) measured.push(members)
     else other.push(members)
   }
@@ -267,33 +254,38 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
     {pagedSection(page,pages,changePage,branches.slice(start,start+branchesPerPage).map((members,i)=>{
       const row=members[0]
       const unmanaged=new Map<string,Map<string,number>>()
-      const individual=(m:BranchRow)=>!!(m.task || m.evidence?.goal?.issue || m.evidence?.goal?.stage || m.evidence?.state)
+      const individual=(m:BranchRow)=>!!(m.task || m.evidence?.goal?.issue || m.evidence?.goal?.hasPull || m.evidence?.state)
       for (const member of members) if (!individual(member)) {
         const providers=unmanaged.get(member.station) ?? new Map<string,number>()
         const name=providerName(member.provider) || 'Unknown agent'
         providers.set(name,(providers.get(name) ?? 0)+1)
         unmanaged.set(member.station,providers)
       }
+      const heading=projectId===undefined && row.claimed && row.task?.role==='reviewer' ? 'Under review · '+row.branch : row.branch
+      const entries=members.flatMap((member,index)=>{
+        if (!individual(member)) return []
+        const provider=providerName(member.provider)
+        const task=member.task
+        const issue=task?.issue ?? (member.evidence?.goal?.issue ? '#'+member.evidence.goal.issue : undefined)
+        const details=projectId===undefined ? [row.project,provider,issue] :
+          [issue,provider,task && assignmentRoles.get(task.state),stationByKey.get(member.station)?.title]
+        return [{key:task?.id ?? JSON.stringify([member.station,member.sessionKey,provider,index]),
+          detail:details.filter(Boolean).join(' · '),evidence:member.evidence}]
+      })
+      for (const [station,providers] of unmanaged) {
+        const detail=[projectId===undefined && row.project,
+          [...providers].map(([name,count])=>count===1?name:name+' ×'+count).join(', '),
+          projectId!==undefined && stationByKey.get(station)?.title].filter(Boolean).join(' · ')
+        entries.push({key:station,detail,evidence:members.find(member=>member.station===station && !individual(member))?.evidence})
+      }
       return <Box key={JSON.stringify([row.station,row.projectId,row.branch])} gap="xs" minWidth={0}>
       {projectId===undefined && (i===0 || branches[start+i-1][0].station!==row.station) &&
         <Row gap="xs" align="center"><Box width={16} height={16} shrink={false}>
           <Image src="assets/workstation.png" size="full" fit="contain" alt=""/></Box>
           <Text weight="semibold" size="sm" truncate>{stationByKey.get(row.station)?.title}</Text></Row>}
-      <Text size="sm" weight="medium" truncate>{projectId===undefined && row.claimed && row.task?.role==='reviewer'?'Under review · '+row.branch:row.branch}</Text>
-      {members.map((member,index)=>{
-        if (!individual(member)) return null
-        const provider=providerName(member.provider)
-        const task=member.task
-        const issue=task?.issue ?? (member.evidence?.goal?.issue ? '#'+member.evidence.goal.issue : undefined)
-        const detail=projectId===undefined ? [row.project,provider,issue] :
-          [issue,provider,task && assignmentRoles.get(task.state),stationByKey.get(member.station)?.title]
-        return <Box key={task?.id ?? JSON.stringify([member.station,member.sessionKey,provider,index])}>
-          {compactEffort(detail.filter(Boolean).join(' · '),projectId!==undefined,member.evidence,now)}</Box>
-      })}
-      {[...unmanaged].map(([station,providers])=><Box key={station}>{compactEffort([projectId===undefined && row.project,
-        [...providers].map(([name,count])=>count===1?name:name+' ×'+count).join(', '),
-        projectId!==undefined && stationByKey.get(station)?.title].filter(Boolean).join(' · '),projectId!==undefined,
-        members.find(member=>member.station===station && !individual(member))?.evidence,now)}</Box>)}
+      {entries.map(({key,detail,evidence},index)=><Box key={key}>
+        {compactEffort(index===0 ? heading : undefined,detail,projectId!==undefined,evidence,now)}
+      </Box>)}
     </Box>}),{height:212,gap:'xs'})}
     {branches.length===0 && <Text muted size="sm">{projectId===undefined ? 'No active branches reported.' : locallyIdle ?
       'No local agents are working on a branch in '+selectedName+'.' : 'No active branches reported for '+selectedName+'.'}</Text>}

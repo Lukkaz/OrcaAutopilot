@@ -425,9 +425,13 @@ test('both rosters show one whole-issue median until it expires or the agent wai
   const run=session('atlas','w',{branch:'delivery'})
   for (const v of [await compact([p],[run]),await selectedBranches([p],[run])]) {
     try {
-      assert.ok(v.find({text:'40%'}))
       assert.equal(v.find({type:'Progress',label:/6 completed issues/})?.props.value,40)
-      assert.ok(v.find({text:'ETA 40 min left'}))
+      const detail=v.find({text:'Branch progress'}) ? '#9 · Codex · '+station.title : 'Atlas · Codex · #9'
+      const eta='ETA 40 min left'
+      const labels=['40%',detail,eta]
+      const order=v.findAll({}).filter(node=>node.type==='Progress' || node.type==='Text' && labels.includes(node.text))
+      assert.deepEqual(order.map(node=>node.type==='Progress' ? 'bar' : node.text),['40%','bar',detail,eta])
+      assert.equal(v.find({type:'Row',text:detail+' '+eta+' If this commit merges'})?.props.justify,'between')
     } finally {await v.unmount()}
   }
   const stale=await selectedBranches([{...p,repositoryActivity:{...p.repositoryActivity!,observedAt:now-13*minute}}],[run])
@@ -508,7 +512,7 @@ test('PR branches precede issue-only work and unassigned worktrees stay hidden',
   }
 })
 
-test('both views identify exact draft PR stages for unlinked native and shared branches',async()=>{
+test('both views use draft PRs to identify branch issues and omit PR status from progress rows',async()=>{
   const now=Date.now()
   const prs=[212,206,205].map((number,i)=>({
     number,title:'Feature',url:'',author:'dev',head:'a'.repeat(40),headRefName:'feat/'+i,headRepository:'studio/atlas',
@@ -521,7 +525,12 @@ test('both views identify exact draft PR stages for unlinked native and shared b
   const stations=[station,{...station,key:'other',observedAt:now,branchReports:[{projectId:'atlas',branch:'feat/2',provider:'codex'}]}]
   for (const view of [await compact([projectRow],runs,stations),await selectedBranches([projectRow],runs,{stations})]) {
     try {
-      for (const {number} of prs) assert.ok(view.find({text:'Draft PR #'+number+' · CI running'}))
+      const selected=!!view.find({type:'Heading',text:'Branch progress'})
+      for (const {branchIssue} of prs) {
+        const issue='#'+branchIssue
+        assert.ok(view.find({text:selected ? issue+' · Codex · '+station.title : 'Atlas · Codex · '+issue}))
+      }
+      assert.equal(view.find({type:'Text',text:/PR #|Draft|CI running/}),null)
       assert.equal(view.findAll({text:'Completion timing depends on pending checks.'}).length,3)
       assert.equal(view.find({type:'Progress'}),null)
     } finally { await view.unmount() }
@@ -530,7 +539,8 @@ test('both views identify exact draft PR stages for unlinked native and shared b
   data.pulls=[{...ordinary,branchIssue:undefined}]
   const partial=await selectedBranches([projectRow],runs,{stations})
   try {
-    assert.ok(partial.find({text:'Observed Draft PR #212 · CI running'}))
+    assert.ok(partial.find({text:'Codex · '+station.title}))
+    assert.equal(partial.find({type:'Text',text:/PR #|Draft|Observed branch match|CI running/}),null)
     assert.equal(partial.find({type:'Progress'}),null)
   } finally { await partial.unmount() }
   data.pulls=prs

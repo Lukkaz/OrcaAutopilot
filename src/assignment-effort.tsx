@@ -15,7 +15,7 @@ export type BranchGoal = {
   closed?:boolean
   forecastRemaining?:number
   samples?:number
-  stage?:string
+  hasPull?:boolean
   checklist?:{completed:number;total:number}
   eta?:number
 }
@@ -48,7 +48,7 @@ export function branchProgress({goal,state}:BranchEvidence={},now:number) {
   return {remaining,modeledEta}
 }
 
-export function compactEffort(detail:string, wrapDetail:boolean, evidence:BranchEvidence|undefined, now:number) {
+export function compactEffort(heading:string|undefined, detail:string, wrapDetail:boolean, evidence:BranchEvidence|undefined, now:number) {
   const {goal,state}=evidence ?? {}
   const {remaining,modeledEta}=branchProgress(evidence,now)
   const counts=goal?.checklist
@@ -63,13 +63,17 @@ export function compactEffort(detail:string, wrapDetail:boolean, evidence:Branch
   else if (counts && !goal?.completedGoal) label+=', '+counts.completed+' of '+counts.total+' sub-issues closed'
   else if (samples) label+=', estimated calendar time from issue creation to closure, based on '+samples+' completed issues'
   return <Stack gap="xs">
-    {goal?.stage && <Text size="xs" muted>{goal.stage}</Text>}
-    <Row gap="xs" align="center">
-      <Box grow minWidth={0}><Text size="xs" muted truncate={!wrapDetail}>{detail}</Text></Box>
+    {(heading || remaining!==undefined) && <Row gap="xs" align="center" justify={heading ? 'between' : 'end'}>
+      {heading && <Box grow minWidth={0}><Text size="sm" weight="medium" truncate>{heading}</Text></Box>}
       {remaining!==undefined && <Box shrink={false}><Text size="xs" muted>{remaining+'%'}</Text></Box>}
-    </Row>
+    </Row>}
     {remaining!==undefined && <Progress label={label} labelHidden value={remaining}/>}
-    <Text size="xs" muted>{timing}</Text>
-    {modeledEta && goal?.window?.cohort==='green-head' && <Text size="xs" muted>If this commit merges</Text>}
+    <Row gap="sm" align="start" justify="between">
+      <Box grow minWidth={0}><Text size="xs" muted truncate={!wrapDetail}>{detail}</Text></Box>
+      <Box align="end" shrink={false} maxWidth="60%">
+        <Text size="xs" muted>{timing}</Text>
+        {modeledEta && goal?.window?.cohort==='green-head' && <Text size="xs" muted>If this commit merges</Text>}
+      </Box>
+    </Row>
   </Stack>
 }
