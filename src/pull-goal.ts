@@ -1,4 +1,5 @@
 import { sourceTime } from './activity-time.ts'
+import { completionMedian } from './completion-median.ts'
 
 export const goalHistoryLimit=60
 
@@ -50,6 +51,7 @@ function linked(value:unknown, repository:string, base:string) {
 export type GoalForecastRange = {
   cohort:'green-head'|'similar-intake'
   issueStartedAt:number
+  eta:number
   etaLow:number
   etaHigh:number
   samples:number
@@ -116,8 +118,9 @@ function historicalRange(group:Cohort, landmark:number, issueStartedAt:number, n
   // supported opening-age forecast. Require five independent completed peers there.
   if (samples<(cohort==='green-head' ? 5 : 3) || censored>=samples) return
   const etaLow=landmark+Math.min(...group.survivors), etaHigh=landmark+Math.max(...group.survivors)
-  if (etaHigh-now>7*day) return
-  return {etaLow,etaHigh,samples,censored,cohort,issueStartedAt}
+  const duration=completionMedian(group.survivors,group.censored)
+  if (duration===undefined || landmark+duration-now>7*day) return
+  return {eta:landmark+duration,etaLow,etaHigh,samples,censored,cohort,issueStartedAt}
 }
 
 type GoalModel = {

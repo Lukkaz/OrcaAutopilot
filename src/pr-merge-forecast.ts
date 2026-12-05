@@ -1,4 +1,5 @@
 import { sourceTime } from './activity-time.ts'
+import { completionMedian } from './completion-median.ts'
 import { goalHistoryLimit } from './pull-goal.ts'
 
 type Row = Record<string, unknown>
@@ -64,7 +65,7 @@ function ordinaryReviews(pr:Row) {
 }
 
 const day=86_400_000
-export type PullMergeEstimate = {prOpenedAt:number; etaLow:number; etaHigh:number; samples:number}
+export type PullMergeEstimate = {prOpenedAt:number; eta:number; samples:number}
 
 /** Conditional calendar time from PR creation to merge. The caller certifies a
  * complete open window and a unique active head before exposing this estimate.
@@ -126,13 +127,7 @@ export function estimatePullMerge(rawOpenPr:unknown, rawMergedNodes:unknown, raw
   }
   if (!foundCurrent) return
 
-  // Bound the central half of the surviving cohort. For the lower quartile,
-  // place unresolved peers at their current ages. For the upper quartile,
-  // their eventual merges could be later than every measured outcome.
-  durations.sort((a,b)=>a-b)
-  const lower=[...durations,...unresolved].sort((a,b)=>a-b)
-  const high=durations[Math.ceil(0.75*lower.length)-1]
-  if (high===undefined || prOpenedAt+high-observedAt>7*day) return
-  const low=lower[Math.ceil(0.25*lower.length)-1]
-  return {prOpenedAt,etaLow:prOpenedAt+low,etaHigh:prOpenedAt+high,samples:durations.length}
+  const duration=completionMedian(durations,unresolved)
+  if (duration===undefined || duration-age>7*day) return
+  return {prOpenedAt,eta:prOpenedAt+duration,samples:durations.length}
 }

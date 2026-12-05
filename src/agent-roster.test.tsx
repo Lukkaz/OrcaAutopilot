@@ -1,6 +1,6 @@
 import {Stack} from 'orca'
 import {assert,mount,test,type TreeSnapshot} from 'orca/testing'
-import {compactTeamRoster,projectActiveBranches,type RosterStation} from './agent-roster'
+import {compactTeamRoster,projectActiveBranches,resetBranchPage,type RosterStation} from './agent-roster'
 import type {DashboardTask,OverviewProject,Ownership,ProjectInventory} from './protocol'
 import type {NativeSession} from './protocol'
 
@@ -416,18 +416,18 @@ test('All uses the canonical origin activity window for a session on a second ch
   try { assert.equal(v.find({type:'Progress'})?.props.value,25) } finally { await v.unmount() }
 })
 
-test('both rosters retain compact branch goals and show the observed whole-issue interval only while it is current',async()=>{
+test('both rosters show one whole-issue median until it expires or the agent waits',async()=>{
   const now=Date.now(), minute=60_000
   const pr={number:50,head:'a'.repeat(40),headRefName:'delivery',headRepository:'studio/atlas',branchIssue:9,base:'main',
     draft:false,merged:false,review:'APPROVED',checks:'SUCCESS',issues:[9],goalEligible:true as const,
-    goalForecastRange:{issueStartedAt:now-60*minute,etaLow:now+15*minute,etaHigh:now+60*minute,samples:6,censored:0,cohort:'green-head' as const}}
+    goalForecastRange:{issueStartedAt:now-60*minute,eta:now+40*minute,etaLow:now+15*minute,etaHigh:now+60*minute,samples:6,censored:0,cohort:'green-head' as const}}
   const p=project('atlas',[],[],{repositoryActivity:{...activity([]),partial:true,branchEvidence:{issues:[],pulls:[pr]}}})
   const run=session('atlas','w',{branch:'delivery'})
   for (const v of [await compact([p],[run]),await selectedBranches([p],[run])]) {
     try {
-      assert.ok(v.find({text:'20–50%'}))
-      assert.equal(v.find({type:'Progress',label:/6 completed issues/})?.props.value,50)
-      assert.ok(v.find({text:'ETA 15–60 min left'}))
+      assert.ok(v.find({text:'40%'}))
+      assert.equal(v.find({type:'Progress',label:/6 completed issues/})?.props.value,40)
+      assert.ok(v.find({text:'ETA 40 min left'}))
     } finally {await v.unmount()}
   }
   const stale=await selectedBranches([{...p,repositoryActivity:{...p.repositoryActivity!,observedAt:now-13*minute}}],[run])
@@ -437,23 +437,49 @@ test('both rosters retain compact branch goals and show the observed whole-issue
     assert.equal(waiting.find({type:'Progress'}),null)
     assert.ok(waiting.find({text:'Waiting · ETA paused'}))
   } finally {await waiting.unmount()}
+  const expired={...pr,goalForecastRange:{...pr.goalForecastRange,eta:now-minute}}
+  const old=await compact([{...p,repositoryActivity:{...activity([]),pulls:[],branchEvidence:{pulls:[expired],issues:[]}}}],[run])
+  try {assert.equal(old.find({type:'Progress'}),null)} finally {await old.unmount()}
   const checklist={...pr,goalForecastRange:undefined,goalChecklist:{completed:1,total:4}}
   const counted=await compact([{...p,repositoryActivity:{...activity([]),branchEvidence:{pulls:[checklist],issues:[]}}}],[run])
   try {assert.equal(counted.find({type:'Progress'})?.props.value,75)} finally {await counted.unmount()}
+})
+
+test('both rosters put working branches with a bar first across stations and page boundaries',async()=>{
+  const p=project('atlas',[],[],{repositoryActivity:activity([9])})
+  const linkedIssue={repository:'studio/atlas',number:9}
+  const runs=['a','b','c','d','y'].map(branch=>session('atlas',branch,{branch,...(branch==='y'?{linkedIssue}:{})}))
+  runs.push(session('atlas','hold',{branch:'00-paused',state:'waiting',linkedIssue}))
+  const stations=[station,{...station,key:'peer',observedAt:Date.now(),branchReports:[
+    {projectId:'atlas',branch:'z',provider:'codex',issue:9}]}]
+  for (const mountView of [()=>compact([p],runs,stations),()=>selectedBranches([p],runs,{stations})]) {
+    resetBranchPage()
+    const v=await mountView()
+    try {
+      const names=v.findAll({type:'Text'}).map(node=>node.text).filter(name=>['a','b','c','d','y','z','00-paused'].includes(name))
+      assert.deepEqual(names.slice(0,2),['y','z'])
+      assert.equal(v.findAll({text:'25%'}).length>=2,true)
+      await v.press({text:'Next items'})
+      assert.equal(v.find({text:'y'}),null)
+      assert.equal(v.find({text:'z'}),null)
+      await v.press({text:'Previous items'})
+      assert.ok(v.find({text:'z'}))
+    } finally {await v.unmount();resetBranchPage()}
+  }
 })
 
 test('an exact PR without a closing issue has its own merge clock and never supplies the ETA for a linked issue',async()=>{
   const now=Date.now(), minute=60_000
   const pr={number:51,head:'b'.repeat(40),headRefName:'release/fix',headRepository:'studio/atlas',base:'main',
     title:'Fix',url:'',author:'pat',draft:false,merged:false,review:'NONE',checks:'PENDING',issues:[] as number[],
-    goalLinkMissing:true as const,prMergeForecast:{prOpenedAt:now-60*minute,etaLow:now+15*minute,etaHigh:now+60*minute,samples:5}}
+    goalLinkMissing:true as const,prMergeForecast:{prOpenedAt:now-60*minute,eta:now+20*minute,etaLow:now+15*minute,etaHigh:now+60*minute,samples:5}}
   const p=project('atlas',[],[],{repositoryActivity:{...activity([9],1,4),pulls:[pr]}})
   const run=session('atlas','w',{branch:'release/fix'})
   for (const v of [await compact([p],[run]),await selectedBranches([p],[run])]) {
     try {
-      assert.ok(v.find({text:'PR merge ETA 15–60 min left'}))
-      assert.ok(v.find({text:'20–50%'}))
-      assert.equal(v.find({type:'Progress',label:/PR #51 time to merge/})?.props.value,50)
+      assert.ok(v.find({text:'PR merge ETA 20 min left'}))
+      assert.ok(v.find({text:'25%'}))
+      assert.equal(v.find({type:'Progress',label:/PR #51 time to merge/})?.props.value,25)
     } finally {await v.unmount()}
   }
   const linked=await selectedBranches([p],[{...run,linkedIssue:{repository:p.repository,number:9}}])
@@ -494,7 +520,7 @@ test('both views identify exact draft PR stages for unlinked native and shared b
   try {
     assert.ok(modeled.find({text:'89%'}))
     assert.ok(modeled.find({text:'ETA 18 min left'}))
-    assert.equal(modeled.find({type:'Progress',label:/estimated calendar time from issue creation to closure, based on 6 completed issues, observed range 4–190 minutes left/})?.props.value,89)
+    assert.equal(modeled.find({type:'Progress',label:/estimated calendar time from issue creation to closure, based on 6 completed issues$/})?.props.value,89)
   } finally { await modeled.unmount() }
   data.pulls[0].goalForecast.percentComplete=0
   const starting=await compact([projectRow],runs,stations)

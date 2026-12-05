@@ -117,7 +117,7 @@ test('a recent verified green head can support a closure range after a long in-f
     issueStartedAt:now-(9*1440+90)*minute,prOpenedAt:now-9*1440*minute,shortestPrToCloseMs:102*minute,longestPrToCloseMs:102*minute})
   assert.equal(run().goalForecast,undefined)
   assert.deepEqual(run().goalForecastRange,{cohort:'green-head',samples:5,censored:1,issueStartedAt:now-(9*1440+90)*minute,
-    etaLow:now+7*minute,etaHigh:now+42*minute})
+    eta:now+22*minute,etaLow:now+7*minute,etaHigh:now+42*minute})
 
   const rejects=(edit:(p:typeof current)=>void)=>{
     const candidate=structuredClone(current)
@@ -141,7 +141,7 @@ test('unresolved comparable peers bound the intake median without becoming compl
   const run=(peerAge:number)=>pullGoalModel(repository,'main',current,history(),now,true,[current,longOpen(8,peerAge)])
   assert.deepEqual(run(5).goalForecast,forecast())
   assert.equal(run(15).goalForecast,undefined)
-  assert.deepEqual(run(15).goalForecastRange,{cohort:'similar-intake',etaLow:now+10*minute,etaHigh:now+30*minute,
+  assert.deepEqual(run(15).goalForecastRange,{cohort:'similar-intake',eta:now+20*minute,etaLow:now+10*minute,etaHigh:now+30*minute,
     samples:3,censored:1,issueStartedAt:now-100*minute})
   assert.equal(run(50).goalForecast?.eta,now+25*minute)
   assert.equal(run(50).goalForecast?.samples,3)
