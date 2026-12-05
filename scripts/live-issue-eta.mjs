@@ -73,12 +73,24 @@ if (mode==='capture') {
     if (repository.id!==r.repositoryId || viewer.id!==r.viewerId) throw Error('Trial repository or viewer changed')
     const p=repository.pullRequest,g=completedGoal(p,r.repo,repository.defaultBranchRef.name,Date.now())
     if (!g || g.opened!==r.opened || g.issue!==r.issue || g.closed<=r.issuedAt || g.merged<=r.issuedAt) {
-      rows.push({...row,status:p?.state==='OPEN'?'pending':'no verified post-forecast closure'});continue
+      const issue=p?.goalIssue?.nodes?.find(i=>i.number===r.issue && i.repository?.nameWithOwner?.toLowerCase()===r.repo)
+      const pending=issue?.state==='OPEN' && (p.state==='OPEN' || p.state==='MERGED' && Date.parse(p.mergedAt)>r.issuedAt)
+      rows.push({...row,status:pending ? 'pending' : 'no verified post-forecast closure'});continue
     }
-    rows.push({...row,status:'scored',absoluteErrorMinutes:Math.abs(r.eta-g.closed)/minute,
+    rows.push({...row,status:'scored',issue:r.issue,eta:new Date(r.eta).toISOString(),closedAt:new Date(g.closed).toISOString(),
+      absoluteErrorMinutes:Math.abs(r.eta-g.closed)/minute,
       medianErrorMinutes:r.medianEta ? Math.abs(r.medianEta-g.closed)/minute : undefined})
   }
-  const errors=rows.filter(r=>r.status==='scored').map(r=>r.absoluteErrorMinutes).sort((a,b)=>a-b)
-  console.log(JSON.stringify({enrolled:plans.length,scored:errors.length,medianAbsoluteErrorMinutes:
-    errors.length ? (errors[(errors.length-1)>>1]+errors[errors.length>>1])/2 : null,rows},null,2))
+  const scored=rows.filter(r=>r.status==='scored')
+  const paired=scored.filter(r=>Number.isFinite(r.medianErrorMinutes))
+  function median(values) {
+    if (!values.length) return null
+    values.sort((a,b)=>a-b)
+    const middle=Math.floor(values.length/2)
+    return values.length%2 ? values[middle] : (values[middle-1]+values[middle])/2
+  }
+  console.log(JSON.stringify({asOf:new Date().toISOString(),enrolled:plans.length,scored:scored.length,
+    medianAbsoluteErrorMinutes:median(scored.map(r=>r.absoluteErrorMinutes)),
+    paired:{count:paired.length,modelMedianErrorMinutes:median(paired.map(r=>r.absoluteErrorMinutes)),
+      repositoryMedianErrorMinutes:median(paired.map(r=>r.medianErrorMinutes))},rows},null,2))
 }

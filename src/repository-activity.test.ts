@@ -103,6 +103,34 @@ function linkedPullFixture() {
   return {now,at,sample,one,current,run,history,skipped}
 }
 
+test('falls back to a smaller rich read on a resource failure and retains the historical commit identity',async()=>{
+  const {current,history}=linkedPullFixture()
+  let calls=0
+  const a=await readRepositoryActivity('team/repo',async args=>{
+    calls++
+    if (calls===1) throw Error('gh operation failed (connectivity or timeout).')
+    assert.ok(args[5].includes('open:pullRequests(first:6,'))
+    assert.match(args[5],/checkpointDraft:[\s\S]*headRefOid\s*}/)
+    return JSON.stringify({data:{repository:{...repo,open:page([current]),goalHistory:{nodes:history}}}})
+  })
+  assert.equal(calls,2)
+  assert.equal(a.pulls[0].branchIssue,112)
+})
+
+test('a full raw branch index remains valid when reviewer data fills the display budget',async()=>{
+  const {current,history}=linkedPullFixture()
+  const approvals=page(Array.from({length:20},(_,i)=>({state:'APPROVED',author:{__typename:'User',login:'a'.repeat(70)+i},commit:{oid:head}})))
+  const noise=Array.from({length:29},(_,i)=>({...current,number:200+i,headRefName:'other-'+i,title:'t'.repeat(256),
+    reviewDecision:'APPROVED',latestReviews:approvals,goalIssue:{totalCount:0,nodes:[]},closingIssuesReferences:page([])}))
+  const tracking={branchNames:['feature'],branches:[],records:[],repositoryId:'R',viewerId:'V',save:async()=>{}}
+  const a=await readRepositoryActivity('team/repo',async()=>JSON.stringify({data:{viewer:{id:'V'},repository:{
+    ...repo,id:'R',open:{...page([...noise,current]),totalCount:30},goalHistory:{nodes:history}
+  }}}),tracking)
+  assert.ok(a.pulls.length<30)
+  assert.equal(a.queueCoverage,'partial')
+  assert.equal(a.pulls.find(p=>p.headRefName==='feature')?.branchIssue,112)
+})
+
 test('recovers an off-page worktree and includes unresolved peers beyond the rich activity feed',async()=>{
   const {current,at,sample,history,one}=linkedPullFixture()
   const target={...current,createdAt:at(25)}
