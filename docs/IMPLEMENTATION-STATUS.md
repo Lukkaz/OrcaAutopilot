@@ -1,6 +1,6 @@
 # Implementation status
 
-## Branch progress layout (0.1.26)
+## Branch progress layout (0.1.27)
 
 On Windows with Orca 1.4.287 and Node 26.12.1, `orca plugin test <fixture>` mounted the release checkout at `a8d8881` with its compactTeam scenario. An offscreen replay through the installed renderer measured both the percentage and the ETA ending at x=335 in a 360-pixel window and x=720 in a 745-pixel window. The assignment and ETA started four pixels below the bar. The README image uses the 360-pixel replay.
 
