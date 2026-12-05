@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Branch progress lists each active agent, including agents working on the same branch. Each row shows the ETA for the linked issue or PR, or **ETA unavailable** when a forecast is missing.
+- Workstations share changed activity every two minutes and send a heartbeat every five minutes. The local workstation appears as connected after it publishes a named report with sharing enabled.
+
 ## 0.1.27
 
 - Branch progress shows the branch and percentage above the bar, with assignment details below on the left and the ETA on the right. PR and CI status stay in the task pipeline.

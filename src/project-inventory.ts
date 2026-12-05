@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer'
+import { createHash } from 'node:crypto'
 import { display, displayBranch } from './worker-observability'
 import type { OrcaWorkerApi } from 'orca/worker'
 
@@ -27,23 +28,46 @@ export async function readWorkspaceProject(orca:OrcaWorkerApi, workspaceId?:stri
 }
 
 const histories = new WeakMap<OrcaWorkerApi, NativeTurnHistory>()
-const activeReads = new WeakMap<OrcaWorkerApi, Promise<ProjectInventory>>()
+const activeReads = new WeakMap<OrcaWorkerApi, {full?:Promise<ProjectInventory>; local?:Promise<ProjectInventory>}>()
+const localCoverage = new WeakMap<ProjectInventory, Set<string>>()
+
+export function projectPresenceInventory(inventory: ProjectInventory, projectId: string) {
+  let complete = localCoverage.get(inventory)?.has(projectId) === true
+  const agents = new Map<string, NativeSession>()
+  for (const row of inventory.nativeSessions ?? []) {
+    if (row.projectId !== projectId || row.local !== true || row.state === 'done') continue
+    const identity = row.agentKey
+    if (!identity) { complete = false; continue }
+    const prior = agents.get(identity)
+    if (!prior) agents.set(identity, row)
+    else if (prior.branch !== row.branch || prior.state !== row.state) complete = false
+  }
+  return {complete, sessions: [...agents.values()]}
+}
+
 export function readProjectInventory(orca: OrcaWorkerApi, readName?:()=>Promise<string|undefined>,
-  readLinks?:()=>Promise<LinkedIssueBinder>): Promise<ProjectInventory> {
-  const pending = activeReads.get(orca)
-  if (pending) return pending
+  readLinks?:()=>Promise<LinkedIssueBinder>, localOnly=false): Promise<ProjectInventory> {
+  const pending = activeReads.get(orca) ?? {}
+  if (pending.full) return pending.full
+  if (localOnly && pending.local) return pending.local
   let history = histories.get(orca)
   if (!history && orca.storage) {
     history = new NativeTurnHistory(orca.storage)
     histories.set(orca, history)
   }
-  const scan = scanInventory(orca, history, readName, readLinks).finally(() => activeReads.delete(orca))
-  activeReads.set(orca, scan)
+  const slot=localOnly ? 'local' : 'full'
+  const scan=(pending.local ?? Promise.resolve()).catch(()=>undefined)
+    .then(()=>scanInventory(orca, history, readName, readLinks, localOnly)).finally(()=>{
+      delete pending[slot]
+      if (!pending.full && !pending.local) activeReads.delete(orca)
+    })
+  pending[slot]=scan
+  activeReads.set(orca,pending)
   return scan
 }
 
 async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, readName?:()=>Promise<string|undefined>,
-  readLinks?:()=>Promise<LinkedIssueBinder>): Promise<ProjectInventory> {
+  readLinks?:()=>Promise<LinkedIssueBinder>, localOnly=false): Promise<ProjectInventory> {
   const [directory, listing, localStation, bindIssue] = await Promise.all([
     orca.host.call('project.list').catch(() => null),
     orca.host.call('workspace.list').catch(() => null),
@@ -71,6 +95,7 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
     branch?: string; local: boolean | null; forecastEligible: boolean; linkedIssue?: NativeSession['linkedIssue']}[] = []
   const workspaceIds = new Set<string>()
   const duplicateWorkspaces = new Set<string>()
+  const uncertain=new Set<string>()
   let nativeSessionsPartial = false
   const observations = new WeakMap<NativeSession, NativeObservation>()
   for (const workspace of listing.workspaces) {
@@ -89,17 +114,30 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
     }
     workspaceIds.add(workspace.id)
     if (project.workspaces !== null) project.workspaces++
+    const forecastEligible=project.local && project.kind==='git' && !project.hidden &&
+      workspace.hostId==='local' && workspace.kind==='worktree'
+    if (localOnly && !forecastEligible) {
+      if (project.local && project.kind==='git' && !project.hidden &&
+          (!workspace.hostId || workspace.hostId==='local')) uncertain.add(project.id)
+      continue
+    }
     jobs.push({project, workspaceId: workspace.id, workspaceName: label(workspace.name, 120) || 'Workspace',
       ...(workspace.kind==='worktree' ? displayBranch(workspace.branch) : {}),
-      forecastEligible: project.local && project.kind === 'git' && !project.hidden &&
-        workspace.hostId === 'local' && workspace.kind === 'worktree',
+      forecastEligible,
       linkedIssue: listing.truncated ? undefined : bindIssue?.(workspace), local: workspace.hostId ? workspace.hostId === 'local' : null})
   }
 
   // Keep the local count before the bounded native-session projection. A paired host
   // may report the same agents through repository presence.
-  const localCounts=new Map<string,{terminals:Set<string>;sessions:Set<string>;count:number}>()
-  const uncertain=new Set<string>()
+  const localCounts=new Map<string,Set<string>>()
+  const omitted=new Set<string>()
+  function trimSessions(length: number) {
+    for (const row of nativeSessions.slice(length)) {
+      if (row.local === true && row.state !== 'done') omitted.add(row.projectId)
+    }
+    nativeSessions.length = length
+    nativeSessionsPartial = true
+  }
   // Keep at most eight host requests in flight, including when one workspace is slow.
   let next = 0
   async function countAgents() {
@@ -110,11 +148,15 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
         const result = await orca.host.call('agents.list', {workspaceId})
         const observedAt = Date.now()
         const truncated = 'truncated' in result && result.truncated === true
+        const identifiedTerminals = new Set(result.agents.flatMap(agent =>
+          agent.sessionId && agent.terminalId ? [agent.terminalId] : []))
         const terminals = new Set<string>()
         const sessions = new Set<string>()
         const candidates: {sessionId: string; observation: NativeObservation}[] = []
         const repeatedSessions = new Set<string>()
         const repeatedTerminals = new Set<string>()
+        const identities = new Map<string, NativeSession['state']>()
+        const anonymous = new Map<string|null, number>()
         let working = 0
         let waiting = 0
         let active: NativeSession | undefined
@@ -125,14 +167,29 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
           if (duplicateSession) repeatedSessions.add(duplicateSession)
           if (agent.terminalId) terminals.add(agent.terminalId)
           if (agent.sessionId) sessions.add(agent.sessionId)
-          if (duplicateTerminal || duplicateSession) continue
+          let identity: string
+          if (agent.sessionId) identity = JSON.stringify(['session', agent.sessionId])
+          else if (agent.terminalId) {
+            if (identifiedTerminals.has(agent.terminalId)) continue
+            identity = JSON.stringify(['terminal', agent.terminalId])
+          } else {
+            // Orca supplies no durable handle for these rows. Keep separate slots per provider
+            // while excluding titles, prompts and turn timestamps from the key.
+            const slot = anonymous.get(agent.agent) ?? 0
+            anonymous.set(agent.agent, slot + 1)
+            identity = JSON.stringify(['anonymous', workspaceId, agent.agent, slot])
+          }
+          const prior=identities.get(identity)
+          if (prior) {
+            if (local && prior!==agent.state) uncertain.add(project.id)
+            continue
+          }
+          identities.set(identity,agent.state)
           if (agent.state === 'working') {
             working++
             if (local) {
-              const count=localCounts.get(project.id) ?? {terminals:new Set<string>(),sessions:new Set<string>(),count:0}
-              if (!(agent.terminalId && count.terminals.has(agent.terminalId) || agent.sessionId && count.sessions.has(agent.sessionId))) count.count++
-              if (agent.terminalId) count.terminals.add(agent.terminalId)
-              if (agent.sessionId) count.sessions.add(agent.sessionId)
+              const count=localCounts.get(project.id) ?? new Set<string>()
+              count.add(identity)
               localCounts.set(project.id,count)
             }
           }
@@ -140,6 +197,7 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
           else if (agent.state !== 'done') throw new Error('Unknown agent state')
           const row: NativeSession = {
             projectId: project.id, workspaceId, workspaceName, local, ...(branch ? {branch} : {}),
+            agentKey: createHash('sha256').update(JSON.stringify([project.id, identity])).digest('hex').slice(0,32),
             title: label(agent.task?.title, 120) || label(agent.title, 120) || null,
             ...(agent.task && {dispatchedTask:true as const}),
             provider: label(agent.agent, 80) || 'Unknown', state: agent.state, terminalId: agent.terminalId || null
@@ -170,25 +228,26 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
         project.partial = partial = true
       } finally {
         nativeSessions.sort((a, b) => priority[a.state] - priority[b.state] ||
-          a.workspaceId.localeCompare(b.workspaceId) || (a.terminalId || '').localeCompare(b.terminalId || ''))
-        if (nativeSessions.length > sessionLimit) {
-          nativeSessions.length = sessionLimit
-          nativeSessionsPartial = true
-        }
+          a.workspaceId.localeCompare(b.workspaceId) || (a.terminalId || '').localeCompare(b.terminalId || '') ||
+          (a.agentKey ?? '').localeCompare(b.agentKey ?? ''))
+        if (nativeSessions.length > sessionLimit) trimSessions(sessionLimit)
       }
     }
   }
   await Promise.all(Array.from({length: Math.min(8, jobs.length)}, countAgents))
-  for (const p of projects) if (p.local && !incomplete && !uncertain.has(p.id)) p.localWorking=localCounts.get(p.id)?.count ?? 0
+  for (const p of projects) if (p.local && !incomplete && !uncertain.has(p.id)) p.localWorking=localCounts.get(p.id)?.size ?? 0
   await history?.observe(nativeSessions.flatMap(row => observations.get(row) ?? []))
   let bytes = Buffer.byteLength(JSON.stringify({projects, partial, directoryPartial})) + 128
   for (const [index, session] of nativeSessions.entries()) {
     bytes += Buffer.byteLength(JSON.stringify(session)) + 1
     if (bytes > 160 * 1024) {
-      nativeSessions.length = index
-      nativeSessionsPartial = true
+      trimSessions(index)
       break
     }
   }
-  return {projects, ...(localStation ? {localStation} : {}), partial, directoryPartial, nativeSessions, nativeSessionsPartial: partial || nativeSessionsPartial}
+  const result = {projects, ...(localStation ? {localStation} : {}), partial, directoryPartial, nativeSessions, nativeSessionsPartial: partial || nativeSessionsPartial}
+  if (!incomplete && !directoryPartial) {
+    localCoverage.set(result, new Set(projects.filter(p => p.local && !uncertain.has(p.id) && !omitted.has(p.id)).map(p => p.id)))
+  }
+  return result
 }

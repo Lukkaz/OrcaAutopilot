@@ -1,7 +1,7 @@
 import { assert, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { JsonValue } from 'orca/worker'
-import { readProjectInventory, readWorkspaceProject } from './project-inventory'
+import { projectPresenceInventory, readProjectInventory, readWorkspaceProject } from './project-inventory'
 
 function mock(call: (method: string, input?: {workspaceId: string}) => Promise<unknown>) {
   return {host: {call}} as unknown as OrcaWorkerApi
@@ -165,11 +165,58 @@ test('native session rows expose only display metadata and deduplicate workspace
     if (method === 'workspace.list') return {workspaces:[workspace, workspace], truncated:false}
     return {agents:[agent, agent]}
   }))
-  assert.deepEqual(inventory.nativeSessions, [{workspaceId:'w0', workspaceName:'Feature', projectId:'p0',
-    branch:'team/issue-16', title:'Build v2 [redacted]', dispatchedTask:true, local:true, provider:'codex', state:'working', terminalId:'t'}])
+  const [{agentKey,...session}]=inventory.nativeSessions!
+  assert.match(agentKey!,/^[a-f0-9]{32}$/)
+  assert.deepEqual(session, {workspaceId:'w0', workspaceName:'Feature', projectId:'p0',
+    branch:'team/issue-16', title:'Build v2 [redacted]', dispatchedTask:true, local:true, provider:'codex', state:'working', terminalId:'t'})
   assert.equal(inventory.nativeSessionsPartial,false)
   assert.equal(inventory.projects[0].working,1)
   assert.equal(inventory.projects[0].workspaces,1)
+})
+
+test('agent keys follow a native session across terminal moves and distinguish same-workspace agents', async () => {
+  const workspace = {...workspaces[0],kind:'worktree',branch:'feature',hostId:'local'}
+  const agent=(sessionId:string|null,terminalId:string|null,title:string)=>({agent:'codex',state:'working',sessionId,terminalId,title})
+  let agents=[agent('native-a','first','A'),agent('native-b','first','B'),agent(null,'fallback','C'),
+    agent(null,null,'D'),agent(null,null,'E')]
+  const api=mock(async method=>{
+    if (method==='project.list') return {projects:[projects[0]],truncated:false}
+    if (method==='workspace.list') return {workspaces:[workspace],truncated:false}
+    return {agents}
+  })
+  const index=async()=>new Map((await readProjectInventory(api)).nativeSessions!.map(row=>[row.title,row.agentKey]))
+  const before=await index()
+  assert.equal(before.size,5)
+  assert.equal(new Set(before.values()).size,5)
+  assert.ok([...before.values()].every(key=>!!key && /^[a-f0-9]{32}$/.test(key)))
+  agents=[{...agents[1],terminalId:'second'},{...agents[0],terminalId:null},{...agents[2],title:'New title'},...agents.slice(3)]
+  const after=await index()
+  assert.equal(after.get('A'),before.get('A'))
+  assert.equal(after.get('B'),before.get('B'))
+  assert.equal(after.get('New title'),before.get('C'))
+  assert.equal(after.get('D'),before.get('D'))
+  assert.equal(after.get('E'),before.get('E'))
+})
+
+test('repeated strong identities across workspaces occupy one reporting slot and flag conflicting branches',async()=>{
+  let secondBranch='feature'
+  const api=mock(async (method,input)=>{
+    if (method==='project.list') return {projects:[projects[0]],truncated:false}
+    if (method==='workspace.list') return {truncated:false,workspaces:['a','b'].map(id=>({
+      id,projectId:'p0',kind:'worktree',hostId:'local',branch:id==='b' ? secondBranch : 'feature'
+    }))}
+    return {agents:[{agent:'codex',state:'working',sessionId:'shared-session',terminalId:input?.workspaceId},
+      {agent:'codex',state:'working',terminalId:'shared-terminal'}]}
+  })
+  const duplicate=await readProjectInventory(api)
+  assert.equal(duplicate.projects[0].localWorking,2)
+  assert.equal(new Set(duplicate.nativeSessions?.map(row=>row.agentKey)).size,2)
+  assert.equal(projectPresenceInventory(duplicate,'p0').sessions.length,2)
+  assert.equal(projectPresenceInventory(duplicate,'p0').complete,true)
+  secondBranch='ambiguous'
+  const ambiguous=await readProjectInventory(api)
+  assert.equal(projectPresenceInventory(ambiguous,'p0').sessions.length,2)
+  assert.equal(projectPresenceInventory(ambiguous,'p0').complete,false)
 })
 
 test('overlapping inventory reads share one scan and restarted inventory forecasts only unambiguous working sessions', async () => {

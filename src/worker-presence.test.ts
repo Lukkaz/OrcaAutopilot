@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { JsonValue } from 'orca/worker'
 import type { Station } from './protocol'
+import { maxPresenceAgents, presenceChangeInterval, presenceInterval } from './presence'
 import { register } from './worker'
 
 type Board=Map<string,Station[]>
@@ -10,21 +11,26 @@ const installation='aa967513-e2e5-4000-b106-b106a41c0bab'
 
 type InventoryFixture = {projects?:string[]; access?:Record<string,{visibility:string; writable:boolean}>; extraBranches?:string[]; singleAgent?:'working'|'waiting'|'blocked'|'done'; issues?:Record<string,number>}
 
+function agent(workspaceId:string,id:string,state:string,provider='codex') {
+  return {terminalId:workspaceId+'-'+id,agent:provider,state,title:'Private prompt',stateStartedAt:1}
+}
+
 async function desktop(board:Board,storage:Record<string,JsonValue>={},inventory:InventoryFixture={}) {
+  const projects=inventory.projects ?? ['a','b']
   const host=mockHost({capabilities:['workspace:read','agent:read','storage:own'],storage,results:{
-    'project.list':{projects:(inventory.projects ?? ['a','b']).map(id=>({id,path:id,name:id,hostId:'local',kind:'git'})),truncated:false},
+    'project.list':{projects:projects.map(id=>({id,path:id,name:id,hostId:'local',kind:'git'})),truncated:false},
     'workspace.list':{workspaces:[
       {id:'a-local',projectId:'a',branch:'refs/heads/feature/a',hostId:'local'},
       {id:'a-remote',projectId:'a',branch:'feature/remote',hostId:'ssh:studio'},
       {id:'b-local',projectId:'b',branch:'feature/b',hostId:'local'},
       ...(inventory.extraBranches ?? []).map((branch,i)=>({id:'extra-'+i,projectId:'a',branch,hostId:'local'}))
-    ].map(w=>({...w,kind:'worktree',path:'private',name:'worktree'})),truncated:false},
-    'agents.list':{agents:(inventory.singleAgent ? [{terminalId:'one',agent:'codex',state:inventory.singleAgent}] : [
-      {terminalId:'one',state:'working',agent:'codex'},
-      {terminalId:'two',state:'working',agent:'codex'},
-      {terminalId:'three',state:'waiting',agent:'claude'},
-      {terminalId:'four',state:'done',agent:'gemini'}
-    ]).map(agent=>({...agent,title:null,stateStartedAt:1}))}
+    ].filter(w=>projects.includes(w.projectId)).map(w=>({...w,kind:'worktree',path:'private',name:'worktree'})),truncated:false},
+    'agents.list':({workspaceId}:{workspaceId:string})=>({agents:inventory.singleAgent ? [agent(workspaceId,'one',inventory.singleAgent)] : [
+      agent(workspaceId,'one','working'),
+      agent(workspaceId,'two','working'),
+      agent(workspaceId,'three','waiting','claude'),
+      agent(workspaceId,'four','done','gemini')
+    ]})
   }})
   const origins:Record<string,string>={a:'team/a',b:'team/b'}
   const identityReads:string[]=[]
@@ -57,7 +63,7 @@ async function desktop(board:Board,storage:Record<string,JsonValue>={},inventory
         }
         if (own) {
           if (refuseWrites) throw new Error('Backpressure')
-          board.set(node,[own])
+          board.set(node,[...(board.get(node) ?? []).filter(row=>row.id!==own.id),own])
         }
         return board.get(node) ?? []
       },
@@ -73,6 +79,28 @@ async function desktop(board:Board,storage:Record<string,JsonValue>={},inventory
   return {worker,host,runtime,select,origins,calls,identityReads,holdRead:(wait:()=>Promise<void>)=>{nextRead=wait},storage:()=>host.data().storage as Record<string,JsonValue>,setAccount:(v:string)=>{account=v},setName:(v:string)=>{name=v},
     setNode:(v:string)=>{nodePrefix=v},setBackpressure:(v:boolean)=>{refuseWrites=v}}
 }
+
+test('a sibling checkout’s old report cannot make a private workstation appear connected',async()=>{
+  const now=Date.now()
+  const peer='99999999-0000-4000-8000-000000000000'
+  const ownB='bbbbbbbb-0000-4000-8000-000000000000'
+  const board:Board=new Map([['node-team/a',[
+    {id:installation,name:'Studio',at:now,assigned:0},
+    {id:peer,name:'Studio',at:now,assigned:1}
+  ]]])
+  const reader=await desktop(board,{
+    'engine.v1.a.team.a.installation':installation,
+    'engine.v1.b.team.a.installation':ownB
+  },{access:{'team/a':{visibility:'PUBLIC',writable:true}}})
+  reader.origins.b='team/a'
+  try {
+    const data=await reader.select('b')
+    assert.equal(data.presence?.enabled,false)
+    assert.deepEqual(data.presence?.rows.map(station=>station.id),[peer])
+    const overview=await reader.worker.request('dashboard.overview',{projectId:'b'})
+    assert.deepEqual(overview.projects[0].stations.map(station=>station.id),[peer])
+  } finally {await reader.worker.deactivate()}
+})
 
 test('a workstation stays visible during refresh until its replacement arrives',async()=>{
   const station={id:installation,name:'Before refresh',at:Date.now(),assigned:1}
@@ -111,7 +139,15 @@ test('fresh desktops exchange consented working branches while scheduler discove
     assert.equal(result.presence?.shareBranches,true)
     assert.equal(result.onboarded,false)
     assert.equal(result.status,'Idle')
-    assert.deepEqual(result.presence?.rows[0].branches,[{branch:'feature/a',provider:'codex'}])
+    const branches=result.presence?.rows[0].branches
+    assert.deepEqual(branches?.map(({agentKey,...row})=>row),[
+      {branch:'feature/a',provider:'codex'},{branch:'feature/a',provider:'codex'},
+      {branch:'feature/a',provider:'claude',state:'waiting'}
+    ])
+    assert.equal(new Set(branches?.map(row=>row.agentKey)).size,3)
+    assert.ok(branches?.every(row=>/^[a-f0-9]{32}$/.test(row.agentKey ?? '')))
+    assert.ok(!JSON.stringify(branches).includes('Private prompt'))
+    assert.ok(!JSON.stringify(branches).includes('a-local'))
     assert.equal(result.presence?.rows[0].workingAgents,2)
     assert.equal(result.localInstallation,result.presence?.rows[0].id)
     const connected=await reader.select('a')
@@ -123,7 +159,7 @@ test('fresh desktops exchange consented working branches while scheduler discove
     await Promise.all([producer.runtime.poll(),producer.runtime.poll()])
     const writes=producer.calls.filter(c=>c.own)
     assert.deepEqual(writes.map(c=>c.node),['node-team/a','node-team/a'])
-    assert.deepEqual(writes[1].own?.branches,[{branch:'feature/a',provider:'codex'}])
+    assert.deepEqual(writes[1].own?.branches,branches)
     assert.equal(writes[1].own?.workingAgents,2)
     assert.equal(writes[1].account,'viewer')
     const dashboard=producer.host.data().storage['dashboard.v1'] as {profiles:{consent:string}[]}
@@ -131,38 +167,93 @@ test('fresh desktops exchange consented working branches while scheduler discove
     await assert.rejects(producer.worker.request('dashboard.action',join))
     await producer.select('a')
     await producer.worker.request('dashboard.action',{type:'setPresence',enabled:false,repository})
+    await producer.worker.emit('agent.status.changed',{paneKey:'a-pane',workspaceId:'a-local',state:'working',receivedAt:now})
+    now+=presenceChangeInterval
+    await producer.runtime.poll()
     now+=11*60_000
     await producer.runtime.poll()
     assert.equal(producer.calls.filter(c=>c.own).length,2)
   } finally {Date.now=clock;await producer.worker.deactivate();await reader.worker.deactivate()}
 })
 
-test('a workstation reports incomplete coverage when the seventeenth active branch is omitted',async()=>{
-  const producer=await desktop(new Map(),{},{extraBranches:Array.from({length:16},(_,i)=>'extra/'+i),singleAgent:'working'})
+test('a workstation reports all captured agents and indicates overflow beyond the inventory cap',async()=>{
+  const producer=await desktop(new Map(),{},
+    {projects:['a'],extraBranches:Array.from({length:maxPresenceAgents},(_,i)=>'extra/'+i),singleAgent:'working'})
   try {
     const repository=(await producer.select('a')).presence!.target
     await producer.worker.request('dashboard.action',{type:'setPresence',repository,enabled:true,shareName:stationName,shareBranches:true})
     const sample=producer.calls.find(call=>call.own)?.own
-    assert.equal(sample?.branches?.length,16)
+    assert.equal(sample?.branches?.length,maxPresenceAgents)
     assert.equal(sample?.branchesPartial,true)
   } finally {await producer.worker.deactivate()}
 })
 
-test('a suspended session without a unique issue keeps its peer branch inventory incomplete',async()=>{
-  const cases:{inventory:InventoryFixture; partial:boolean}[]=[
-    {inventory:{singleAgent:'waiting'},partial:true},
-    {inventory:{singleAgent:'blocked'},partial:true},
-    {inventory:{singleAgent:'waiting',extraBranches:['feature/a'],issues:{'a-local':4,'extra-0':7}},partial:true},
-    {inventory:{singleAgent:'done'},partial:false}
+test('two publishing workstations keep separate agents on the same repository branch',async()=>{
+  const board:Board=new Map()
+  const first=await desktop(board)
+  const second=await desktop(board)
+  try {
+    await first.runtime.poll()
+    await second.runtime.poll()
+    const reports=board.get('node-team/a')!
+    assert.equal(new Set(reports.map(row=>row.id)).size,2)
+    assert.deepEqual(reports.map(row=>row.branches?.filter(b=>b.branch==='feature/a' && b.provider==='codex').length),[2,2])
+    const view=await second.select('a')
+    assert.equal(view.presence?.rows.length,2)
+  } finally {await first.worker.deactivate();await second.worker.deactivate()}
+})
+
+test('a failed local scan marks only the affected repository report incomplete',async()=>{
+  const access={'team/a':{visibility:'PRIVATE',writable:true},'team/b':{visibility:'PRIVATE',writable:true}}
+  const {worker,runtime,host,calls}=await desktop(new Map(),{},{access,singleAgent:'working'})
+  host.respond('agents.list',({workspaceId}:{workspaceId:string})=>{
+    if (workspaceId==='a-local') throw new Error('Inventory unavailable')
+    return {agents:[agent(workspaceId,'one','working')]}
+  })
+  try {
+    await runtime.poll()
+    assert.equal(calls.find(call=>call.node==='node-team/a')?.own?.branchesPartial,true)
+    assert.equal(calls.find(call=>call.node==='node-team/b')?.own?.branchesPartial,undefined)
+    assert.equal(calls.find(call=>call.node==='node-team/b')?.own?.branches?.length,1)
+  } finally {await worker.deactivate()}
+})
+
+test('native forecasts are shared for verified issue links and withheld on unlinked branches',async()=>{
+  const stateStartedAt=Date.now()-1_000
+  const provider=createHash('sha256').update(JSON.stringify(['codex'])).digest('hex')
+  const samples=Array.from({length:3},(_,i)=>({provider,turn:String(i).repeat(64),duration:90_000,endedAt:Date.now()-1_000}))
+  const {worker,runtime,host,calls}=await desktop(new Map(),{'native.turn-durations.v2':samples},
+    {extraBranches:['unlinked'],issues:{'a-local':42}})
+  host.respond('agents.list',({workspaceId}:{workspaceId:string})=>({
+    agents:[{...agent(workspaceId,'one','working'),sessionId:'session-'+workspaceId,stateStartedAt}]
+  }))
+  try {
+    await runtime.poll()
+    const branches=calls[0].own?.branches
+    assert.equal(branches?.length,2)
+    assert.equal(branches?.find(row=>row.issue===42)?.forecast?.samples,3)
+    assert.equal(branches?.find(row=>row.branch==='unlinked')?.forecast,undefined)
+    const inventory=await worker.request('dashboard.inventory')
+    assert.equal(inventory.nativeSessions?.find(row=>row.branch==='unlinked')?.forecast?.samples,3)
+  } finally {await worker.deactivate()}
+})
+
+test('suspended agents occupy separate branch rows with or without issue bindings',async()=>{
+  const cases:{inventory:InventoryFixture; issues:(number|undefined)[]}[]=[
+    {inventory:{singleAgent:'waiting'},issues:[undefined]},
+    {inventory:{singleAgent:'blocked'},issues:[undefined]},
+    {inventory:{singleAgent:'waiting',extraBranches:['feature/a'],issues:{'a-local':4,'extra-0':7}},issues:[4,7]},
+    {inventory:{singleAgent:'done'},issues:[]}
   ]
-  for (const {inventory,partial} of cases) {
+  for (const {inventory,issues} of cases) {
     const machine=await desktop(new Map(),{},inventory)
     try {
       const repository=(await machine.select('a')).presence!.target
       await machine.worker.request('dashboard.action',{type:'setPresence',repository,enabled:true,shareName:stationName,shareBranches:true})
       const report=machine.calls.find(call=>call.own)?.own
-      assert.deepEqual(report?.branches,[])
-      assert.equal(report?.branchesPartial,partial || undefined)
+      assert.deepEqual(report?.branches?.map(row=>row.issue),issues)
+      assert.ok(report?.branches?.every(row=>row.state===inventory.singleAgent && row.agentKey))
+      assert.equal(report?.branchesPartial,undefined)
     } finally {await machine.worker.deactivate()}
   }
 })
@@ -248,10 +339,10 @@ test('a restarted worker retains legacy name consent without publishing branches
 
 test('first poll discovers visible writable private and internal projects without selecting or onboarding',async()=>{
   const access={'team/a':{visibility:'PRIVATE',writable:true},'team/b':{visibility:'INTERNAL',writable:true}}
-  const machine=await desktop(new Map(),{'engine.v1.a.team.a.installation':installation},{access})
+  const machine=await desktop(new Map(),{'engine.v1.a.team.a.installation':installation},{access,singleAgent:'working'})
   try {
     await machine.runtime.poll()
-    assert.deepEqual(machine.calls.map(call=>[call.node,call.own?.name,call.own?.branches]),[
+    assert.deepEqual(machine.calls.map(call=>[call.node,call.own?.name,call.own?.branches?.map(({agentKey,...row})=>row)]),[
       ['node-team/a',stationName,[{branch:'feature/a',provider:'codex'}]],
       ['node-team/b',stationName,[{branch:'feature/b',provider:'codex'}]]
     ])
@@ -355,7 +446,7 @@ test('legacy anonymous and disabled records retain their disclosure after automa
   }
 })
 
-test('active projects refresh after one minute while idle projects retain their ten-minute heartbeat',async()=>{
+test('unchanged active and idle projects take the same five-minute heartbeat',async()=>{
   const clock=Date.now
   let now=clock()
   Date.now=()=>now
@@ -364,16 +455,105 @@ test('active projects refresh after one minute while idle projects retain their 
       const machine=await desktop(new Map(),{},{singleAgent})
       try {
         await machine.runtime.poll()
-        now+=59_999
+        assert.deepEqual(machine.host.callsOf('agents.list'),[{workspaceId:'a-local'},{workspaceId:'b-local'}])
+        for (let elapsed=30_000;elapsed<presenceInterval;elapsed+=30_000) {
+          now+=30_000
+          await machine.runtime.poll()
+          assert.equal(machine.calls.filter(c=>c.own).length,1)
+          assert.equal(machine.identityReads.length,2)
+          if (singleAgent==='done') assert.equal(machine.host.callsOf('agents.list').length,2)
+        }
+        now+=30_000
         await machine.runtime.poll()
-        assert.equal(machine.calls.filter(c=>c.own).length,1)
-        now+=1
-        await machine.runtime.poll()
-        assert.equal(machine.calls.filter(c=>c.own).length,singleAgent==='working' ? 2 : 1)
-        now+=10*60_000
-        await machine.runtime.poll()
-        assert.equal(machine.calls.filter(c=>c.own).length,singleAgent==='working' ? 3 : 2)
+        assert.equal(machine.calls.filter(c=>c.own).length,2)
+        if (singleAgent==='done') assert.equal(machine.host.callsOf('agents.list').length,4)
       } finally {await machine.worker.deactivate()}
     }
   } finally {Date.now=clock}
+})
+
+test('status bursts coalesce and missed events fall back to inventory, scoped to the changed publisher',async()=>{
+  const clock=Date.now
+  let now=clock()
+  Date.now=()=>now
+  const access={'team/a':{visibility:'PRIVATE',writable:true},'team/b':{visibility:'PRIVATE',writable:true}}
+  const {worker,runtime,host,calls,identityReads}=await desktop(new Map(),{},{access,singleAgent:'working'})
+  const writes=()=>calls.flatMap(call=>call.own ? [call] : [])
+  let state='working'
+  host.respond('agents.list',({workspaceId}:{workspaceId:string})=>({agents:[agent(workspaceId,'one',workspaceId==='a-local' ? state : 'working')]}))
+  const burst=()=>Promise.all(Array.from({length:12},()=>worker.emit('agent.status.changed',
+    {paneKey:'a-pane',workspaceId:'a-local',state:'done',receivedAt:now})))
+  try {
+    await runtime.poll()
+    const reads=host.callsOf('agents.list').length
+    const first=writes()[0].own
+    now+=30_000
+    state='done'
+    await burst()
+    assert.equal(host.callsOf('agents.list').length,reads)
+    assert.equal(identityReads.length,2)
+    await runtime.poll()
+    assert.equal(host.callsOf('agents.list').length,reads)
+    assert.equal(writes().length,2)
+    now+=presenceChangeInterval-30_000
+    await runtime.poll()
+    assert.deepEqual(writes().slice(2).map(call=>[call.node,call.own?.branches]),[['node-team/a',[]]])
+    assert.equal(identityReads.length,3)
+    await burst()
+    await runtime.poll()
+    assert.equal(writes().length,3)
+    state='working'
+    now+=presenceChangeInterval
+    await runtime.poll()
+    assert.deepEqual(writes().slice(3).map(call=>[call.node,call.own?.branches]),[['node-team/a',first?.branches]])
+    assert.equal(identityReads.length,4)
+    await runtime.close()
+    const localCalls=host.calls.length
+    await burst()
+    now+=presenceInterval
+    await runtime.poll()
+    assert.equal(host.calls.length,localCalls)
+    assert.equal(writes().length,4)
+  } finally {Date.now=clock;await worker.deactivate()}
+})
+
+test('an idle publisher coalesces unmapped status hints within its local sampling window',async()=>{
+  const clock=Date.now
+  let now=clock()
+  Date.now=()=>now
+  const {worker,runtime,host,calls}=await desktop(new Map(),{},{singleAgent:'done'})
+  const emit=()=>worker.emit('agent.status.changed',{paneKey:'new-pane',workspaceId:null,state:'working',receivedAt:now})
+  try {
+    await runtime.poll()
+    const reads=host.callsOf('agents.list').length
+    for (let elapsed=30_000;elapsed<presenceChangeInterval;elapsed+=30_000) {
+      now+=30_000
+      await Promise.all([emit(),emit(),emit()])
+      await runtime.poll()
+      assert.equal(host.callsOf('agents.list').length,reads)
+    }
+    host.respond('agents.list',({workspaceId}:{workspaceId:string})=>({agents:[
+      agent(workspaceId,'one',workspaceId==='a-local'?'working':'done')
+    ]}))
+    now+=30_000
+    await runtime.poll()
+    assert.equal(host.callsOf('agents.list').length,2*reads)
+    assert.deepEqual(calls.filter(call=>call.own).map(call=>call.own?.branches?.length),[0,1])
+  } finally {Date.now=clock;await worker.deactivate()}
+})
+
+test('events do not wake an unpublished public project',async()=>{
+  const access={'team/a':{visibility:'PUBLIC',writable:true}}
+  const {worker,runtime,host,calls,identityReads}=await desktop(new Map(),{},{access,projects:['a']})
+  try {
+    await runtime.poll()
+    const localReads=host.callsOf('agents.list').length
+    for (let i=0;i<5;i++) {
+      await worker.emit('agent.status.changed',{paneKey:'a-pane',workspaceId:'a-local',state:'working',receivedAt:Date.now()})
+      await runtime.poll()
+    }
+    assert.equal(calls.length,0)
+    assert.equal(identityReads.length,1)
+    assert.equal(host.callsOf('agents.list').length,localReads)
+  } finally {await worker.deactivate()}
 })

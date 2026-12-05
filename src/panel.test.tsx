@@ -440,7 +440,8 @@ test('an exact PR head updates the calendar estimate and expires stage evidence 
     assert.ok(view.find({type:'Text',text:'release'}))
     now++
     await view.post('dashboard.inventoryChanged',directory)
-    assert.equal(view.find({type:'Text',text:'release'}),null)
+    assert.ok(view.find({type:'Text',text:'release'}))
+    assert.ok(view.find({type:'Text',text:'ETA unavailable'}))
     assert.equal(reads,2)
   } finally {Date.now=clock;await view?.unmount()}
 })
@@ -1039,7 +1040,8 @@ test('assignment milestones alone cannot establish whole-issue progress in eithe
   assert.ok(view.find({text:'ETA unavailable'}))
   await change({state:'Paused / IMPLEMENTING'})
   assert.equal(view.find(bar),null)
-  assert.equal(view.find({type:'Text',text:'story/search-index'}),null)
+  assert.ok(view.find({type:'Text',text:'story/search-index'}))
+  assert.ok(view.find({type:'Text',text:'Paused · ETA paused'}))
   await change({state:'REVIEWING',stage:'review',role:'reviewer',effort:undefined})
   assert.equal(view.find({type:'Progress'}),null)
   assert.ok(view.find({text:'ETA unavailable'}))
@@ -1575,9 +1577,9 @@ test('project stations require a fresh named report, ignore the local duplicate,
     'operator.accept':()=>true,'operator.selection':commands.select, 'operator.confirm':input=>{confirmations.push(input);return data}
   }})})
   await chooseProject(view,'Example')
-  assert.ok(view.find({type:'Box',text:'Connected Local studio'}))
+  assert.equal(view.find({type:'Box',text:'Connected Local studio'}),null)
   assert.ok(view.find({type:'Box',text:'Connected Studio Peer'}))
-  assert.equal(view.findAll({type:'Badge',text:'Connected'}).length,2)
+  assert.equal(view.findAll({type:'Badge',text:'Connected'}).length,1)
   assert.equal(view.find({type:'Text',text:/This workstation|Obsolete local display|Stale host|Future host|anonymous/}),null)
   assert.deepEqual(confirmations,[])
   const intent=await commands.open(view,'presence')
@@ -1735,7 +1737,7 @@ test('All and selected views show active native work once with no completed sess
   }})})
   function verifyActiveWork() {
     assert.ok(view.find({type:'Heading',text:'Branch progress'}))
-    assert.ok(view.find({type:'Box',text:'Connected Main desktop'}))
+    assert.equal(view.find({type:'Box',text:'Connected Main desktop'}),null)
     assert.equal(view.find({text:'This workstation'}),null)
     assert.equal(view.findAll({type:'Text',text:'feat/docs'}).length,1)
     assert.equal(view.findAll({type:'Text',text:'feat/guide'}).length,1)

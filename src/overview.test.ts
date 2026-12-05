@@ -21,6 +21,7 @@ test('overview observes consented repositories once, retains partial sources and
     },
     origin:async path=>path==='changed'?'different/origin':path==='clone'?'team/a':'team/'+path,
     installation:async()=>'self',
+    sharesLocalName:async(project,repo,id)=>project==='a' && repo==='team/a' && id==='self',
     tracked:async()=>[tracked],
     ready:async repo=>{ scanned.push(repo); return {tasks:[tracked],base:'main',branchProtection:'disabled'} },
     progress:async()=>({tasks:[merged],partial:false}),
@@ -35,6 +36,8 @@ test('overview observes consented repositories once, retains partial sources and
   assert.deepEqual(stationScans.sort(),[...scanned,'team/new','different/origin'].sort())
   assert.deepEqual(overview.projects[0].stations.map(s=>s.name),['Studio 2',undefined])
   assert.deepEqual(overview.projects[1].stations,overview.projects[0].stations)
+  assert.equal(overview.projects[0].localNameShared,true)
+  assert.equal(overview.projects[1].localNameShared,undefined)
   assert.deepEqual([...activityScans].sort(),[...scanned,'team/new','different/origin'].sort())
   assert.equal(overview.projects[0].repositoryActivity?.issues.length,24)
   assert.equal(overview.projects[0].repositoryActivityStatus,'partial')

@@ -15,6 +15,7 @@ type Readers = {
   currentDirectory?: ()=>Promise<Directory>
   activity?: (repo:string)=>Promise<RepositoryActivity>
   installation(project:string,repo:string): Promise<string|undefined>
+  sharesLocalName?(project:string,repo:string,installation:string):Promise<boolean>
   progress?: (repo:string)=>Promise<TeamProgress>
   origin(path:string): Promise<string>
   observationOrigin?: (project:Project)=>Promise<ObservedOrigin>
@@ -116,13 +117,15 @@ function appendClaims(row:OverviewProject,records:Ownership[],budget:number) {
   }
 }
 
-function appendStations(row:OverviewProject,records:Station[],budget:number) {
+export function projectStations(records:Station[],budget:number) {
+  const stations:Station[]=[]
+  let partial=false
   const pending:{station:Station; branches:NonNullable<Station['branches']>}[]=[]
   for (const {branches,...identity} of records) {
     const bytes=size(identity)
-    if (bytes>budget) {row.sources.stations='partial'; continue}
+    if (bytes>budget) {partial=true; continue}
     const station:Station=branches?.length===0 ? {...identity,branches:[]} : identity
-    row.stations.push(station)
+    stations.push(station)
     budget-=bytes
     if (branches?.length) pending.push({station,branches})
   }
@@ -133,12 +136,13 @@ function appendStations(row:OverviewProject,records:Station[],budget:number) {
       const branch=branches[index]
       if (!branch) continue
       const bytes=size(branch)+(station.branches ? 0 : 14)
-      if (bytes>budget) {row.sources.stations='partial'; continue}
+      if (bytes>budget) {station.branchesPartial=true; partial=true; continue}
       station.branches ??=[]
       station.branches.push(branch)
       budget-=bytes
     }
   }
+  return {stations,partial}
 }
 
 async function readPeers(repo:string,read:Readers) {
@@ -151,8 +155,9 @@ async function readPeers(repo:string,read:Readers) {
 async function passive(binding:Binding, peers:Awaited<ReturnType<typeof readPeers>>, read:Readers, budget:number) {
   const {row}=binding
   if (!peers.stations) return []
-  row.sources.stations='current'
-  appendStations(row,peers.stations,budget/2)
+  const report=projectStations(peers.stations,budget/2)
+  row.sources.stations=report.partial ? 'partial' : 'current'
+  row.stations=report.stations
   if (!row.stations.length) return []
   const installation=await read.installation(row.projectId,row.repository).catch(()=>undefined)
   if (installation && display(installation,96)===installation) row.localInstallation=installation
@@ -186,8 +191,9 @@ async function managed(binding:Binding,shared:Shared,read:Readers,metadataBudget
     appendClaims(row,owners.filter(c=>c.expiresAt>Date.now()),metadataBudget/2)
   }
   if (stations.status==='fulfilled') {
-    row.sources.stations='current'
-    appendStations(row,currentNames(stations.value),metadataBudget/2)
+    const report=projectStations(currentNames(stations.value),metadataBudget/2)
+    row.sources.stations=report.partial ? 'partial' : 'current'
+    row.stations=report.stations
   }
   const tasks=observedTasks((tracked ?? []).map(t=>({...t,journal:true})),ready.status==='fulfilled' ? ready.value.tasks : [],
     report?.tasks ?? [],owners,installation)
@@ -332,8 +338,18 @@ export async function readOverview(profiles:Profile[],directory:Directory,read:R
       const observations=peers ?? {stations:sharedStations?.status==='fulfilled'?currentNames(sharedStations.value).filter(s=>s.name && recentPresence(s.at)):undefined,
         progress:sharedReport?.status==='fulfilled'?sharedReport.value:undefined}
       const tasks=binding.profile && shared ? await managed(binding,shared,read,quota/4) : await passive(binding,observations,read,quota/3)
+      if (row.localInstallation && row.stations.some(s=>s.id===row.localInstallation && s.name && recentPresence(s.at)) &&
+          await read.sharesLocalName?.(row.projectId,repo,row.localInstallation).catch(()=>false)) row.localNameShared=true
       // Policy and installation metadata are optional and must also fit tiny shares.
-      if (size(row)-initial>quota) { delete row.policy; delete row.localInstallation; overview.partial=true }
+      if (size(row)-initial>quota) {
+        delete row.policy
+        delete row.localNameShared
+        if (row.localInstallation && size(row)-initial>quota) {
+          row.stations=row.stations.filter(station=>station.id!==row.localInstallation)
+          delete row.localInstallation
+        }
+        overview.partial=true
+      }
       fillTimeline(row,tasks,binding===primary ? activity : undefined,quota-(size(row)-initial)-12)
       if (binding===primary) {
         activityByRepo.set(repo,{repositoryActivity:row.repositoryActivity,repositoryActivityStatus:row.repositoryActivityStatus})
@@ -358,6 +374,7 @@ export async function readOverview(profiles:Profile[],directory:Directory,read:R
     if ((!read.validRepository || accessible.has(row.repository)) && observed && observed.repository===row.repository && (observed.source==='registration')===!!row.registeredOrigin) return
     delete row.registeredOrigin
     delete row.localInstallation
+    delete row.localNameShared
     delete row.policy
     delete row.workTasksComplete
     delete row.waitingIssues

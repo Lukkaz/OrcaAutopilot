@@ -64,7 +64,7 @@ export interface DashboardTask {
 }
 
 export type TurnForecast = {percentRemaining:number; finishAt:number; observedAt:number; samples:number}
-export type StationBranch = {branch:string; provider:string; dispatchedTask?:true; forecast?:TurnForecast; issue?:number; state?:'waiting'|'blocked';
+export type StationBranch = {branch:string; provider:string; agentKey?:string; dispatchedTask?:true; forecast?:TurnForecast; issue?:number; state?:'waiting'|'blocked';
   unavailable?:'insufficient-history'|'insufficient-tail'}
 export type Station = { id: string; at: number; assigned: number; workingAgents?:number; name?: string; branches?: StationBranch[]; branchesPartial?: true }
 export type SourceStatus = 'current' | 'partial' | 'unavailable'
@@ -78,6 +78,7 @@ export interface OverviewProject {
   repositoryActivityStatus?: SourceStatus
   policy?: {branchProtection:'enabled'|'disabled'|'unknown'; mode:AutomationMode; base:string}
   localInstallation?: string
+  localNameShared?: true
   projectId: string
   repository: string
   tasks: DashboardTask[]
@@ -87,6 +88,7 @@ export interface OverviewProject {
 }
 export interface Overview { observedAt: number; partial: boolean; projects: OverviewProject[] }
 export type NativeSession = {
+  agentKey?: string
   projectId: string
   workspaceId: string
   workspaceName: string

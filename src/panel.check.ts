@@ -43,7 +43,8 @@ export default defineCheck({
       settingsEditable:false,readiness:[],permissions:[],modes:[],controls:[],tasks:[],activity:[],audit:[]},
     'dashboard.overview':{...preview,projects:[
       {...preview.projects[0],tasks:issues.map((task,i)=>({...task,activityAt:observedAt-(i+2)*60_000})),repositoryActivity:activity},
-      {projectId:'web',repository:'studio/web',observationOnly:true,tasks:[],claims:[],stations:[],
+      {projectId:'web',repository:'studio/web',observationOnly:true,tasks:[],claims:[],localInstallation:'studio-laptop',localNameShared:true,
+        stations:[{id:'studio-laptop',name:'Studio laptop',at:observedAt,assigned:1}],
         sources:{tasks:'unavailable',claims:'unavailable',stations:'unavailable'},repositoryActivityStatus:'current',
         repositoryActivity:{repository:'studio/web',base:'main',observedAt,partial:false,pulls:[
           {number:21,title:'Keyboard navigation',base:'main',head:'c'.repeat(40),headRepository:'studio/web',headRefName:'feat/keyboard-nav',
