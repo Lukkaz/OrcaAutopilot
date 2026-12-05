@@ -37,7 +37,7 @@ The pipeline below combines issues and PRs from visible local GitHub projects, n
 | **Shared files** | Follow links between open PRs touching the same files on the same base branch. This includes PRs created outside Orca. |
 | **Agent progress** | See the share of a linked issue’s checklist remaining and an estimated time to issue completion when comparable history is available. |
 
-<img src="docs/images/studio-sidebar.png" alt="Branch progress on two workstations. Keyboard navigation has a draft PR with CI running and shows 89% remaining with an estimated 18 minutes left. The branch pager shows page 1 of 2." width="360">
+<img src="docs/images/studio-sidebar.png" alt="Two workstations report branch progress. The keyboard navigation branch shows 89% remaining. Beneath the bar, Studio web, Codex and issue 16 appear on the left, with an ETA of 18 minutes on the right." width="360">
 
 *The native All view with two fictional projects.*
 
