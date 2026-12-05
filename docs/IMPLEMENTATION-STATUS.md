@@ -1,5 +1,11 @@
 # Implementation status
 
+## 0.1.22 refresh feedback and owned cleanup
+
+On Windows with Orca 1.4.287, `orca plugin test` at `94030d7` held the visible issue-page continuation open after inventory had returned. Refresh stayed unavailable through that read. A separate All-view test failed one read and delayed another, then verified that Refresh returned after the last read settled. In an offscreen replay of the captured panel trees, the installed native renderer ran its rotation animation at 360 and 740 pixels. The indicator stayed centered at the button’s original position and used the theme’s muted foreground.
+
+The owned worktree checks from `4ff71d0` were exercised against disposable local Orca worktrees, including one with a disabled schedule. The native cleanup command and the plugin’s guarded path had different outcomes. [Cleanup verification](BRANCH-CLEANUP.md)
+
 ## 0.1.21 branch estimates
 
 On Windows with Orca 1.4.287, an SDK mount of both **All** and the selected project at `23c6f26` used one read-only production GraphQL response and an inventory from `orca worktree ps` and `orca worktree list`. Of eight working branches, the two with estimates appeared first in both views. The first bar and its visible label both read 15%, with an ETA of 35 minutes. The second read 20%, with an ETA of 30 minutes. Both estimates were conditional on the current head merging.
