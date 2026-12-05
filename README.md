@@ -20,7 +20,7 @@ Installing or updating also starts periodic cleanup for eligible merged branches
 
 ## What the team sees
 
-Choose **All** for active branches or select a project to include waiting work. The percentage shows the share of the linked issue’s sub-issues still open. An ordinary PR with a verified closing issue can instead show the estimated share of time remaining from issue creation to closure. A completed parent issue shows **0%**. Under the bar, **ETA 18 min left** estimates time to parent completion from comparable completed issues in the same repository. A waiting branch pauses its ETA. When a branch lacks enough history, its observed PR stage can still appear with **ETA unavailable**.
+Choose **All** for active branches or select a project to include waiting work. A linked issue shows the percentage of its sub-issues still open, or an estimate of the calendar time remaining until the issue closes. A completed issue shows **0%**. **ETA** refers to issue completion. **PR merge ETA** refers to the merge of a pull request with no linked closing issue. A range shows how long comparable work took in this repository. The bar reaches the upper end of that range. Waiting work pauses its estimate.
 
 Open the same repository on both computers. Autopilot automatically shares the workstation name and active branches in writable private and internal repositories registered in Orca. For a public repository, each developer chooses whether to share. **Manage sharing** lets you stop future reports for a repository. [Team setup](docs/TEAM-SETUP.md)
 
@@ -29,7 +29,7 @@ The pipeline below combines issues and PRs from visible local GitHub projects, n
 | In the sidebar | What it tells you |
 | --- | --- |
 | **Connected development team** | See the workstation, active branch and agent doing the work. |
-| **Queued** | Open the project’s ordered work list. Follow an item from its working branch through its PR to merge. Dependencies, checks and overlapping changes explain why work waits. |
+| **Queued** | Count distinct work items. Hover over the label or count to see the project’s ordered queue. Dependencies, checks and overlapping changes affect the order. |
 | **Active** | Count agents currently working on the selected project. Two agents helping on one branch can contribute two agents and one queued work item. |
 | **Live task pipeline** | See GitHub’s totals for open PRs, open issues and merged PRs. Page through merged history or open an item for its checks, reviews and associated Orca task. |
 | **Shared files** | Follow links between open PRs touching the same files on the same base branch. This includes PRs created outside Orca. |

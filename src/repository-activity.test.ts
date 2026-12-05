@@ -104,6 +104,17 @@ test('clean successful checks with skips can use history beyond the rendered PR 
   assert.equal(result.pulls.length,1)
   assert.equal(result.pulls[0].goalForecast?.samples,3)
   assert.equal(result.pulls[0].checks,'SOME_SKIPPED')
+  const green=(minutesAgo:number)=>commit(head,[{...successful,completedAt:at(minutesAgo)}])
+  const olderCurrent={createdAt:at(120),goalIssue:one({...current.goalIssue.nodes[0] as object,createdAt:at(210)}),commits:green(3)}
+  const afterChecks=[10,15,20,25,30].map((delay,i)=>({...sample(i+20,true),headRefOid:head,commits:green(940+delay)}))
+  const after=(await run(olderCurrent,afterChecks)).pulls[0]
+  assert.equal(after.goalHistoryEvidence?.stillOpenAtAge,0)
+  assert.equal(after.goalForecast,undefined)
+  assert.deepEqual(after.goalForecastRange,{cohort:'green-head',issueStartedAt:Date.parse(at(210)),samples:5,
+    censored:0,etaLow:Date.parse(at(-7)),etaHigh:Date.parse(at(-27))})
+  const blocked=(await run({...olderCurrent,mergeStateStatus:'BLOCKED'},afterChecks)).pulls[0]
+  assert.equal(blocked.goalForecastRange,undefined)
+  assert.equal(blocked.goalHistoryEvidence,undefined)
   assert.equal((await run({},history.slice(0,20))).pulls[0].goalForecast,undefined)
   assert.equal((await run({},[...history,...Array(38).fill(null)])).pulls[0].goalForecast,undefined)
   for (const hold of [{mergeable:'UNKNOWN'},{baseRefName:'stacked'},{mergeStateStatus:'BLOCKED'},
@@ -128,6 +139,34 @@ test('only an unambiguous same-repository open head can identify a branch issue'
     page([{...current,closingIssuesReferences:page([...current.closingIssuesReferences.nodes,{number:5,repository:{nameWithOwner:'fork/repo'}}])}])]) {
     assert.ok((await read({open})).pulls.every(pr=>pr.branchIssue===undefined))
   }
+})
+
+test('the repository scan projects a pending unlinked PR merge estimate and drops it when a closing issue appears',async()=>{
+  const now=Date.now(), minute=60_000, at=(minutesAgo:number)=>new Date(now-minutesAgo*minute).toISOString()
+  const ref={nameWithOwner:'team/repo'}, noIssue={nodes:[],totalCount:0}
+  const current={...pull,repository:ref,baseRefName:'main',headRefName:'topic',headRepository:ref,state:'OPEN',
+    isCrossRepository:false,goalIssue:noIssue,closingIssuesReferences:page([]),createdAt:at(10),updatedAt:at(0),
+    isDraft:false,mergeable:'MERGEABLE',mergeStateStatus:'UNSTABLE',reviewDecision:null,
+    commits:commit(head,[{__typename:'CheckRun',status:'IN_PROGRESS',conclusion:null}],false,'PENDING')}
+  const history=[30,60,90,120].map((duration,index)=>({number:100+index,repository:ref,baseRefName:'main',state:'MERGED',
+    isCrossRepository:false,goalIssue:noIssue,createdAt:at(1440),mergedAt:at(1440-duration)}))
+  const observed=await read({goalHistory:{nodes:history},open:page([current])})
+  assert.equal(observed.pulls[0].goalLinkMissing,true)
+  assert.equal(observed.pulls[0].prMergeForecast?.samples,4)
+  assert.equal(observed.pulls[0].goalForecast,undefined)
+  const linked=await read({goalHistory:{nodes:history},open:page([{...current,closingIssuesReferences:page([{number:7,repository:ref}])}])})
+  assert.equal(linked.pulls[0].prMergeForecast,undefined)
+})
+
+test('a sole closing parent outside the issue page supplies its verified checklist',async()=>{
+  const source={nameWithOwner:'team/repo'}
+  const parent={state:'OPEN',number:83,repository:source,subIssuesSummary:{completed:3,total:5}}
+  const current={...pull,headRefName:'topic',headRepository:source,closingIssuesReferences:page([{number:83,repository:source}])}
+  const observe=async (changes:Record<string,unknown>)=>(await read({issues:page([],true),
+    open:page([{...current,goalIssue:{totalCount:1,nodes:[{...parent,...changes}]}}])})).pulls[0]
+  assert.deepEqual((await observe({})).goalChecklist,{completed:3,total:5})
+  for (const changes of [{repository:{nameWithOwner:'elsewhere/repo'}},{number:84},{state:'CLOSED'},{subIssuesSummary:{completed:7,total:5}}])
+    assert.equal((await observe(changes)).goalChecklist,undefined)
 })
 
 test('invalid inputs never execute gh and a different returned repository cannot supply rows', async () => {

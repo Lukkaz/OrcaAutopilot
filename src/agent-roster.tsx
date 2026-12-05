@@ -1,7 +1,8 @@
-import {itemPager} from './item-pager'
+import {pagedSection} from './item-pager'
 import { atom, Box, Heading, Image, read, Row, set, Stack, Text, type Tone } from 'orca'
 import { assignmentRoles, compactEffort, type BranchEvidence, type BranchGoal } from './assignment-effort'
 import {branchFreshFor} from './forecast-display'
+import type {BranchPull} from './repository-activity'
 import type { DashboardTask, OverviewProject, Ownership, ProjectInventory, StationBranch } from './protocol'
 
 export type RosterStation = { key:string; title:string; detail:string; state:string; tone:Tone; observedAt?:number; assigned?:number;
@@ -47,12 +48,11 @@ const branchesPerPage = 3
 type BranchRow = {station:string; branch:string; projectId:string; project:string; provider?:string; task?:DashboardTask; claimed:boolean;
   evidence?:BranchEvidence; sessionKey?:string}
 
-type Pull=NonNullable<Project['repositoryActivity']>['pulls'][number]
-function branchStage(pr:Pull,activity:NonNullable<Project['repositoryActivity']>) {
+function branchStage(pr:BranchPull,base:string,pulls:readonly BranchPull[],repository:string) {
   const ci:Record<string,string>={PENDING:'CI running',FAILURE:'CI failed',SUCCESS:'CI passed'}
   const reviews:Record<string,string>={REVIEW_REQUIRED:'Awaiting review',CHANGES_REQUESTED:'Changes requested'}
-  const target=pr.base!==activity.base && activity.base ? (activity.pulls.some(other=>!other.merged &&
-    other.headRepository===activity.repository.toLowerCase() && other.headRefName===pr.base) ?
+  const target=pr.base!==base && base ? (pulls.some(other=>!other.merged &&
+    other.headRepository===repository && other.headRefName===pr.base) ?
     'Waiting for '+pr.base+' to merge' : 'Targets '+pr.base) : undefined
   const merge={conflict:'Merge conflict',blocked:'Merge blocked',behind:'Branch behind base'}
   return [(pr.draft?'Draft PR #':'PR #')+pr.number,ci[pr.checks],reviews[pr.review],pr.baseStatus && merge[pr.baseStatus],target]
@@ -64,20 +64,32 @@ function issueProgress(project:Project|undefined, issue:number|undefined, now:nu
   if (!project || !activity || activity.repository.toLowerCase()!==project.repository.toLowerCase() ||
       project.repositoryActivityStatus==='unavailable' || !Number.isSafeInteger(activity.observedAt) ||
       activity.observedAt>now || now-activity.observedAt>=branchFreshFor) return
-  const matches=branch ? activity.pulls.filter(p=>!p.merged && p.headRepository===project.repository.toLowerCase() &&
+  const pulls=activity.branchEvidence ? [...activity.pulls,...activity.branchEvidence.pulls] : activity.pulls
+  const repository=project.repository.toLowerCase()
+  const matches=branch ? pulls.filter(p=>!p.merged && p.headRepository===repository &&
     p.headRefName===branch && (!issue || p.issues.includes(issue))) : []
   const pr=matches.length===1 && matches[0].branchIssue && (!issue || issue===matches[0].branchIssue) ? matches[0] : undefined
-  const stage=pr ? branchStage(pr,activity) : matches.length===1 ? 'Observed '+branchStage(matches[0],activity) :
+  const stage=matches.length===1 ? (pr ? '' : 'Observed ')+branchStage(matches[0],activity.base,pulls,repository) :
     matches.length ? 'Open PRs '+matches.map(p=>'#'+p.number).join(', ') : undefined
   issue ??= pr?.branchIssue
-  if (!issue) return stage ? {stage} : undefined
-  const row=activity.issues.find(item=>item.number===issue)
+  if (!issue) {
+    if (matches.length===1 && matches[0].goalLinkMissing) {
+      const observed=matches[0]
+      return {stage,pull:observed.number,mergeWindow:observed.prMergeForecast,timingHint:observed.base!==activity.base ?
+        'PR merge timing depends on the base branch.' : 'PR merge ETA needs more comparable history.'}
+    }
+    if (stage) return {stage}
+    if (branch && activity.openPullTotal!==undefined && pulls.filter(p=>!p.merged).length===activity.openPullTotal)
+      return {timingHint:'Link this worktree to an issue for a completion ETA.'}
+    return
+  }
+  const row=activity.issues.find(item=>item.number===issue) ?? activity.branchEvidence?.issues.find(item=>item.number===issue)
   const closed=activity.closedIssues?.find(item=>item.number===issue)
   if (closed) return row || pr ? undefined : {issue,closed:true,completedGoal:closed.completedGoal}
-  const counts=row?.subIssues
+  const counts=row?.subIssues ?? pr?.goalChecklist
   const checklist=counts && Number.isSafeInteger(counts.total) && Number.isSafeInteger(counts.completed) &&
     counts.total>0 && counts.completed>=0 && counts.completed<=counts.total ? counts : undefined
-  if (!stage && !checklist) return
+  if (!stage && !checklist) return row ? {issue,timingHint:'Issue #'+issue+' has no measured completion estimate.'} : undefined
   const task=project.tasks.find(t=>t.issue==='#'+issue)
   const gated=(checklist && checklist.completed===checklist.total) || task && (project.policy?.mode!=='automatic' ||
     !assignmentRoles.has(task.state) || task.effortState || task.dependencies.length>0)
@@ -86,7 +98,14 @@ function issueProgress(project:Project|undefined, issue:number|undefined, now:nu
     estimate.percentComplete>=0 && estimate.percentComplete<100 && Number.isSafeInteger(estimate.samples) && estimate.samples>=3 &&
     Number.isSafeInteger(estimate.eta) && estimate.eta>now && estimate.eta-now<=7*86400_000 ? estimate : undefined
   const range=forecast?.etaLow && forecast.etaHigh ? [forecast.etaLow,forecast.etaHigh].map(at=>Math.max(0,Math.ceil((at-now)/60_000))) : undefined
-  return {issue,checklist,stage,forecastRemaining:forecast ? 100-forecast.percentComplete : undefined, samples:forecast?.samples,
+  const window=!gated && !forecast ? pr?.goalForecastRange : undefined
+  const timingHint=pr && pr.base!==activity.base ? 'ETA depends on the base branch merging.' :
+    pr?.baseStatus==='conflict' ? 'Resolve the merge conflict for an ETA.' :
+    pr?.checks==='FAILURE' ? 'Completion timing depends on the failing checks.' :
+    pr?.checks==='PENDING' ? 'Completion timing depends on pending checks.' :
+    pr?.review==='CHANGES_REQUESTED' ? 'Completion timing depends on review changes.' :
+    pr?.goalEligible && !checklist ? 'Too few comparable issue completions for an ETA.' : undefined
+  return {issue,checklist,stage,window,timingHint,forecastRemaining:forecast ? 100-forecast.percentComplete : undefined, samples:forecast?.samples,
     range:range?.join('–'),
     eta:gated ? undefined : forecast?.eta ?? (checklist && (!stage || pr?.goalEligible) ? row?.goalEta : undefined)}
 }
@@ -136,9 +155,13 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
     const key=native && sessionKey(project.projectId,native.workspace,native.terminal)
     const session=key ? sessionIndex.get(key) : undefined
     // A reused terminal can belong to a different agent entirely.
-    if (session && providerName(session.provider)!==providerName(task.agent)) continue
+    if (task.journal && (!session || session.state==='done' || providerName(session.provider)!==providerName(task.agent))) continue
     if (session?.linkedIssue && (session.linkedIssue.repository.toLowerCase()!==project.repository.toLowerCase() ||
         session.linkedIssue.number!==claim?.issue)) continue
+    // The local review or author checkout can differ from the published claim branch.
+    const receiptBranch=task.nativeSession?.branch
+    if (session && (!session.branch || (receiptBranch && session.branch!==receiptBranch) ||
+        (!receiptBranch && !session.linkedIssue && session.branch!==claim?.branch))) continue
     const paused=(project.projectId===pausedProject && claim?.installation===project.localInstallation) || task.state.startsWith('Paused / ')
     if (key && (!claim || task.execution===claim.execution) && (paused || (claim && claim.expiresAt<=now))) linked.add(key)
     const phase=task.state.replace(/^Paused \/ /,'')
@@ -160,7 +183,7 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
     const empty=!!proof?.empty && proof.at>=claim.heartbeatAt && now-proof.at<branchFreshFor
     if ((witness || empty) && (!projectId || !goal)) continue
     if (task.journal) {
-      if (!local || (!session && !suspended)) continue
+      if (!local) continue
       if (!suspended && session?.state!=='working' && !(projectId && goal && (session?.state==='waiting' || session?.state==='blocked'))) continue
     } else {
       // Shared role reports are read from the claim's exact heartbeat, generation and execution.
@@ -183,7 +206,7 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
     const issue=session.linkedIssue
     const goal=!issue || issue.repository.toLowerCase()===project?.repository.toLowerCase() ?
       issueProgress(project,issue?.number,now,session.branch) : undefined
-    if (session.state!=='working' && !(projectId && goal)) continue
+    if (session.state!=='working' && !(projectId && (goal?.issue || goal?.stage))) continue
     if (session.terminalId && linked.has(sessionKey(session.projectId,session.workspaceId,session.terminalId))) continue
     rows.push({station:'local',branch:session.branch,projectId:session.projectId,project:projectNames.get(session.projectId) ||
       project?.repository || 'Unknown project',provider:session.provider,claimed:false,sessionKey:JSON.stringify([session.workspaceId,session.terminalId]),
@@ -201,7 +224,7 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
       const at=report.at ?? station.observedAt
       if (at===undefined || at>now || now-at>=branchFreshFor) continue
       const goal=issueProgress(project,report.issue,now,report.branch)
-      if (report.state && !(projectId && goal)) continue
+      if (report.state && !(projectId && (goal?.issue || goal?.stage))) continue
       const key=reportKey(station.key,project.repository,report.branch,report.provider)
       if (reported.has(key)) continue
       reported.add(key)
@@ -232,10 +255,10 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
   }
   const start=page*branchesPerPage
   return <Stack gap="xs">
-    {branches.slice(start,start+branchesPerPage).map((members,i)=>{
+    {pagedSection(page,pages,changePage,branches.slice(start,start+branchesPerPage).map((members,i)=>{
       const row=members[0]
       const unmanaged=new Map<string,Map<string,number>>()
-      const individual=(m:BranchRow)=>!!(m.task || m.evidence?.goal || m.evidence?.state)
+      const individual=(m:BranchRow)=>!!(m.task || m.evidence?.goal?.issue || m.evidence?.goal?.stage || m.evidence?.state)
       for (const member of members) if (!individual(member)) {
         const providers=unmanaged.get(member.station) ?? new Map<string,number>()
         const name=providerName(member.provider) || 'Unknown agent'
@@ -259,11 +282,11 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
       })}
       {[...unmanaged].map(([station,providers])=><Box key={station}>{compactEffort([projectId===undefined && row.project,
         [...providers].map(([name,count])=>count===1?name:name+' ×'+count).join(', '),
-        projectId!==undefined && stationByKey.get(station)?.title].filter(Boolean).join(' · '),projectId!==undefined)}</Box>)}
-    </Box>})}
+        projectId!==undefined && stationByKey.get(station)?.title].filter(Boolean).join(' · '),projectId!==undefined,
+        members.find(member=>member.station===station && !individual(member))?.evidence)}</Box>)}
+    </Box>}),{height:212,gap:'xs'})}
     {branches.length===0 && <Text muted size="sm">{projectId===undefined ? 'No active branches reported.' : locallyIdle ?
       'No local agents are working on a branch in '+selectedName+'.' : 'No active branches reported for '+selectedName+'.'}</Text>}
-    {itemPager(page,pages,changePage)}
     {inventory?.nativeSessionsPartial && <Text muted size="xs">Orca session inventory is incomplete.</Text>}
   </Stack>
 }

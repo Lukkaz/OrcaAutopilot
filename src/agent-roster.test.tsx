@@ -1,5 +1,5 @@
 import {Stack} from 'orca'
-import {assert,mount,test} from 'orca/testing'
+import {assert,mount,test,type TreeSnapshot} from 'orca/testing'
 import {compactTeamRoster,projectActiveBranches,type RosterStation} from './agent-roster'
 import type {DashboardTask,OverviewProject,Ownership,ProjectInventory} from './protocol'
 import type {NativeSession} from './protocol'
@@ -58,7 +58,7 @@ test('a partial ledger still shows confirmed local branch activity without attac
 
 test('All shows the whole issue checklist when the review assignment reports completion',async()=>{
   const review=task(8,'Review parser',{journal:true,state:'REVIEWING',stage:'review',role:'reviewer',agent:'Claude',workspace:'author-tree',
-    nativeSession:{workspace:'review-tree',terminal:'owned'},effort:{completedUnits:10,remainingUnits:0,percentRemaining:0,observedAt:Date.now()}})
+    nativeSession:{workspace:'review-tree',terminal:'owned',branch:'user/review-8'},effort:{completedUnits:10,remainingUnits:0,percentRemaining:0,observedAt:Date.now()}})
   const p=project('atlas',[review],[claim(8,'mine',{branch:'story/issue-8'})],{repositoryActivity:activity([8],1,9)})
   const native=session('atlas','review-tree',{terminalId:'owned',branch:'user/review-8',provider:'Claude'})
   const peer=session('atlas','author-tree',{terminalId:'owned',branch:'user/author-8',provider:'codex'})
@@ -75,7 +75,7 @@ test('All shows the whole issue checklist when the review assignment reports com
 })
 
 test('All omits paused, expired and inactive assignments and stations with no working branches',async()=>{
-  const owned=task(8,'Local task',{journal:true,nativeSession:{workspace:'w',terminal:'term'}})
+  const owned=task(8,'Local task',{journal:true,nativeSession:{workspace:'w',terminal:'term',branch:'observed'}})
   const run=project('atlas',[owned],[claim(8,'mine',{branch:'claimed'})])
   const native=session('atlas','w',{branch:'observed'})
   const cases:[OverviewProject,NativeSession,string?][]=[
@@ -137,7 +137,7 @@ function selectedBranches(projects:OverviewProject[], sessions:NativeSession[], 
 
 test('selected project pairs a reviewer with the exact native worktree, groups shared work on the same branch and isolates parallel projects',async()=>{
   const review=task(8,'Review parser',{journal:true,state:'REVIEWING',stage:'review',role:'reviewer',agent:'Claude',workspace:'author-tree',
-    nativeSession:{workspace:'review-tree',terminal:'owned'},effort:{completedUnits:10,remainingUnits:0,percentRemaining:0,observedAt:Date.now()}})
+    nativeSession:{workspace:'review-tree',terminal:'owned',branch:'feature/review'},effort:{completedUnits:10,remainingUnits:0,percentRemaining:0,observedAt:Date.now()}})
   const atlas=project('atlas',[review,task(12,'Publish docs')],[claim(8,'mine',{branch:'story/issue-8'}),claim(12,'peer',{branch:'feature/docs'})],{repositoryActivity:activity([8,12])})
   const tools=project('tools',[{...review,agent:'Tools provider'}],[claim(8,'mine',{branch:'tools/8'})])
   const v=await selectedBranches([tools,atlas],[
@@ -174,8 +174,36 @@ test('selected project keeps working branches visible without stale, malformed o
   await v.unmount()
 })
 
+test('a reused native terminal cannot give its replacement branch the previous assignment',async()=>{
+  const receipt={workspace:'w',terminal:'term'}
+  const native=session('atlas','w',{branch:'replacement'})
+  for (const nativeSession of [receipt,{...receipt,branch:'original'}]) {
+    const old=task(8,'Previous execution',{journal:true,nativeSession})
+    const p=project('atlas',[old],[claim(8,'mine',{branch:'original'})],{repositoryActivity:activity([8])})
+    for (const v of [await compact([p],[native]),await selectedBranches([p],[native])]) {
+      try {
+        assert.ok(v.find({text:'replacement'}))
+        assert.equal(v.find({type:'Progress'}),null)
+        assert.equal(v.find({text:/#8/}),null)
+      } finally { await v.unmount() }
+    }
+  }
+})
+
+test('a paused journal cannot revive a finished or missing session in the selected project',async()=>{
+  const paused=task(8,'Old assignment',{state:'Paused / IMPLEMENTING',journal:true,nativeSession:{workspace:'w',terminal:'term'}})
+  const p=project('atlas',[paused],[claim(8,'mine',{branch:'original'})],{repositoryActivity:activity([8])})
+  for (const sessions of [[session('atlas','w',{state:'done',branch:'original'})],[]]) {
+    const v=await selectedBranches([p],sessions)
+    try {
+      assert.ok(v.find({text:'No local agents are working on a branch in Atlas.'}))
+      assert.equal(v.find({type:'Progress'}),null)
+    } finally { await v.unmount() }
+  }
+})
+
 test('selected project distinguishes confirmed local idle from incomplete or paused observations',async()=>{
-  const owned=task(1,'Local author',{journal:true,nativeSession:{workspace:'local',terminal:'term'}})
+  const owned=task(1,'Local author',{journal:true,nativeSession:{workspace:'local',terminal:'term',branch:'local/observed'}})
   const atlas=project('atlas',[owned,task(2,'Idle peer')],[claim(1,'mine',{branch:'local/old'}),claim(2,'peer',{branch:'peer/old'})],{repositoryActivity:activity([1])})
   const local=session('atlas','local',{branch:'local/observed'})
   const stations=[station,{...station,key:'peer',title:'Build-PC',state:'Connected',assigned:0}]
@@ -324,12 +352,22 @@ test('branch pages clamp after shrink and reset on view, project or repository c
       scope=selected
       await v.rerender()
       assert.ok(v.find({text:'1 / 3'}))
+      function viewport(node:ReturnType<typeof v.tree>):TreeSnapshot|undefined {
+        if (!node || typeof node==='string') return
+        if (node.type==='Box' && node.props?.scroll==='y') return node
+        return node.children?.map(viewport).find(Boolean)
+      }
+      const full=viewport(v.tree())
+      assert.ok(full && Number(full.props?.height)>0)
       await v.press({text:'Next items'})
       await v.press({text:'Next items'})
       assert.ok(v.find({text:'topic/6'}))
+      assert.equal(viewport(v.tree())?.props?.height,full.props?.height)
+      assert.ok(!JSON.stringify(viewport(v.tree())).includes('Next items'))
       inventory.nativeSessions=sessions.slice(0,2)
       await v.rerender()
       assert.equal(v.find({text:'Next items'}),null)
+      assert.equal(viewport(v.tree()),undefined)
       inventory.nativeSessions=sessions
       await v.rerender()
       assert.ok(v.find({text:'1 / 3'}))
@@ -378,6 +416,53 @@ test('All uses the canonical origin activity window for a session on a second ch
   try { assert.equal(v.find({type:'Progress'})?.props.value,25) } finally { await v.unmount() }
 })
 
+test('both rosters retain compact branch goals and show the observed whole-issue interval only while it is current',async()=>{
+  const now=Date.now(), minute=60_000
+  const pr={number:50,head:'a'.repeat(40),headRefName:'delivery',headRepository:'studio/atlas',branchIssue:9,base:'main',
+    draft:false,merged:false,review:'APPROVED',checks:'SUCCESS',issues:[9],goalEligible:true as const,
+    goalForecastRange:{issueStartedAt:now-60*minute,etaLow:now+15*minute,etaHigh:now+60*minute,samples:6,censored:0,cohort:'green-head' as const}}
+  const p=project('atlas',[],[],{repositoryActivity:{...activity([]),partial:true,branchEvidence:{issues:[],pulls:[pr]}}})
+  const run=session('atlas','w',{branch:'delivery'})
+  for (const v of [await compact([p],[run]),await selectedBranches([p],[run])]) {
+    try {
+      assert.ok(v.find({text:'20–50%'}))
+      assert.equal(v.find({type:'Progress',label:/6 completed issues/})?.props.value,50)
+      assert.ok(v.find({text:'ETA 15–60 min left'}))
+    } finally {await v.unmount()}
+  }
+  const stale=await selectedBranches([{...p,repositoryActivity:{...p.repositoryActivity!,observedAt:now-13*minute}}],[run])
+  try {assert.equal(stale.find({type:'Progress'}),null)} finally {await stale.unmount()}
+  const waiting=await selectedBranches([p],[{...run,state:'waiting'}])
+  try {
+    assert.equal(waiting.find({type:'Progress'}),null)
+    assert.ok(waiting.find({text:'Waiting · ETA paused'}))
+  } finally {await waiting.unmount()}
+  const checklist={...pr,goalForecastRange:undefined,goalChecklist:{completed:1,total:4}}
+  const counted=await compact([{...p,repositoryActivity:{...activity([]),branchEvidence:{pulls:[checklist],issues:[]}}}],[run])
+  try {assert.equal(counted.find({type:'Progress'})?.props.value,75)} finally {await counted.unmount()}
+})
+
+test('an exact PR without a closing issue has its own merge clock and never supplies the ETA for a linked issue',async()=>{
+  const now=Date.now(), minute=60_000
+  const pr={number:51,head:'b'.repeat(40),headRefName:'release/fix',headRepository:'studio/atlas',base:'main',
+    title:'Fix',url:'',author:'pat',draft:false,merged:false,review:'NONE',checks:'PENDING',issues:[] as number[],
+    goalLinkMissing:true as const,prMergeForecast:{prOpenedAt:now-60*minute,etaLow:now+15*minute,etaHigh:now+60*minute,samples:5}}
+  const p=project('atlas',[],[],{repositoryActivity:{...activity([9],1,4),pulls:[pr]}})
+  const run=session('atlas','w',{branch:'release/fix'})
+  for (const v of [await compact([p],[run]),await selectedBranches([p],[run])]) {
+    try {
+      assert.ok(v.find({text:'PR merge ETA 15–60 min left'}))
+      assert.ok(v.find({text:'20–50%'}))
+      assert.equal(v.find({type:'Progress',label:/PR #51 time to merge/})?.props.value,50)
+    } finally {await v.unmount()}
+  }
+  const linked=await selectedBranches([p],[{...run,linkedIssue:{repository:p.repository,number:9}}])
+  try {
+    assert.ok(linked.find({text:'75%'}))
+    assert.equal(linked.find({text:/PR merge ETA/}),null)
+  } finally {await linked.unmount()}
+})
+
 test('both views identify exact draft PR stages for unlinked native and shared branches',async()=>{
   const now=Date.now()
   const prs=[212,206,205].map((number,i)=>({
@@ -392,7 +477,7 @@ test('both views identify exact draft PR stages for unlinked native and shared b
   for (const view of [await compact([projectRow],runs,stations),await selectedBranches([projectRow],runs,{stations})]) {
     try {
       for (const {number} of prs) assert.ok(view.find({text:'Draft PR #'+number+' · CI running'}))
-      assert.equal(view.findAll({text:'ETA unavailable'}).length,3)
+      assert.equal(view.findAll({text:'Completion timing depends on pending checks.'}).length,3)
       assert.equal(view.find({type:'Progress'}),null)
     } finally { await view.unmount() }
   }

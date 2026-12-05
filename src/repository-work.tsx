@@ -1,5 +1,5 @@
 import {createPageBrowser,pageSize,type PageWindow} from './repository-page-browser'
-import {itemPager} from './item-pager'
+import {pagedSection} from './item-pager'
 import { atom, Badge, Box, Button, host, Link, List, ListItem, plugin, read, Row, set, Stack, Tab, Tabs, Text, type Tone } from 'orca'
 import type { DashboardTask } from './protocol'
 import type { IssuePageResult, MergedPageResult, RepositoryActivity } from './repository-activity'
@@ -323,6 +323,7 @@ export function repositoryWork(work:RepositoryWork, projectId?:string|null, visi
       {unavailable?.includes('Install Git on') && <Link href="https://git-scm.com/downloads">Install Git</Link>}
       {!loading && !unavailable && missing.has(group.key) && <Text muted size="sm">{group.missing}</Text>}
       {!group.count && !loading && !unavailable && !missing.has(group.key) && !(group.key==='issues' && incompleteIssues) && !(selected && group.key!=='issues' && countFor(group)!==0) && <Text muted size="sm">{sources.length ? group.empty : 'Repository activity unavailable.'}</Text>}
+      {pagedSection(current,pages,next=>changePage(next,group.key),<>
       {group.count>0 && <List label={group.name+' results'}>
         {pagedItems ?? (group.key==='issues' ? issues.slice(start,start+pageSize).map(row=>issueRow(row,many,projectId)) :
           (group.key==='merged'?merged:open).slice(start,start+pageSize).map(row=>pullRow(row,many,group.key,projectId)))}
@@ -335,6 +336,6 @@ export function repositoryWork(work:RepositoryWork, projectId?:string|null, visi
       {group.key==='open' && exactOpen!==undefined && exactOpen>open.length && current+1===pages &&
         <Text muted size="xs">{'Showing the latest '+open.length+' of '+exactOpen+' open pull requests.'}</Text>}
       {browser?.error && <Text size="xs" tone="warning">{browser.error}</Text>}
-      {itemPager(current,pages,next=>changePage(next,group.key),browser?.pending)}
+      </>,{height:252,gap:'sm',pending:browser?.pending})}
   </Stack>
 }

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.20
+
+- Branches linked to a single issue can show a range for time remaining until the issue closes. The range comes from comparable issues in the same repository and includes time spent in review and waiting to merge. An ETA appears only when there is enough recent history.
+- A branch with an open PR and no linked closing issue can show **PR merge ETA**. It uses merges into the same base in the same repository. Linking a closing issue switches the estimate to issue completion.
+- Previous and Next stay in place on short pages in **All** and individual projects. **Queued** has the same label and value layout as the other project totals. Hover over it to see the ordered work.
+- Older active branches keep their verified goal evidence when newer items fill the timeline. Reused terminals and finished sessions drop their previous assignment’s progress.
+
 ## 0.1.19
 
 - The project pipeline uses GitHub’s totals for open and merged PRs. Merged history loads in pages, and a refresh picks up new merges even when the repository’s overall PR count stays the same.

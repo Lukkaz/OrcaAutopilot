@@ -1,5 +1,6 @@
-import { goalHistoryLimit, pullGoalFields, pullGoalForecast } from './pull-goal.ts'
+import { goalHistoryLimit, pullGoalFields, pullGoalModel, type GoalForecastRange, type GoalHistoryEvidence } from './pull-goal.ts'
 import { sourceTime } from './activity-time.ts'
+import { estimatePullMerge, type PullMergeEstimate } from './pr-merge-forecast.ts'
 import { Buffer } from 'node:buffer'
 import type { GhRunner } from './github'
 import { activityQuery } from './policy.ts'
@@ -10,7 +11,13 @@ export type IssuePageResult = {repository:string; issues:RepositoryActivity['iss
 
 export type MergedPageResult = {repository:string; pulls:RepositoryActivity['pulls']; mergedPage:IssuePageInfo}
 
+export type BranchPull = Pick<RepositoryActivity['pulls'][number],
+  'number'|'head'|'base'|'draft'|'merged'|'review'|'checks'|'issues'|'headRefName'|'headRepository'|
+  'branchIssue'|'goalEligible'|'goalForecast'|'goalForecastRange'|'goalChecklist'|'goalLinkMissing'|'prMergeForecast'|'baseStatus'>
+export type BranchIssue = Pick<RepositoryActivity['issues'][number], 'number'|'subIssues'|'goalEta'>
 export type RepositoryActivity = {
+  /** Roster evidence for rows outside the overview's recent activity window. */
+  branchEvidence?: {pulls:BranchPull[]; issues:BranchIssue[]}
   repository: string
   registeredOrigin?: true
   base: string
@@ -41,8 +48,13 @@ export type RepositoryActivity = {
     createdAt?:number; mergeStateStatus?:string; headRefName?:string; headRepository?:string
     /** Exact same-repository branch with one closing issue in a complete open PR scan. */
     branchIssue?:number
+    goalChecklist?:{completed:number; total:number}
+    goalLinkMissing?:true
+    prMergeForecast?:PullMergeEstimate
     goalEligible?:true
     goalForecast?:{percentComplete:number;eta:number;samples:number;etaLow?:number;etaHigh?:number}
+    goalForecastRange?:GoalForecastRange
+    goalHistoryEvidence?:GoalHistoryEvidence
     baseStatus?: 'conflict' | 'behind' | 'blocked'
   }[]
 }
@@ -65,13 +77,13 @@ const issueQuery = `query ProjectIssuePage($owner:String!, $name:String!, $after
     id nameWithOwner issues(first:${issueLimit}, after:$after, states:[OPEN], orderBy:{field:UPDATED_AT,direction:DESC}) { ${issueFields} }
   }
 }`
-const pullFragment = `fragment activityPull on PullRequest {
-  number title updatedAt author { login } headRefOid baseRefName isDraft mergedAt reviewDecision
-  commits(last:1) { nodes { commit { oid statusCheckRollup { state contexts(first:${checkLimit}) {
+const headChecks = `headRefOid commits(last:1) { nodes { commit { oid statusCheckRollup { state contexts(first:${checkLimit}) {
     totalCount pageInfo { hasNextPage } nodes {
-      __typename ... on CheckRun { status conclusion } ... on StatusContext { state }
+      __typename ... on CheckRun { status conclusion completedAt } ... on StatusContext { state createdAt }
     }
-  } } } } }
+  } } } } }`
+const pullFragment = `fragment activityPull on PullRequest {
+  number title updatedAt author { login } baseRefName isDraft mergedAt reviewDecision ${headChecks}
   closingIssuesReferences(first:${detailLimit}) { nodes { number repository { nameWithOwner } } pageInfo { hasNextPage } }
 }`
 const mergedPageQuery = `query ProjectMergedPage($owner:String!, $name:String!, $after:String!) {
@@ -113,7 +125,7 @@ const query = `query RepositoryActivity($owner:String!, $name:String!) {
       totalCount edges { cursor } nodes { ...activityPull } pageInfo { hasNextPage }
     }
     goalHistory:pullRequests(first:${goalHistoryLimit}, states:[MERGED], orderBy:{field:UPDATED_AT,direction:DESC}) {
-      nodes { number baseRefName mergedAt ${pullGoalFields} }
+      nodes { number baseRefName mergedAt ${pullGoalFields} ${headChecks} }
     }
   }
 }
@@ -580,9 +592,25 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
       pr.headRepository=repository
       pr.headRefName=name
       const references=record(raw.closingIssuesReferences)
+      if (completeHeads && matches.length===1 && completePage(references,detailLimit) && (references.nodes as Node[]).length===0) {
+        pr.goalLinkMissing=true
+        if (!pr.baseStatus && pr.review!=='CHANGES_REQUESTED' && verifiedGoalChecks.has(raw) && Array.isArray(mergedHistory)) {
+          const estimate=estimatePullMerge(raw,mergedHistory,rawOpen,repository,result.observedAt)
+          if (estimate) pr.prMergeForecast=estimate
+        }
+      }
       if (!completeHeads || matches.length!==1 || !completePage(references,detailLimit) ||
           (references.nodes as Node[]).length!==1 || pr.issues.length!==1) continue
       pr.branchIssue=pr.issues[0]
+      const parentLink=record(raw.goalIssue)
+      const parent=parentLink.totalCount===1 && Array.isArray(parentLink.nodes) && parentLink.nodes.length===1
+        ? record(parentLink.nodes[0]) : undefined
+      if (parent?.state==='OPEN' && parent.number===pr.branchIssue &&
+          String(record(parent.repository).nameWithOwner).toLowerCase()===repository) {
+        const {completed,total}=record(parent.subIssuesSummary)
+        if (positive(total) && typeof completed==='number' && Number.isSafeInteger(completed) && completed>=0 && completed<=total)
+          pr.goalChecklist={completed,total}
+      }
       const eligible=base===pr.base && raw.mergeable==='MERGEABLE' &&
         ['CLEAN','DRAFT','UNSTABLE'].includes(String(raw.mergeStateStatus)) &&
         ['NONE','APPROVED','COMMENTED'].includes(pr.review) && !pr.baseStatus && verifiedGoalChecks.has(raw)
@@ -590,8 +618,7 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
       const goalNodes=record(raw.goalIssue).nodes
       if (Array.isArray(mergedHistory) && eligible && Array.isArray(goalNodes) &&
           goalNodes.length===1 && record(goalNodes[0]).number===pr.branchIssue) {
-        const forecast=pullGoalForecast(repository,pr.base,raw,mergedHistory,result.observedAt,eligible)
-        if (forecast) pr.goalForecast=forecast
+        Object.assign(pr,pullGoalModel(repository,pr.base,raw,mergedHistory,result.observedAt,eligible,rawOpen))
       }
     }
   }

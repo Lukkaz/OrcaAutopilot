@@ -132,7 +132,7 @@ export function taskIdentity(task:DashboardTask): Pick<DashboardTask,'execution'
   if (task.journal) result.journal=true
   const session=task.nativeSession
   if (task.journal && session?.workspace && session.terminal && display(session.workspace,256)===session.workspace &&
-      display(session.terminal,160)===session.terminal) result.nativeSession={workspace:session.workspace,terminal:session.terminal}
+      display(session.terminal,160)===session.terminal) result.nativeSession={workspace:session.workspace,terminal:session.terminal,...displayBranch(session.branch)}
   return result
 }
 

@@ -4,7 +4,7 @@ import { Buffer } from 'node:buffer'
 import { reportedProgress } from './effort'
 import type { AutomationMode, DashboardTask, Overview, OverviewProject, Ownership, Station } from './protocol'
 import { display, projectPull, taskIdentity } from './worker-observability'
-import type { RepositoryActivity } from './repository-activity'
+import type { BranchIssue, BranchPull, RepositoryActivity } from './repository-activity'
 import type { ObservedOrigin } from './project-origin'
 
 type Directory = { truncated: boolean; projects: { id:string; kind:string; hostId:string|null; hidden?:boolean; path:string }[] }
@@ -199,9 +199,13 @@ async function managed(binding:Binding,shared:Shared,read:Readers,metadataBudget
 
 function fillTimeline(row:OverviewProject, tasks:DashboardTask[], activity:RepositoryActivity|undefined, budget:number) {
   const entries:{at:number; bytes:number; kind:'task'|'github'; add:()=>void; omit:()=>void}[]=[]
-  function offer<T>(at:number|undefined,item:T,target:T[],kind:'task'|'github',omit:()=>void) {
-    entries.push({at:at ?? -Infinity,bytes:size(item),kind,add:()=>{target.push(item)},omit})
+  const reserved=new Map<object,number>()
+  function offer<T extends object>(at:number|undefined,item:T,target:T[],kind:'task'|'github',omit:()=>void) {
+    entries.push({at:at ?? -Infinity,bytes:size(item)-(reserved.get(item) ?? 0),kind,
+      add:()=>{target.push(item); reserved.delete(item)},omit})
   }
+  const compactPulls=new Map<RepositoryActivity['pulls'][number],BranchPull>()
+  const compactIssues=new Map<RepositoryActivity['issues'][number],BranchIssue>()
   row.workTasksComplete=row.observationOnly || row.sources.tasks==='current'
   for (const task of tasks) offer(task.activityAt,task,row.tasks,'task',()=>{
     row.sources.tasks='partial'
@@ -217,6 +221,28 @@ function fillTimeline(row:OverviewProject, tasks:DashboardTask[], activity:Repos
     if (size(result)+32<=budget) {
       row.repositoryActivity=result
       budget-=size(result)+32
+      // Reserve compact evidence first. A full timeline row replaces its reservation.
+      // This keeps an older active branch visible without adding it to recent activity.
+      let evidenceBudget=Math.floor(budget/3)-48
+      function reserve<T extends object,U>(item:T, compact:U, target:Map<T,U>) {
+        const bytes=size(compact)
+        if (bytes>evidenceBudget) return
+        target.set(item,compact)
+        reserved.set(item,bytes)
+        evidenceBudget-=bytes
+        budget-=bytes
+      }
+      for (const pr of activity.pulls) {
+        if (pr.merged || !pr.headRefName || pr.headRepository!==row.repository) continue
+        const {number,head,base,draft,merged,review,checks,issues,headRefName,headRepository,branchIssue,
+          goalEligible,goalForecast,goalForecastRange,goalChecklist,goalLinkMissing,prMergeForecast,baseStatus}=pr
+        reserve(pr,{number,head,base,draft,merged,review,checks,issues,headRefName,headRepository,branchIssue,
+          goalEligible,goalForecast,goalForecastRange,goalChecklist,goalLinkMissing,prMergeForecast,baseStatus},compactPulls)
+      }
+      for (const issue of activity.issues) {
+        if (issue.subIssues || issue.goalEta) reserve(issue,{number:issue.number,subIssues:issue.subIssues,goalEta:issue.goalEta},compactIssues)
+      }
+      if (reserved.size) budget-=48
       const omit=()=>{result.partial=true}
       for (const key of ['issues','closedIssues'] as const)
         for (const item of activity[key] ?? []) offer(item.updatedAt,item,result[key]!,'github',omit)
@@ -232,7 +258,12 @@ function fillTimeline(row:OverviewProject, tasks:DashboardTask[], activity:Repos
     budget-=entry.bytes
     slots[entry.kind]--
   }
-  if (row.repositoryActivity) row.repositoryActivityStatus=row.repositoryActivity.partial ? 'partial' : 'current'
+  if (row.repositoryActivity) {
+    if (reserved.size) row.repositoryActivity.branchEvidence={
+      pulls:[...compactPulls].filter(([pr])=>reserved.has(pr)).map(([,evidence])=>evidence),
+      issues:[...compactIssues].filter(([issue])=>reserved.has(issue)).map(([,evidence])=>evidence)}
+    row.repositoryActivityStatus=row.repositoryActivity.partial ? 'partial' : 'current'
+  }
 }
 
 export async function readOverview(profiles:Profile[],directory:Directory,read:Readers):Promise<Overview> {

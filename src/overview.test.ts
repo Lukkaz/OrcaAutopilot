@@ -57,6 +57,26 @@ test('overview observes consented repositories once, retains partial sources and
   assert.deepEqual(overview.projects[3].sources,{tasks:'unavailable',claims:'unavailable',stations:'current'})
 })
 
+test('a busy recent timeline preserves older branch evidence without duplicating full rows or making another read',async()=>{
+  const issues=Array.from({length:26},(_,i)=>({number:i+1,title:'Issue '+i,updatedAt:100-i,
+    url:'https://github.com/team/a/issues/'+(i+1),labels:[],assignees:[],subIssues:{completed:1,total:3}}))
+  const pr={number:97,title:'Older active PR',url:'https://github.com/team/a/pull/97',author:'Pat',updatedAt:1,
+    base:'main',head:'a'.repeat(40),headRefName:'feature',headRepository:'team/a',merged:false,draft:false,
+    checks:'SUCCESS',review:'NONE',issues:[40],branchIssue:40,goalChecklist:{completed:2,total:3}}
+  let reads=0
+  const observed=await readOverview([],{truncated:false,projects:[{id:'a',path:'a',hostId:'local',kind:'git'}]},{
+    origin:async()=>'team/a',activity:async()=>{reads++;return {repository:'team/a',base:'main',observedAt:101,partial:false,issues,pulls:[pr]}},
+    installation:async()=>undefined,tracked:async()=>[],ready:async()=>({tasks:[],base:'main',branchProtection:'unknown'}),
+    claims:async()=>({claims:[],partial:false}),stations:async()=>[]})
+  const result=observed.projects[0].repositoryActivity!
+  assert.equal(reads,1)
+  assert.equal(result.issues.length,24)
+  assert.equal(result.pulls.length,0)
+  assert.deepEqual(result.branchEvidence?.pulls.map(p=>[p.headRefName,p.branchIssue,p.goalChecklist?.completed]),[['feature',40,2]])
+  assert.deepEqual(result.branchEvidence?.issues.map(i=>i.number),[25,26])
+  assert.equal(Object.hasOwn(result.branchEvidence!.pulls[0],'title'),false)
+})
+
 test('a first-time reader sees a named peer and its claim-bound remaining work without scheduler setup',async()=>{
   const now=Date.now()
   const station={id:'other-install',name:'Peer',assigned:0,at:now-10_000}

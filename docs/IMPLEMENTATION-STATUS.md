@@ -1,5 +1,13 @@
 # Implementation status
 
+## 0.1.20 branch evidence and navigation
+
+On Windows with Orca 1.4.287, the mounted panel at `e89cd0e` displayed a separately labeled PR merge window for a working branch on a read-only production repository. A fresh snapshot contained ten working branches. One had a supported timing interval. A separate replay with three test sessions bound to verified closing issues exercised two issue-completion intervals and one point estimate. The repository scan made one GraphQL request. The expanded response measured 151 KB on the same project, compared with 109 KB on 0.1.19.
+
+At `e89cd0e`, mounted regressions confirmed that a finished agent and a reused terminal on a different checkout lost their old percentage. At `b4b37c7`, an offscreen replay using the installed Orca renderer measured both pager buttons before and after 32 navigation actions at 360 and 740 pixels wide. Each button retained its position and dimensions on every page, including short pages and expanded rows.
+
+Historical ranges describe outcomes in samples of completed work. An exploratory retrospective placed 18 of 25 issue completions inside their observed green-head ranges. The small PR-only holdout produced three ranges across nine cases, with one of the three merges inside its range. Reconstructed historical CI and review states limit that comparison.
+
 ## 0.1.19 refresh and distribution checks
 
 On Windows with Orca 1.4.287, installing the newer 0.1.18 listing with `orca plugin install lukkaz.autopilot --catalog community` migrated an existing 0.1.17 Git install. An independent `orca plugin list --json` read returned `running`, source kind `marketplace`, commit `857c494`, and no pending permission review. A local fingerprint of the three saved sharing preferences was identical before and after migration.

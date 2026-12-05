@@ -1,16 +1,17 @@
 import {
-  atom, Badge, Box, Button, Card, Code, Collapsible, derived, env, Grid, Heading, IconButton, Image, Input, Textarea, Link, List, ListItem, on, plugin, read, Row, Select, Separator, set,
+  atom, Badge, Box, Button, Card, Code, Collapsible, derived, env, Grid, Heading, IconButton, Image, Input, Textarea, Link, List, ListItem, Markdown, on, plugin, read, Row, Select, Separator, set,
   Spinner, Stack, Text, type PanelContext, type Tone
 } from 'orca'
 import type { Overview, OverviewProject, ProjectInventory, IssuePreview, TaskRepository, AutomationMode, DashboardAction, DashboardSnapshot, DashboardTask, OperatorConfirmation, OperatorIntent } from './protocol'
 
 import type { Station } from './protocol'
 import type { RepositoryActivity } from './repository-activity'
-import { projectQueue } from './project-queue'
+import { projectQueue, type ProjectQueueRow } from './project-queue'
 import { projectWorkEvidence } from './project-work-evidence'
 import { projectActivity } from './project-activity'
 import { assignmentRoles } from './assignment-effort'
 import {branchFreshFor} from './forecast-display'
+import {pagedSection} from './item-pager'
 import { projectActiveBranches, compactTeamRoster, resetBranchPage, type RosterStation } from './agent-roster'
 import { inspectTimelineAgent, resetTimelineActions, timelineList, timelineRows } from './all-timeline'
 import { contributors } from './contributors'
@@ -51,7 +52,8 @@ function samePayload(previous:unknown, next:unknown):boolean {
 function eligibleRepository(p:Project | undefined) { return !!p && p.local && !p.hidden && p.kind==='git' }
 function hasGoalEvidence(activity:RepositoryActivity) {
   return !!activity.closedIssues?.length || activity.issues.some(issue=>issue.subIssues || issue.goalEta) ||
-    activity.pulls.some(p=>p.branchIssue)
+    !!activity.branchEvidence?.issues.length || !!activity.branchEvidence?.pulls.length ||
+    activity.pulls.some(p=>!p.merged && (p.branchIssue || p.headRefName))
 }
 function goalEvidenceFresh(activity:RepositoryActivity,now:number) {
   return activity.observedAt<=now && now-activity.observedAt<branchFreshFor
@@ -221,18 +223,20 @@ function freshnessChanged(from:number, now:number) {
       Math.ceil((finish-from)/60_000)!==Math.ceil((finish-now)/60_000)
     const repository=activity.repository.toLowerCase()
     if (expiry) for (const issue of activity.closedIssues ?? []) changed.add(issue.number)
-    for (const issue of activity.issues) {
+    for (const issue of [...activity.issues,...(activity.branchEvidence?.issues ?? [])]) {
       if (expiry && (issue.subIssues || issue.goalEta) || issue.subIssues?.eta && crossed(issue.subIssues.eta) ||
           minuteChanged(issue.goalEta)) changed.add(issue.number)
     }
-    for (const pr of activity.pulls) {
-      if (pr.merged || !pr.branchIssue || !pr.headRefName || pr.headRepository!==repository) continue
-      if (expiry || minuteChanged(pr.goalForecast?.eta) || changed.has(pr.branchIssue)) changedHeads.set(pr.headRefName,pr.branchIssue)
+    for (const pr of [...activity.pulls,...(activity.branchEvidence?.pulls ?? [])]) {
+      if (pr.merged || !pr.headRefName || pr.headRepository!==repository) continue
+      const window=pr.goalForecastRange ?? pr.prMergeForecast
+      if (expiry || minuteChanged(pr.goalForecast?.eta) || minuteChanged(window?.etaLow) ||
+          minuteChanged(window?.etaHigh) || pr.branchIssue && changed.has(pr.branchIssue)) changedHeads.set(pr.headRefName,pr.branchIssue ?? 0)
     }
     if (!changed.size && !changedHeads.size) return false
     function headChanged(branch:string,issue?:number) {
       const goal=changedHeads.get(branch)
-      return goal!==undefined && (!issue || issue===goal)
+      return goal!==undefined && (!issue || issue===goal || expiry && goal===0)
     }
     for (const session of read(inventory)?.nativeSessions ?? []) {
       if (!session.local || !session.branch || session.state==='done' || selected && selected!==session.projectId) continue
@@ -696,7 +700,6 @@ export function setup(ctx: PanelContext) {
     }))
   resetOperatorSelection()
   set(taskPage,0)
-  set(openQueue,null)
   const version=++returnVersion
   let focus:Promise<void>|undefined
   let returning:Promise<TasksReturnResult|null>|undefined
@@ -794,7 +797,6 @@ const expandedTask = atom<string | null>(null)
 type ProjectScreen = 'activity'|OperatorIntent['kind']
 const drawer = atom<ProjectScreen|null>(null)
 const taskPage = atom(0)
-const openQueue = atom<{scope:string;page:number}|null>(null)
 const studioReport = atom<{key:string; report:import('./studio').StudioReport} | null>(null)
 
 function studioReadiness(intent:OperatorIntent, pending: boolean) {
@@ -830,6 +832,37 @@ function glyph(src: string, size: number) {
   return <Box width={size} height={size} shrink={false}><Image src={src} size="full" fit="contain" alt=""/></Box>
 }
 
+// The components renderer preserves native title and tabindex on sanitized Markdown HTML.
+function queueTitle(rows:ProjectQueueRow[],count:number,complete:boolean,observed:boolean) {
+  if (!rows.length && complete) return 'No work is queued.'
+  if (!observed) return 'Queue data unavailable.'
+  const lines=[complete ? 'Project work queue' : 'At least '+count+' work items observed']
+  let length=lines[0].length
+  for (const [index,row] of rows.entries()) {
+    const ref=row.pr ? 'PR #'+row.pr : row.issue ? 'Issue #'+row.issue : ''
+    const title=row.title.replace(/\s+/g,' ').trim()
+    const line=(index+1)+'. '+(ref && ref!==title ? ref+' ' : '')+title+' \u2014 '+row.state
+    const escaped=line.replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+    // Markdown documents are limited to 65,536 UTF-16 code units, including the markup.
+    if (length+escaped.length>64_000) {
+      lines.push((rows.length-index)+' more observed items')
+      break
+    }
+    lines.push(escaped)
+    length+=escaped.length+5
+  }
+  if (!complete && count>rows.length) lines.push('Details available for '+rows.length+' items.')
+  return lines.join('&#10;')
+}
+
+function headlineMetric(label:string,value:string,caption?:string,title?:string) {
+  const attributes=title ? ' title="'+title+'" tabindex="0"' : ''
+  return <List><ListItem><Box gap="xs" minWidth={0}>
+    <Markdown content={'<div'+attributes+'>'+label+'<h3>'+value+'</h3></div>'}/>
+    {caption && <Text size="xs" muted>{caption}</Text>}
+  </Box></ListItem></List>
+}
+
 function metricStrip(tasks:DashboardTask[],work:RepositoryWork,complete:boolean,visible:boolean,projectId:string,
     inventory:ProjectInventory|null,project:TeamProject|undefined,tasksComplete:boolean) {
   const activity=work.sources[0]?.activity
@@ -848,12 +881,6 @@ function metricStrip(tasks:DashboardTask[],work:RepositoryWork,complete:boolean,
   }
   const queued=number(observedCount,completeQueue,observed)
   const active=number(evidence.active,evidence.activeComplete,evidence.activeObserved)
-  const scope=JSON.stringify([projectId,repository?.toLowerCase()])
-  const selection=read(openQueue)
-  const opened=selection?.scope===scope
-  const pages=Math.max(1,Math.ceil(rows.length/5))
-  const page=Math.min(opened ? selection.page : 0,pages-1)
-  const safe=repository && /^[\w.-]+\/[\w.-]+$/.test(repository)
   const totals=taskTotals(tasks)
   const partial=!complete || work.partial || !!work.unavailable || work.loading
   const reviewCount=totals.Review+work.totals.Review
@@ -861,25 +888,12 @@ function metricStrip(tasks:DashboardTask[],work:RepositoryWork,complete:boolean,
   const observedMerges=new Set(work.merged.map(row=>row.pr.number)).size
   const exactMerges=activity && mergedTotal(activity,observedMerges)
   const mergedDisplay=!visible ? '\u2014' : exactMerges!==undefined ? String(exactMerges) : observedMerges ? observedMerges+'+' : '\u2014'
-  return <Stack gap="sm"><Grid columns={4} gap="sm">
-    <Box gap="xs" minWidth={0}><Button size="sm" variant="ghost" onPress={()=>set(openQueue,opened ? null : {scope,page:0})}>{'Queued '+queued}</Button></Box>
-    <Box gap="xs" minWidth={0}><Text size="xs" muted>Active</Text><Heading>{active}</Heading>
-      <Text size="xs" muted>{evidence.activeComplete ? 'Working agents' : evidence.activeObserved ? 'Working agents observed' : 'Agent count unavailable'}</Text></Box>
-    <Box gap="xs" minWidth={0}><Text size="xs" muted>Review</Text><Heading>{reviewDisplay}</Heading></Box>
-    <Box gap="xs" minWidth={0}><Text size="xs" muted>Merged</Text><Heading>{mergedDisplay}</Heading></Box>
-  </Grid>{opened && <Card title="Project work queue"><Stack gap="sm">
-    <Text>{(completeQueue ? rows.length+' distinct work items' : observed ? 'At least '+observedCount+' distinct work items' : 'Work count unavailable')+
-      ' \u00b7 GitHub merge queue: '+(depth===undefined ? 'unavailable' : depth+' admitted')}</Text>
-    {!completeQueue && <Text size="xs" muted>{observedCount>rows.length ? 'Details available for '+rows.length+' items.' : 'Some project work sources are incomplete.'}</Text>}
-    {completeQueue && !rows.length && <Text muted>No work is queued.</Text>}
-    {rows.slice(page*5,(page+1)*5).map(row=><Stack key={row.key} gap="xs">
-      <Row gap="xs" wrap><Text weight="semibold">{row.title}</Text><Badge>{row.state}</Badge></Row>
-      {row.detail && <Text size="xs" muted>{row.detail}</Text>}
-      {safe && <Row gap="sm" wrap>{row.pr && <Link href={'https://github.com/'+repository+'/pull/'+row.pr}>{'PR #'+row.pr}</Link>}
-        {row.issue && <Link href={'https://github.com/'+repository+'/issues/'+row.issue}>{'Issue #'+row.issue}</Link>}</Row>}
-    </Stack>)}
-    {pageControls(page,pages,n=>set(openQueue,{scope,page:n}),'queue items')}
-  </Stack></Card>}</Stack>
+  return <Grid columns={4} gap="sm">
+    {headlineMetric('Queued',queued,undefined,queueTitle(rows,observedCount,completeQueue,observed))}
+    {headlineMetric('Active',active,evidence.activeComplete ? 'Working agents' : evidence.activeObserved ? 'Working agents observed' : 'Agent count unavailable')}
+    {headlineMetric('Review',reviewDisplay)}
+    {headlineMetric('Merged',mergedDisplay)}
+  </Grid>
 }
 
 const stageTones:Record<DashboardTask['stage'],Tone> = {
@@ -1177,18 +1191,13 @@ function pipeline(data: DashboardSnapshot, pending: boolean, allTasks:DashboardT
     READY_TO_MERGE:'Ready to merge', CLEANUP_PENDING:'Cleanup pending'}
   return <Stack key="project-pipeline" gap="sm">
     {projectPipelineHeading(work)}
-    {tasks.map(task => <Stack key={task.id} gap="xs">
+    {pagedSection(page,pages,next=>set(taskPage,next),tasks.map(task => <Stack key={task.id} gap="xs">
       {taskHeading(task,task.id,'Inspect '+task.issue,
         short[task.state] ?? (task.state.includes('_') ? task.state.toLowerCase().replace(/_/g,' ') : task.state),
         stageTones[task.stage],claims.find(c=>'#'+c.issue===task.issue && c.expiresAt>Date.now())?.developer)}
       {linkedPulls(work,task,selected===task.id)}
       {selected === task.id && taskCard(data.repositoryId,task,pending,data.issueRepository,data.tasks.some(t=>t.id===task.id && t.workspace===task.workspace) && data.canOpenWorkspace)}
-    </Stack>)}
-    {pages > 1 && <Row gap="sm" align="center">
-      <Button variant="ghost" size="xs" disabled={page === 0} onPress={() => set(taskPage,page - 1)}>Previous</Button>
-      <Text muted>{page + 1} / {pages}</Text>
-      <Button variant="ghost" size="xs" disabled={page + 1 >= pages} onPress={() => set(taskPage,page + 1)}>Next</Button>
-    </Row>}
+    </Stack>),{height:150,gap:'sm',group:''})}
     {!!data.omittedTasks && <Text muted>{data.omittedTasks} additional tasks omitted from this view.</Text>}
     {repositoryWork(work,data.repositoryId,repositoryListVisible)}
   </Stack>
@@ -1225,7 +1234,6 @@ function displayProject(id:string|null,refresh=true) {
   set(expandedTask,null)
   set(drawer,null)
   set(taskPage,0)
-  set(openQueue,null)
   set(error,'')
   resetRepositoryView()
   resetBranchPage()
@@ -1265,6 +1273,7 @@ function issueRows(rows:IssueRow[],work:RepositoryWork) {
   const repositories=new Set(visible.map(row=>row.repository))
   const commonRepository=repositories.size===1 ? visible[0]?.repository : undefined
   return <Stack gap="sm">
+    {pagedSection(page,pages,next=>set(taskPage,next),<>
     {commonRepository && !(work.sources.length===1 && work.open.length && work.sources[0].activity.repository===commonRepository) && <Text size="xs" muted>{commonRepository}</Text>}
     {visible.map((row,index)=><Stack key={row.key} gap="xs">
       {index>0 && <Separator/>}
@@ -1281,7 +1290,7 @@ function issueRows(rows:IssueRow[],work:RepositoryWork) {
       </Row>
     </Stack>}
     </Stack>)}
-    {pageControls(page,pages,n=>set(taskPage,n),'issues')}
+    </>,{height:150,gap:'sm',group:'issues'})}
   </Stack>
 }
 function isMerged(task:DashboardTask) {
@@ -1407,9 +1416,9 @@ function aggregateDashboard(all:ProjectInventory|null,coordinator:DashboardSnaps
       </Stack>
       <Separator/>
       <Stack gap="sm"><Heading level={2}>Live task pipeline</Heading>
-        {feed.length>0 && timelineList(feed.slice(page*pageSize,(page+1)*pageSize),names,read(expandedTask),
-          key=>{returnVersion++;set(expandedTask,key);set(taskPage,page)},page)}
-        {pageControls(page,pages,next=>{returnVersion++;resetTimelineActions();set(expandedTask,null);set(taskPage,next)},'updates')}
+        {pagedSection(page,pages,next=>{returnVersion++;resetTimelineActions();set(expandedTask,null);set(taskPage,next)},
+          feed.length>0 && timelineList(feed.slice(page*pageSize,(page+1)*pageSize),names,read(expandedTask),
+            key=>{returnVersion++;set(expandedTask,key);set(taskPage,page)},page),{height:476,gap:'sm',group:'updates'})}
         {failed ? <Text muted size="xs">Project activity unavailable. Refresh to retry.</Text> :
           read(overviewLoading) && !feed.length ? <Spinner label="Loading latest work"/> :
           report && partial ? <Text muted size="xs">Showing available activity. Some project history is incomplete.</Text> :
