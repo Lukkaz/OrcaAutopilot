@@ -1,7 +1,9 @@
 import { Buffer } from 'node:buffer'
 import { assert, test } from 'orca/testing'
 import { observedTasks, readOverview } from './overview'
-import type { DashboardTask } from './protocol'
+import type { DashboardTask, Station } from './protocol'
+
+const observedStations=(rows:Station[],observedAt=Date.now())=>({rows,observedAt})
 
 test('overview observes consented repositories once, retains partial sources and resolves duplicate issues',async()=>{
   const tracked:DashboardTask={id:'1',issue:'#1',title:'Local task',stage:'queue',state:'Ready',dependencies:[],validation:'',activity:[],actions:['pause'],retries:0}
@@ -29,13 +31,16 @@ test('overview observes consented repositories once, retains partial sources and
     stations:async repo=>{
       stationScans.push(repo)
       if(repo==='team/b') throw new Error('offline')
-      return [{id:'self',assigned:1,at:Date.now(),name:'Studio 2'},{id:'old',assigned:0,at:1,name:'Old studio'}]
+      return observedStations([{id:'self',assigned:1,at:Date.now(),name:'Studio 2'},{id:'old',assigned:0,at:1,name:'Old studio'}],17)
     }
   })
   assert.deepEqual(scanned,['team/a','team/b'])
   assert.deepEqual(stationScans.sort(),[...scanned,'team/new','different/origin'].sort())
   assert.deepEqual(overview.projects[0].stations.map(s=>s.name),['Studio 2',undefined])
   assert.deepEqual(overview.projects[1].stations,overview.projects[0].stations)
+  assert.deepEqual(overview.projects[0].stationMembership,{observedAt:17,complete:true})
+  assert.deepEqual(overview.projects[1].stationMembership,overview.projects[0].stationMembership)
+  assert.equal(overview.projects[2].stationMembership,undefined)
   assert.equal(overview.projects[0].localNameShared,true)
   assert.equal(overview.projects[1].localNameShared,undefined)
   assert.deepEqual([...activityScans].sort(),[...scanned,'team/new','different/origin'].sort())
@@ -70,7 +75,7 @@ test('a busy recent timeline preserves older branch evidence without duplicating
   const observed=await readOverview([],{truncated:false,projects:[{id:'a',path:'a',hostId:'local',kind:'git'}]},{
     origin:async()=>'team/a',activity:async()=>{reads++;return {repository:'team/a',base:'main',observedAt:101,partial:false,issues,pulls:[pr]}},
     installation:async()=>undefined,tracked:async()=>[],ready:async()=>({tasks:[],base:'main',branchProtection:'unknown'}),
-    claims:async()=>({claims:[],partial:false}),stations:async()=>[]})
+    claims:async()=>({claims:[],partial:false}),stations:async()=>observedStations([])})
   const result=observed.projects[0].repositoryActivity!
   assert.equal(reads,1)
   assert.equal(result.issues.length,24)
@@ -92,7 +97,7 @@ test('a first-time reader sees a named peer and its claim-bound remaining work w
   const [row]=(await readOverview([],{projects:[project],truncated:false},{
     origin:async()=>'team/repo',activity:async()=>({repository:'team/repo',base:'main',observedAt:now,partial:false,pulls:[],issues:[]}),
     installation:async()=>'this-install',ready:forbidden,tracked:forbidden,claims:forbidden,
-    progress:async()=>({tasks:[task],partial:false,ledger:{claims:[owner],partial:false}}),stations:async()=>[station]
+    progress:async()=>({tasks:[task],partial:false,ledger:{claims:[owner],partial:false}}),stations:async()=>observedStations([station])
   })).projects
   assert.equal(row.observationOnly,true)
   assert.equal(row.localInstallation,'this-install')
@@ -109,14 +114,15 @@ test('budgeted workstation reads keep both names and share branch space across p
   const branches=Array.from({length:16},(_,i)=>({branch:'a'.repeat(148)+i,provider:'codex'}))
   const result=await readOverview([],{projects,truncated:false},{
     origin:async p=>'team/'+p,ready:forbidden,tracked:forbidden,claims:forbidden,installation:async()=>undefined,
-    stations:async()=>[{id:'one',name:'First',assigned:0,at:Date.now(),branches},
-      {id:'two',name:'Second',assigned:0,at:Date.now(),branches:[{branch:'main',provider:'claude'}]}]
+    stations:async()=>observedStations([{id:'one',name:'First',assigned:0,at:Date.now(),branches},
+      {id:'two',name:'Second',assigned:0,at:Date.now(),branches:[{branch:'main',provider:'claude'}]}],12)
   })
   assert.equal(result.partial,true)
   for (const row of result.projects) {
     assert.deepEqual(row.stations.map(s=>s.name),['First','Second'])
     assert.equal(row.stations[1].branches?.[0].branch,'main')
     assert.equal(row.sources.stations,'partial')
+    assert.deepEqual(row.stationMembership,{observedAt:12,complete:true})
   }
   assert.ok(Buffer.byteLength(JSON.stringify(result))<=175*1024)
 })
@@ -132,7 +138,7 @@ test('handoff uses the ledger that supplied the stage even without a local insta
     origin:async()=>profile.consent,installation:async()=>undefined,tracked:async()=>[local],
     ready:async()=>({tasks:[],base:'main',branchProtection:'unknown'}),
     progress:async()=>({tasks:[review],partial:false,ledger:{claims:[owner],partial:false}}),
-    claims:async()=>{otherLedgerReads++; return {claims:[],partial:false}},stations:async()=>[]
+    claims:async()=>{otherLedgerReads++; return {claims:[],partial:false}},stations:async()=>observedStations([])
   })
   assert.equal(otherLedgerReads,0)
   assert.equal(result.projects[0].tasks[0].state,'REVIEWING')
@@ -190,7 +196,7 @@ test('an origin or visibility change during a scan removes every private project
       ready:async()=>({tasks:[],base:'private-branch',branchProtection:'enabled'}),
       claims:async()=>({partial:false,claims:[{issue:8,execution:'private-run',installation:'private-peer',
         developer:'private-user',heartbeatAt:Date.now(),expiresAt:Date.now()+60000}]}),
-      stations:async()=>[{id:'private-station',at:Date.now(),assigned:1,name:'private studio'}]
+      stations:async()=>observedStations([{id:'private-station',at:Date.now(),assigned:1,name:'private studio'}])
     })
     assert.equal(result.partial,true)
     assert.equal(JSON.stringify(result).includes('private'),false)
@@ -207,7 +213,7 @@ test('passive coverage shares clone reads, retains late repositories and bounds 
   const forbidden=async()=>{ managedReads++; throw new Error('Unexpected workflow read') }
   const overview=await readOverview([],{truncated:false,projects},{
     origin:async path=>{assert.ok(path!=='private'); return 'org/'+(path==='clone' ? 'p0' : path)},
-    installation:forbidden,tracked:forbidden,ready:forbidden,progress:forbidden,claims:forbidden,stations:async()=>[],
+    installation:forbidden,tracked:forbidden,ready:forbidden,progress:forbidden,claims:forbidden,stations:async()=>observedStations([]),
     activity:async repo=>{
       reads.push(repo)
       maximum=Math.max(maximum,++flight)
@@ -256,7 +262,7 @@ test('waiting counts survive history caps, deduplicate one issue across ready an
   const result=await readOverview(profiles,directory,{
     origin:async()=>'team/repo',ready:async()=>({tasks,base:'main',branchProtection:'disabled'}),
     tracked:async project=>project==='one' ? [tracked] : [],installation:async()=>undefined,
-    claims:async()=>({claims:[],partial:false}),progress:async()=>({tasks:[],partial:false}),stations:async()=>[],
+    claims:async()=>({claims:[],partial:false}),progress:async()=>({tasks:[],partial:false}),stations:async()=>observedStations([]),
     activity:async()=>{reads++;return {repository:'team/repo',base:'main',observedAt:1,partial:true,mergeQueueDepth:3,issues:[],pulls:[]}}
   })
   assert.deepEqual(result.projects.map(row=>row.waitingIssues),[120,120])

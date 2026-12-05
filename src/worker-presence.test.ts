@@ -38,8 +38,10 @@ async function desktop(board:Board,storage:Record<string,JsonValue>={},inventory
   let nodePrefix='node-'
   let name=stationName
   let refuseWrites=false
+  let offline=false
   let nextRead:(()=>Promise<void>)|undefined
   const calls:{node:string;own?:Station;account?:string}[]=[]
+  const withdrawals:{node:string;id:string;account:string;allowPublic:boolean}[]=[]
   let runtime!:ReturnType<typeof register>
   const unused=()=>{throw new Error('Unavailable scheduler configuration')}
   const worker=await mountWorker({default(orca){
@@ -51,10 +53,12 @@ async function desktop(board:Board,storage:Record<string,JsonValue>={},inventory
       },
       presenceIdentity:async repo=>{
         identityReads.push(repo)
+        if (offline) throw new Error('Offline')
         return {account,nodeId:nodePrefix+repo,...(inventory.access?.[repo] ?? {visibility:repo==='team/a' ? 'PRIVATE' : 'PUBLIC',writable:true})}
       },
       presence:async (node,own,viewer)=>{
         calls.push({node,own,account:viewer})
+        if (offline) throw new Error('Offline')
         assert.equal(viewer,account)
         if (!own && nextRead) {
           const wait=nextRead
@@ -67,6 +71,14 @@ async function desktop(board:Board,storage:Record<string,JsonValue>={},inventory
         }
         return board.get(node) ?? []
       },
+      async withdrawPresence(node,id,viewer,publication) {
+        const repo=publication.repository
+        withdrawals.push({node,id,account:viewer,allowPublic:publication.allowPublic})
+        await publication.checkCheckout()
+        if (offline || refuseWrites || account!==viewer || node!==nodePrefix+repo) throw new Error('Unavailable')
+        if (inventory.access?.[repo]?.visibility==='PUBLIC' && !publication.allowPublic) throw new Error('Visibility changed')
+        if (board.has(node)) board.set(node,board.get(node)!.filter(row=>row.id!==id))
+      },
       identity:unused,engine:unused,policy:unused,github:unused,cliAgents:unused,prepare:unused,designate:unused,
       ledger:unused,createIssue:unused,verify:unused
     })
@@ -76,8 +88,8 @@ async function desktop(board:Board,storage:Record<string,JsonValue>={},inventory
     await runtime.discoverySettled()
     return worker.request('dashboard.get')
   }
-  return {worker,host,runtime,select,origins,calls,identityReads,holdRead:(wait:()=>Promise<void>)=>{nextRead=wait},storage:()=>host.data().storage as Record<string,JsonValue>,setAccount:(v:string)=>{account=v},setName:(v:string)=>{name=v},
-    setNode:(v:string)=>{nodePrefix=v},setBackpressure:(v:boolean)=>{refuseWrites=v}}
+  return {worker,host,runtime,select,origins,calls,withdrawals,identityReads,holdRead:(wait:()=>Promise<void>)=>{nextRead=wait},storage:()=>host.data().storage as Record<string,JsonValue>,setAccount:(v:string)=>{account=v},setName:(v:string)=>{name=v},
+    setNode:(v:string)=>{nodePrefix=v},setBackpressure:(v:boolean)=>{refuseWrites=v},setOffline:(v:boolean)=>{offline=v}}
 }
 
 test('a sibling checkout’s old report cannot make a private workstation appear connected',async()=>{
@@ -110,14 +122,28 @@ test('a workstation stays visible during refresh until its replacement arrives',
   const gate=new Promise<void>(resolve=>{release=resolve})
   const entered=new Promise<void>(resolve=>{started=resolve})
   try {
-    assert.equal((await reader.select('a')).presence?.rows[0]?.name,station.name)
+    const initial=(await reader.select('a')).presence!
+    assert.equal(initial.rows[0]?.name,station.name)
+    assert.equal(initial.membership?.complete,true)
+    const cached=await reader.worker.request('dashboard.overview',{projectId:'a'})
+    assert.deepEqual(cached.projects[0].stationMembership,initial.membership)
     reader.holdRead(()=>{started();return gate})
     const refresh=reader.worker.request('dashboard.get',{refresh:true})
     await entered
-    assert.equal((await reader.worker.request('dashboard.get')).presence?.rows[0]?.name,station.name)
+    const pending=(await reader.worker.request('dashboard.get')).presence!
+    assert.equal(pending.rows[0]?.name,station.name)
+    assert.deepEqual(pending.membership,initial.membership)
     board.set('node-team/a',[{...station,name:'After refresh'}])
     release()
     assert.equal((await refresh).presence?.rows[0]?.name,'After refresh')
+    board.set('node-team/a',[])
+    const empty=(await reader.worker.request('dashboard.get',{refresh:true})).presence!
+    assert.deepEqual(empty.rows,[])
+    assert.equal(empty.membership?.complete,true)
+    reader.holdRead(async()=>{throw new Error('Station read interrupted')})
+    const unavailable=(await reader.worker.request('dashboard.get',{refresh:true})).presence!
+    assert.equal(unavailable.status,'unavailable')
+    assert.deepEqual(unavailable.membership,empty.membership)
   } finally {release();await reader.worker.deactivate()}
 })
 
@@ -167,6 +193,8 @@ test('fresh desktops exchange consented working branches while scheduler discove
     await assert.rejects(producer.worker.request('dashboard.action',join))
     await producer.select('a')
     await producer.worker.request('dashboard.action',{type:'setPresence',enabled:false,repository})
+    assert.equal(producer.withdrawals.length,1)
+    assert.deepEqual((await reader.worker.request('dashboard.get',{refresh:true})).presence?.rows,[])
     await producer.worker.emit('agent.status.changed',{paneKey:'a-pane',workspaceId:'a-local',state:'working',receivedAt:now})
     now+=presenceChangeInterval
     await producer.runtime.poll()
@@ -174,6 +202,58 @@ test('fresh desktops exchange consented working branches while scheduler discove
     await producer.runtime.poll()
     assert.equal(producer.calls.filter(c=>c.own).length,2)
   } finally {Date.now=clock;await producer.worker.deactivate();await reader.worker.deactivate()}
+})
+
+test('stopping offline survives a restart and the last badge expires at thirty minutes',async()=>{
+  const clock=Date.now
+  let now=clock()
+  Date.now=()=>now
+  const board:Board=new Map()
+  const publisher=await desktop(board,{},{projects:['a']})
+  const reader=await desktop(board)
+  try {
+    await publisher.runtime.poll()
+    const repository=(await publisher.select('a')).presence!.target
+    assert.equal((await reader.select('a')).presence?.rows[0]?.name,stationName)
+    publisher.setOffline(true)
+    const stopped=await publisher.worker.request('dashboard.action',{type:'setPresence',enabled:false,repository})
+    assert.ok(!stopped.presence?.enabled)
+    assert.equal(publisher.withdrawals.length,1)
+    const restart=await desktop(board,publisher.storage(),{projects:['a']})
+    try {
+      now+=30*60_000-1
+      await restart.runtime.poll()
+      assert.equal((await reader.worker.request('dashboard.get',{refresh:true})).presence?.rows[0]?.name,stationName)
+      now++
+      const expired=await reader.worker.request('dashboard.get',{refresh:true})
+      assert.ok(!expired.presence?.rows.some(row=>row.name || row.branches))
+      assert.equal(restart.calls.some(c=>c.own),false)
+      assert.deepEqual(restart.withdrawals,[])
+    } finally {await restart.worker.deactivate()}
+  } finally {Date.now=clock;await publisher.worker.deactivate();await reader.worker.deactivate()}
+})
+
+test('stopping never withdraws a report with another checkout, account, or installation',async()=>{
+  const board:Board=new Map()
+  const publisher=await desktop(board,{},{projects:['a']})
+  try {
+    await publisher.runtime.poll()
+    const repository=(await publisher.select('a')).presence!.target
+    const original=publisher.storage()
+    for (const changed of ['checkout','account','installation']) {
+      const storage={...original}
+      if (changed==='installation') storage['engine.v1.a.team.a.installation']=installation
+      const machine=await desktop(board,storage,{projects:['a']})
+      try {
+        await machine.select('a')
+        if (changed==='checkout') machine.origins.a='team/b'
+        if (changed==='account') machine.setAccount('new')
+        await machine.worker.request('dashboard.action',{type:'setPresence',enabled:false,repository})
+        assert.equal(machine.withdrawals.length,changed==='installation' ? 0 : 1)
+        assert.equal(board.get('node-team/a')?.length,1)
+      } finally {await machine.worker.deactivate()}
+    }
+  } finally {await publisher.worker.deactivate()}
 })
 
 test('a workstation reports all captured agents and indicates overflow beyond the inventory cap',async()=>{
@@ -377,6 +457,7 @@ test('public choices require the displayed account, survive restart and do not a
     assert.ok(!machine.calls.some(c=>c.own))
     const declined=await machine.worker.request('dashboard.action',{...action,enabled:false,publicAccount:'viewer'})
     assert.equal(declined.presence?.publicDecision?.pending,false)
+    assert.deepEqual(machine.withdrawals,[])
     const restart=await desktop(board,machine.storage(),{access})
     try {
       await restart.runtime.poll()
@@ -395,6 +476,9 @@ test('public choices require the displayed account, survive restart and do not a
           assert.equal(other.calls.some(c=>c.own),viewer==='viewer')
         } finally {await other.worker.deactivate()}
       }
+      await restart.worker.request('dashboard.action',{type:'setPresence',repository,enabled:false})
+      assert.equal(restart.withdrawals[0]?.allowPublic,true)
+      assert.deepEqual(board.get(repository.nodeId),[])
     } finally {await restart.worker.deactivate()}
   } finally {await machine.worker.deactivate()}
 })

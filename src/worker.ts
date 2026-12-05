@@ -3,7 +3,7 @@ import { StopInterlock, stopScope } from './interlock'
 import { registerTasksNavigation } from './worker-tasks-navigation'
 import { registerTimelineNavigation } from './timeline-navigation'
 import { readTeamProgress } from './team-progress'
-import { observedTasks, projectStations, readOverview, teamSources, type TeamProgress } from './overview'
+import { observedTasks, projectStations, readOverview, teamSources, type StationRead, type TeamProgress } from './overview'
 import { inspectStudio } from './studio'
 import type { ProjectInventory } from './protocol'
 import { projectPresenceInventory, readProjectInventory, readWorkspaceProject } from './project-inventory'
@@ -90,7 +90,7 @@ type ObservationIdentity = PresenceIdentity & {
   permission?:string; updated?:string; base?:string; coordination?:string; stations?:string
 }
 type PresenceEntry = {
-  scope?:symbol; stationHead?:string; identity?:PresenceIdentity; readAt:number; publishAt:number; readFailures:number; publishFailures:number; rows:Station[]; pending?:Promise<void>
+  scope?:symbol; stationHead?:string; identity?:PresenceIdentity; readAt:number; publishAt:number; readFailures:number; publishFailures:number; observation?:StationRead; pending?:Promise<void>
   lastPublished?:Station
 }
 
@@ -117,6 +117,7 @@ type Adapters = {
   observationIdentity?: (repository:string)=>Promise<ObservationIdentity>
   presenceIdentity?: (repository:string)=>Promise<PresenceIdentity>
   presence?: (nodeId: string, own?: Station, expectedViewerId?:string, publication?:PresencePublication) => Promise<Station[]>
+  withdrawPresence?: (nodeId:string, installation:string, viewer:string, publication:PresencePublication)=>Promise<void>
   origin(path: string): Promise<string>
   observationOrigin?: (project:{id:string;path:string})=>Promise<ObservedOrigin>
   github(repo: string): Pick<GitHub, 'inspect' | 'readyIssues'>
@@ -194,6 +195,9 @@ const defaults: Adapters = {
   origin: checkoutOrigin,
   observationOrigin: project=>observeOrigin(project),
   presence: (id,own,viewer,publication) => syncPresence(args=>command('gh',args),id,own,viewer,{publication}),
+  async withdrawPresence(id,installation,viewer,publication) {
+    await syncPresence(args=>command('gh',args),id,undefined,viewer,{publication,withdrawInstallation:installation})
+  },
   async checkPresenceCheckout(path) {
     // Git otherwise walks up from a missing nested checkout to its enclosing repository.
     if (!isAbsolute(path) || await command('git',['-C',path,'rev-parse','--is-inside-work-tree','--show-prefix'])!=='true')
@@ -281,8 +285,11 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       return {repository:repo,nodeId:legacy.nodeId,installation:legacy.installation,name:legacy.name}
     return legacy===null ? undefined : null
   }
+  function installationKey(project:string,repo:string) {
+    return 'engine.v1.'+project+'.'+repo.replace('/','.')+'.installation'
+  }
   async function stationInstallation(project:string,repo:string) {
-    const key='engine.v1.'+project+'.'+repo.replace('/','.')+'.installation'
+    const key=installationKey(project,repo)
     const existing=await orca.storage.get(key)
     if (existing===null) {
       const installation=randomUUID()
@@ -292,10 +299,10 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     if (typeof existing!=='string' || !/^[a-f0-9-]{36}$/i.test(existing)) throw new Error('Workstation identity unavailable')
     return existing
   }
-  async function publicChoice(repo:string,identity:PresenceIdentity) {
+  async function publicChoice(repo:string,identity:Pick<PresenceIdentity,'account'|'nodeId'>) {
     return orca.storage.get(decisionKey(repo,identity))
   }
-  function publicApproval(choice:JsonValue|undefined,project:string,repo:string,identity:PresenceIdentity) {
+  function publicApproval(choice:JsonValue|undefined,project:string,repo:string,identity:Pick<PresenceIdentity,'account'|'nodeId'>) {
     if (!choice || typeof choice!=='object' || Array.isArray(choice) || choice.project!==project) return
     const grant=savedConsent(choice)
     if (grant?.repository===repo && grant.account===identity.account && grant.nodeId===identity.nodeId) return grant
@@ -321,7 +328,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     const key=taskKey(project,repo,'presence')
     let entry=reports.get(key)
     if (!entry) {
-      entry={readAt:0,publishAt:0,readFailures:0,publishFailures:0,rows:[]}
+      entry={readAt:0,publishAt:0,readFailures:0,publishFailures:0}
       reports.set(key,entry)
     }
     return entry
@@ -400,7 +407,8 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     const claims=slot(()=>adapters.ledger(repo),value=>value.partial || value.claims.length ? minute : 5*minute)
     const stations=slot(async ()=>{
       if (!adapters.presence) throw new Error('Presence unavailable.')
-      return adapters.presence(identity.nodeId,undefined,identity.account)
+      const observedAt=Date.now()
+      return {rows:await adapters.presence(identity.nodeId,undefined,identity.account),observedAt}
     },()=>minute)
     const activity=slot(async ()=>{
       if (!adapters.repositoryActivity) throw new Error('Repository activity is unavailable.')
@@ -412,6 +420,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     let activityVersion=0
     let stationVersion=0
     return {invalidateActivity:()=>{ activityVersion++ },invalidateStations:()=>{ stationVersion++ },read(version:ObservationIdentity,fresh:boolean) {
+      const identityAt=Date.now()
       const base=version.base ?? ''
       let inspectionRead:ReturnType<typeof inspection>|undefined
       const inspect=()=>inspectionRead ??= inspection(base,fresh)
@@ -422,7 +431,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         return budget.run(()=>readyTasks(repo,policy,info.viewer))
       }),progress:()=>coordination==='absent' ? Promise.resolve<TeamProgress>({tasks:[],partial:false,ledger:{claims:[],partial:false}}) : progress(coordination,fresh),
       claims:()=>coordination==='absent' ? Promise.resolve({claims:[],partial:false}) : claims(coordination,fresh),
-      stations:()=>version.stations==='absent' ? Promise.resolve([]) : stations(JSON.stringify([version.stations,stationVersion]),fresh),activity:()=>activity(JSON.stringify([updated,activityVersion]),fresh)}
+      stations:()=>version.stations==='absent' ? Promise.resolve({rows:[],observedAt:identityAt}) : stations(JSON.stringify([version.stations,stationVersion]),fresh),activity:()=>activity(JSON.stringify([updated,activityVersion]),fresh)}
     }}
   }
   type Sources=ReturnType<typeof sources>
@@ -520,7 +529,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       check('GitHub origin', true, repo)
       const binding=await bindObservation(repo,fresh).catch(error=>{
         const entry=presenceEntry(s.project,repo)
-        entry.rows=[]
+        entry.observation=undefined
         entry.identity=undefined
         entry.scope=undefined
         cache=undefined
@@ -532,7 +541,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         const entry=presenceEntry(s.project,repo)
         const localConsent=await presenceConsent(s,repo)
         if (binding && (entry.stationHead!==binding.identity.stations || entry.scope!==binding.scope.id || fresh)) {
-          if (entry.scope!==binding.scope.id) entry.rows=[]
+          if (entry.scope!==binding.scope.id) entry.observation=undefined
           entry.readAt=0
         }
         if (binding && scan && !entry.pending && Date.now()>=entry.readAt) {
@@ -546,7 +555,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         // Saved consent remains revocable locally when GitHub is offline.
         const nodeId=identity?.nodeId ?? (localConsent?.repository===repo ? localConsent.nodeId : undefined)
         if (nodeId) {
-          const installation=await orca.storage.get('engine.v1.'+s.project+'.'+repo.replace('/','.')+'.installation')
+          const installation=await orca.storage.get(installationKey(s.project,repo))
           if (typeof installation==='string' && /^[a-f0-9-]{36}$/i.test(installation)) view.localInstallation=installation
           const isPublic=identity?.visibility==='PUBLIC'
           const choice=identity && await publicChoice(repo,identity)
@@ -554,13 +563,16 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
           const consent=effectivePresence(localConsent,s.project,repo,nodeId,identity,choice)
           const enabled=!!consent
           const accountChanged=enabled && consent.account && consent.account!==identity?.account
-          const localIds=entry.rows.length ? await localInstallationIds(repo) : new Set<string>()
+          const observed=entry.observation
+          const rows=observed?.rows ?? []
+          const localIds=rows.length ? await localInstallationIds(repo) : new Set<string>()
+          const projected=projectStations(currentNames(visibleStationReports(rows,view.localInstallation,localIds)),48*1024)
           view.presence={target:{projectId:s.project,fullName:repo,nodeId},enabled,
             ...(isPublic && identity && writablePresence(identity) ? {publicDecision:{account:identity.account,pending:(choice===null || choice===true) && !disabled}} : {}),
             shareName:enabled && consent.installation===installation && (!!consent.name || consent.automatic===true),
             shareBranches:enabled && consent.installation===installation && consent.shareBranches===true,
-            status:!identity || (enabled && !writablePresence(identity)) || accountChanged || entry.readFailures || (enabled && entry.publishFailures) ? 'unavailable' : entry.rows.length ? 'reported' : 'waiting',
-            rows:projectStations(currentNames(visibleStationReports(entry.rows,view.localInstallation,localIds)),48*1024).stations}
+            status:!identity || (enabled && !writablePresence(identity)) || accountChanged || entry.readFailures || (enabled && entry.publishFailures) ? 'unavailable' : rows.length ? 'reported' : 'waiting',
+            rows:projected.stations,...(observed && {membership:{observedAt:observed.observedAt,complete:projected.membershipComplete}})}
         }
       }
       view.onboarded = s.consent === repo
@@ -722,7 +734,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
           scopes.delete(repo)
           entry.readAt=0
           entry.identity=undefined
-          entry.rows=[]
+          entry.observation=undefined
           throw new Error('Presence account or repository changed. Refresh the selected project.')
         }
         if (!writablePresence(identity) || (identity.visibility==='PUBLIC' || input.publicAccount!==undefined) &&
@@ -758,11 +770,27 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
           if (prior?.repository!==repo || prior.nodeId!==target.nodeId) throw new Error('Presence repository changed.')
           await guard?.()
           await orca.storage.set(presenceKey(s.project),false)
-          if (prior.account) await orca.storage.set(decisionKey(repo,{nodeId:prior.nodeId,account:prior.account}),false)
+          if (prior.account) {
+            const identity={nodeId:prior.nodeId,account:prior.account}
+            const choice=await publicChoice(repo,identity)
+            await orca.storage.set(decisionKey(repo,identity),false)
+            const installation=prior.installation
+            if (adapters.withdrawPresence && installation && installation===await orca.storage.get(installationKey(s.project,repo))) {
+              const allowPublic=publicApproval(choice,s.project,repo,identity)?.installation===installation
+              try {
+                await adapters.withdrawPresence(identity.nodeId,installation,identity.account,{repository:repo,allowPublic,
+                  async checkCheckout() {
+                    if (closed || await selected(s,true)!==repo) throw new Error('Presence checkout changed')
+                  }})
+              } catch {
+                orca.log('Sharing stopped locally. The last workstation report will expire if it is still on GitHub.')
+              }
+            }
+          }
         }
         scopes.get(repo)?.sources.invalidateStations()
         entry.readAt=entry.publishAt=entry.publishFailures=0
-        entry.rows=[]
+        entry.observation=undefined
       }
       candidates.delete(s.project)
       note = input.enabled ? 'Enabled repository presence sharing' : 'Stopped repository presence sharing'
@@ -1257,7 +1285,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         if (!consent) binding ??= await bindObservation(repo)
         const identity=binding?.identity ?? discovered ?? await adapters.presenceIdentity!(repo)
         if (!identity.nodeId || identity.nodeId.length>256 || !identity.account) throw new Error('Missing presence identity')
-        if (entry.identity?.nodeId!==identity.nodeId || entry.identity.account!==identity.account) entry.rows=[]
+        if (entry.identity?.nodeId!==identity.nodeId || entry.identity.account!==identity.account) entry.observation=undefined
         entry.identity=identity
         verified=true
         if (consent && (consent.nodeId!==identity.nodeId || (consent.account && consent.account!==identity.account)))
@@ -1270,24 +1298,26 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         if (await selected(profile,true)!==repo) throw new Error('Presence checkout changed')
         if (closed) return
         if (binding) {
-          entry.scope=binding.scope.id
           entry.stationHead=binding.identity.stations
-          const rows=await binding.remote.stations()
+          const observed=await binding.remote.stations()
           if (!await stillCurrent(repo,binding,'stations')) throw new Error('Presence repository or account changed')
-          entry.rows=rows
+          entry.scope=binding.scope.id
+          entry.observation=observed
         } else {
-          entry.rows=await presence(identity.nodeId,sample,identity.account,consent ? {repository:repo,allowPublic,
+          const observedAt=Date.now()
+          const rows=await presence(identity.nodeId,sample,identity.account,consent ? {repository:repo,allowPublic,
             async checkCheckout() {
               if (closed || await selected(profile,true)!==repo) throw new Error('Presence checkout changed')
             }} : undefined)
+          entry.observation={observedAt,rows}
           entry.scope=scopes.get(repo)?.id
           scopes.get(repo)?.sources.invalidateStations()
         }
         entry.readFailures=0
-        entry.readAt=Date.now()+(entry.rows.some(s=>s.assigned || s.branches?.length) ? minute : 5*minute)
+        entry.readAt=Date.now()+(entry.observation.rows.some(s=>s.assigned || s.branches?.length) ? minute : 5*minute)
         if (sample) {
           entry.publishFailures=0
-          entry.lastPublished=entry.rows.find(row=>row.id===sample.id) ?? sample
+          entry.lastPublished=entry.observation.rows.find(row=>row.id===sample.id) ?? sample
           entry.publishAt=entry.lastPublished.at+presenceInterval
         }
       } catch {
@@ -1298,7 +1328,9 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
           entry.publishAt=retryAt
           entry.readAt=0 // A refused publication can still read the team.
         } else {
-          entry.rows=[]
+          // Keep the last successful membership (including an empty team) only in its verified viewer scope.
+          if (!verified || !binding || entry.scope!==binding.scope.id || scopes.get(repo)?.id!==binding.scope.id)
+            entry.observation=undefined
           entry.readAt=retryAt
         }
       }
@@ -1382,7 +1414,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
           if (!entry.identity && entry.readFailures && Date.now()<entry.readAt) return
           const identity=await budget.run(()=>adapters.presenceIdentity!(repo))
           if (!identity.nodeId || !identity.account) return
-          if (entry.identity?.account!==identity.account || entry.identity.nodeId!==identity.nodeId) entry.rows=[]
+          if (entry.identity?.account!==identity.account || entry.identity.nodeId!==identity.nodeId) entry.observation=undefined
           entry.identity=identity
           if (project.id===state.project) selectedUpdated=true
           if (!writablePresence(identity)) return

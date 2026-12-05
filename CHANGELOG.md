@@ -4,6 +4,7 @@
 
 - Branch progress lists each active agent, including agents working on the same branch. Each row shows the ETA for the linked issue or PR, or **ETA unavailable** when a forecast is missing.
 - Workstations share changed activity every two minutes and send a heartbeat every five minutes. The local workstation appears as connected after it publishes a named report with sharing enabled.
+- **Stop sharing** removes that workstation’s active report from GitHub. Teammates lose its badge on their next refresh. If the removal cannot reach GitHub, the badge expires 30 minutes after the last heartbeat.
 
 ## 0.1.27
 

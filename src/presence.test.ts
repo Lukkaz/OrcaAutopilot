@@ -148,23 +148,24 @@ function presenceRepo() {
       if (field('oid')!==oid) throw new Error('Expected head mismatch')
       assert.equal(field('ref'),repo.ref.id)
       assert.ok(source.includes('expectedHeadOid:$oid'))
-      for (const [path,content] of [['path','content'],['namesPath','names'],['branchesPath','branches'],['sessionsPath','sessions']]) {
-        if (field(path)) files.set(field(path)!,JSON.parse(Buffer.from(field(content)!,'base64').toString()))
+      for (const match of source.matchAll(/\{path:\$(\w+),contents:\$(\w+)\}/g)) {
+        files.set(field(match[1])!,JSON.parse(Buffer.from(field(match[2])!,'base64').toString()))
       }
+      for (const match of source.matchAll(/\{path:\$(\w+)\}/g)) assert.ok(files.delete(field(match[1])!))
       oid=(++commits).toString(16).padStart(40,'0')
       return reply({createCommitOnBranch:{commit:{oid}}})
+    }
+    const results:Record<string,unknown>={}
+    for (const match of source.matchAll(/(b\d+):object\(expression:"([a-f\d]{40}):([^"]+)"\)/g)) {
+      assert.equal(match[2],oid)
+      results[match[1]]=file(match[3])
     }
     if (field('expr')) {
       const atHead=(key:string)=>{
         assert.ok(field(key)!.startsWith(oid+':'))
         return file(field(key)!.slice(41))
       }
-      return reply({node:{object:atHead('expr'),legacy:atHead('legacy'),names:atHead('names')}})
-    }
-    const results:Record<string,unknown>={}
-    for (const match of source.matchAll(/(b\d+):object\(expression:"([a-f\d]{40}):([^"]+)"\)/g)) {
-      assert.equal(match[2],oid)
-      results[match[1]]=file(match[3])
+      Object.assign(results,{object:atHead('expr'),legacy:atHead('legacy'),names:atHead('names')})
     }
     return reply({node:results})
   }
@@ -209,6 +210,115 @@ test('two readers see scoped estimates and a paused issue while old readers see 
 })
 
 const agentKey=(i:number)=>i.toString(16).padStart(32,'0')
+
+const withdrawal={withdrawInstallation:id,publication:{repository:'team/a',allowPublic:false,async checkCheckout(){}}}
+const heartbeatFile='.orca-autopilot-presence-v2.json'
+const legacyFile='.orca-autopilot-presence-v1.json'
+const namesFile='.orca-autopilot-workstation-names-v1.json'
+
+test('withdrawal atomically removes one installation across current and legacy reports and leaves its namesake intact',async()=>{
+  const remote=presenceRepo(),at=Date.now()
+  const own={id,at,name:'Desktop',assigned:1,branches:[{...branches[0],agentKey:agentKey(1)}]}
+  const peer={...own,id:peerId}
+  await syncPresence(remote.gh,repo.id,own)
+  await syncPresence(remote.gh,repo.id,peer)
+  const legacyPeer={id:peerId,at:at-1,assigned:1,capacity:7}
+  remote.files.set(legacyFile,[{...legacyPeer,id},legacyPeer])
+  const peerDetails=[branchReport,sessionReport].map(file=>file.replace(id,peerId))
+  const preserved=peerDetails.map(file=>remote.files.get(file))
+  const withdraw=()=>syncPresence(remote.gh,repo.id,undefined,'account',withdrawal)
+  await withdraw()
+  assert.deepEqual(await syncPresence(remote.gh,repo.id),[peer])
+  assert.deepEqual(remote.files.get(heartbeatFile),[{id:peerId,assigned:1,at}])
+  assert.deepEqual(remote.files.get(legacyFile),[legacyPeer])
+  assert.deepEqual(remote.files.get(namesFile),{repositoryId:repo.id,reports:[{id:peerId,at,name:peer.name}]})
+  assert.equal(remote.files.has(branchReport),false)
+  assert.equal(remote.files.has(sessionReport),false)
+  assert.deepEqual(peerDetails.map(file=>remote.files.get(file)),preserved)
+  await withdraw()
+  assert.equal(remote.commits,3)
+})
+
+test('withdrawal never creates a presence branch or missing files and handles orphan reports',async()=>{
+  const remote=presenceRepo()
+  const withdraw=()=>syncPresence(remote.gh,repo.id,undefined,'account',withdrawal)
+  await withdraw()
+  assert.equal(remote.commits,0)
+  assert.equal(remote.files.size,0)
+  // Publishing this anonymous peer creates the ref and the v2 file only.
+  const at=Date.now(),peer={id:peerId,at,assigned:0}
+  await syncPresence(remote.gh,repo.id,peer)
+  await withdraw()
+  assert.deepEqual([...remote.files.keys()],[heartbeatFile])
+  assert.equal(remote.commits,1)
+  remote.files.delete(heartbeatFile)
+  const owned={id,at,repositoryId:repo.id,branches}
+  remote.files.set(branchReport,owned)
+  remote.files.set(sessionReport,{...owned,id:peerId})
+  await withdraw()
+  assert.deepEqual([...remote.files],[ [sessionReport,{...owned,id:peerId}] ])
+  assert.equal(remote.commits,2)
+  remote.files.set(sessionReport,{...owned,repositoryId:'other'})
+  await withdraw()
+  assert.equal(remote.commits,2)
+  remote.files.set(legacyFile,[{id,at,assigned:0,capacity:3}])
+  await withdraw()
+  assert.deepEqual(remote.files.get(legacyFile),[])
+  assert.equal(remote.files.has(namesFile),false)
+  assert.equal(remote.files.has(heartbeatFile),false)
+})
+
+test('withdrawal preserves a concurrent peer update and an applied commit with a lost reply runs once',async()=>{
+  const at=Date.now(),own={id,at,assigned:1,name:'Studio',branches}
+  const peer={...own,id:peerId,name:'Partner'}
+  for (const lostReply of [false,true]) {
+    const remote=presenceRepo()
+    await syncPresence(remote.gh,repo.id,own)
+    let intercept=true
+    await syncPresence(async args=>{
+      const source=args.find(a=>a.startsWith('query='))!
+      if (intercept && source.includes('createCommitOnBranch')) {
+        intercept=false
+        if (lostReply) await remote.gh(args)
+        else await syncPresence(remote.gh,repo.id,peer)
+        throw new Error('Concurrent write or lost response')
+      }
+      return remote.gh(args)
+    },repo.id,undefined,'account',withdrawal)
+    assert.equal(intercept,false)
+    assert.equal(remote.commits,lostReply ? 2 : 3)
+    assert.deepEqual(await syncPresence(remote.gh,repo.id),lostReply ? [] : [peer])
+  }
+})
+
+test('withdrawal requires the same writable repository, checkout and account at commit',async()=>{
+  const remote=presenceRepo()
+  const own={id,at:Date.now(),assigned:1,name:'Studio',branches}
+  await syncPresence(remote.gh,repo.id,own)
+  for (const change of ['origin','account','permission','public','checkout','ref','default branch']) {
+    let lookups=0,checks=0
+    await assert.rejects(syncPresence(async args=>{
+      const data=await remote.gh(args)
+      if (!args.some(arg=>arg.includes('viewerPermission')) || ++lookups!==2) return data
+      const response=JSON.parse(data).data
+      if (change==='origin') response.node.nameWithOwner='other/a'
+      if (change==='account') response.viewer.id='another'
+      if (change==='permission') response.node.viewerPermission='READ'
+      if (change==='public') response.node.visibility='PUBLIC'
+      if (change==='ref') response.node.ref.id='recreated'
+      if (change==='default branch') response.node.defaultBranchRef.name='autopilot/presence'
+      return reply(response)
+    },repo.id,undefined,'account',{withdrawInstallation:id,publication:{...withdrawal.publication,async checkCheckout(){
+      if (++checks===2 && change==='checkout') throw new Error('Changed checkout')
+    }}}))
+  }
+  for (const options of [{withdrawInstallation:id},{...withdrawal,withdrawInstallation:'../Main'}])
+    await assert.rejects(syncPresence(remote.gh,repo.id,undefined,'account',options),/Invalid workstation withdrawal/)
+  await assert.rejects(syncPresence(remote.gh,repo.id,own,'account',withdrawal),/Invalid workstation withdrawal/)
+  await assert.rejects(syncPresence(remote.gh,repo.id,undefined,undefined,withdrawal),/Invalid workstation withdrawal/)
+  assert.equal(remote.commits,1)
+  assert.deepEqual(await syncPresence(remote.gh,repo.id),[own])
+})
 
 test('per-agent reports retain duplicate branches while old readers get deduplicated branch and dispatch evidence',async()=>{
   const remote=presenceRepo(),at=Date.now()

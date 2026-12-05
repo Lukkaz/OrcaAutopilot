@@ -4,7 +4,9 @@ The **Connected development team** shows workstations with a named report in thi
 
 Autopilot enables sharing by default on writable private and internal GitHub repositories registered locally in Orca. For public repositories it asks once for each repository and account. Choose **Keep private** to decline and **Share workstation** to change that decision later. The workstation report includes the name, branch names and agent types. GitHub attributes the commits to the publishing account. A developer with read access can observe peers before scheduler onboarding.
 
-The worker batches changed agent activity every two minutes and sends a heartbeat every five minutes. Each agent has a separate row, including agents that share a branch. Older publishers can supply a combined branch report. Previous reports remain in Git history.
+The worker batches changed agent activity every two minutes and sends a heartbeat every five minutes. Each agent has a separate row, including agents that share a branch. Older publishers can supply a combined branch report.
+
+**Stop sharing** disables publication locally and removes this installation’s heartbeat, name, and agent reports from the current `autopilot/presence` branch. Teammates lose the badge on their next successful refresh. If removal fails, the last heartbeat expires after 30 minutes. Previous reports remain in Git history.
 
 ## Live verification on December 3, 2026
 

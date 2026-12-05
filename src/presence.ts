@@ -209,9 +209,14 @@ function samples(blob: PresenceBlob, legacy: boolean): Station[] {
 }
 
 export type PresencePublication = { repository:string; allowPublic:boolean; checkCheckout:()=>Promise<void> }
+type PresenceFileChange = {key:string; path:string; contents?:string}
 
 export async function syncPresence(gh: GhRunner, repositoryId: string, own?: ReportedStation, expectedViewerId?:string,
-  {requireCompleteRead = false,publication}: {requireCompleteRead?:boolean; publication?:PresencePublication} = {}) {
+  {requireCompleteRead = false,publication,withdrawInstallation}: {
+    requireCompleteRead?:boolean; publication?:PresencePublication; withdrawInstallation?:string
+  } = {}) {
+  if (withdrawInstallation!==undefined && (typeof withdrawInstallation!=='string' || !uuid.test(withdrawInstallation) ||
+      own || !publication || !expectedViewerId)) throw new Error('Invalid workstation withdrawal')
   const name=own?.name
   if (own) {
     const {name:reportedName,branches,branchesPartial,workingAgents,...anonymous}=own
@@ -248,10 +253,10 @@ export async function syncPresence(gh: GhRunner, repositoryId: string, own?: Rep
     const {viewer,node} = await query('query($repo:ID!,$ref:String!){viewer{id} node(id:$repo){... on Repository{id nameWithOwner visibility isArchived viewerPermission defaultBranchRef{name target{oid}} ref(qualifiedName:$ref){id target{oid}}}}}', {repo:repositoryId,ref:branch})
     if (node?.id!==repositoryId) throw new Error('Presence repository changed')
     if (expectedViewerId!==undefined && (!expectedViewerId || viewer?.id!==expectedViewerId)) throw new Error('Presence account changed')
-    if (own && (node.isArchived!==false || !['PRIVATE','INTERNAL'].includes(node.visibility) &&
+    if ((own || withdrawInstallation) && (node.isArchived!==false || !['PRIVATE','INTERNAL'].includes(node.visibility) &&
         !(node.visibility==='PUBLIC' && publication?.allowPublic))) throw new Error('Presence visibility changed')
     if (publication && node.nameWithOwner?.toLowerCase()!==publication.repository) throw new Error('Presence origin changed')
-    if (own && !['ADMIN','MAINTAIN','WRITE'].includes(node.viewerPermission)) throw new Error('Presence write permission unavailable')
+    if ((own || withdrawInstallation) && !['ADMIN','MAINTAIN','WRITE'].includes(node.viewerPermission)) throw new Error('Presence write permission unavailable')
     if (!node.defaultBranchRef || 'refs/heads/'+node.defaultBranchRef.name === branch) throw new Error('Presence branch unavailable')
     return node
   }
@@ -273,13 +278,76 @@ export async function syncPresence(gh: GhRunner, repositoryId: string, own?: Rep
   const fields = '{__typename ... on Blob{text isTruncated byteSize}}'
   async function snapshot(ref:{id:string;target:{oid:string}}, retry:boolean):Promise<ReportedStation[]> {
     if (!ref?.id || !/^[a-f0-9]{40}$/.test(ref.target?.oid)) throw new Error('Presence branch unreadable')
-    const result = await query('query($repo:ID!,$expr:String!,$legacy:String!,$names:String!){node(id:$repo){... on Repository{object(expression:$expr)'+fields+' legacy:object(expression:$legacy)'+fields+' names:object(expression:$names)'+fields+'}}}',
+    const ownPaths=withdrawInstallation ? [branchesPath(withdrawInstallation),sessionsPath(withdrawInstallation)] : []
+    const ownBlobs=ownPaths.map((file,i)=>'b'+i+':object(expression:"'+ref.target.oid+':'+file+'")'+fields).join(' ')
+    const result = await query('query($repo:ID!,$expr:String!,$legacy:String!,$names:String!){node(id:$repo){... on Repository{object(expression:$expr)'+fields+' legacy:object(expression:$legacy)'+fields+' names:object(expression:$names)'+fields+' '+ownBlobs+'}}}',
       {repo:repositoryId,expr:ref.target.oid+':'+path,legacy:ref.target.oid+':'+legacyPath,names:ref.target.oid+':'+namePath})
     const older = samples(result.node.legacy,true)
     let rows = samples(result.node.object,false)
     let reports:NamedReport[]=[]
-    try { reports=namedReports(result.node.names,repositoryId,requireCompleteRead) }
-    catch (error) { if (name || requireCompleteRead) throw error } // Anonymous coordination survives an unreadable optional name file.
+    try { reports=namedReports(result.node.names,repositoryId,requireCompleteRead || !!withdrawInstallation) }
+    catch (error) { if (name || requireCompleteRead || withdrawInstallation) throw error } // Anonymous coordination survives an unreadable optional name file.
+    async function commit(files:PresenceFileChange[]) {
+      const variables:Record<string,string>={ref:ref.id,oid:ref.target.oid}
+      const declarations:string[]=[], additions:string[]=[], deletions:string[]=[]
+      for (const {key,path,contents} of files) {
+        const pathKey=key==='content' ? 'path' : key+'Path'
+        variables[pathKey]=path
+        declarations.push('$'+pathKey+':String!')
+        if (contents===undefined) {
+          deletions.push('{path:$'+pathKey+'}')
+        } else {
+          variables[key]=Buffer.from(contents).toString('base64')
+          declarations.push('$'+key+':Base64String!')
+          additions.push('{path:$'+pathKey+',contents:$'+key+'}')
+        }
+      }
+      if (publication) {
+        await publication.checkCheckout()
+        const fresh=await lookup()
+        if (fresh.ref?.id!==ref.id) throw new Error('Presence ref changed')
+      }
+      const changes=[additions.length && 'additions:['+additions.join(',')+']',
+        deletions.length && 'deletions:['+deletions.join(',')+']'].filter(Boolean).join(',')
+      try {
+        const headline=withdrawInstallation ? 'Withdraw workstation presence' : 'Update workstation presence'
+        const written=await query('mutation($ref:ID!,$oid:GitObjectID!,'+declarations.join(',')+'){createCommitOnBranch(input:{branch:{id:$ref},expectedHeadOid:$oid,message:{headline:"'+headline+' [skip ci]"},fileChanges:{'+changes+'}}){commit{oid}}}',variables)
+        if (!written.createCommitOnBranch?.commit?.oid) throw new Error('Presence update unconfirmed')
+      } catch (error) {
+        // Only a changed head on this same ref warrants replay against a fresh snapshot.
+        if (retry) {
+          const latest=(await lookup()).ref
+          if (latest?.id===ref.id && latest.target?.oid!==ref.target.oid) return snapshot(latest,false)
+        }
+        throw error
+      }
+    }
+    if (withdrawInstallation) {
+      const keep=(row:{id:string})=>row.id!==withdrawInstallation
+      const files:PresenceFileChange[]=[]
+      if (rows.some(row=>!keep(row))) files.push({key:'content',path,contents:JSON.stringify(rows.filter(keep))})
+      if (older.some(row=>!keep(row))) {
+        // The dashboard projection discards v1 capacity. Keep the original peer records on disk.
+        const raw=JSON.parse(result.node.legacy.text)
+        files.push({key:'legacy',path:legacyPath,contents:JSON.stringify(raw.filter(keep))})
+      }
+      if (reports.some(row=>!keep(row))) {
+        const raw=JSON.parse(result.node.names.text)
+        files.push({key:'names',path:namePath,contents:JSON.stringify({...raw,reports:raw.reports.filter(keep)})})
+      }
+      for (const [i,file] of ownPaths.entries()) {
+        const blob=result.node['b'+i]
+        if (blob===undefined) throw new Error('Incomplete withdrawal snapshot')
+        if (!readableDetails(blob,i===0 ? maxDetailsBytes : maxSessionBytes)) continue
+        let record
+        try { record=JSON.parse(blob.text) } catch { continue }
+        if (record?.id===withdrawInstallation && record.repositoryId===repositoryId)
+          files.push({key:i===0 ? 'branches' : 'sessions',path:file})
+      }
+      if (files.length) await commit(files)
+      // Withdrawal is a mutation receipt. The observer reads its own current team snapshot.
+      return []
+    }
     if (requireCompleteRead && rows.some(row=>row.at>Date.now())) throw new Error('Peer heartbeat is ahead of the local clock')
     const details=new Map<string,Branch[]>()
     const workingCounts=new Map<string,number>()
@@ -389,17 +457,14 @@ export async function syncPresence(gh: GhRunner, repositoryId: string, own?: Rep
     rows = rows.filter(row => row.id !== own.id && own.at - row.at < 7 * 86400_000)
     if (rows.length >= 32) throw new Error('Presence file full')
     rows.push({id:own.id,assigned:own.assigned,at:own.at})
-    const variables:Record<string,string>={ref:ref.id,oid:ref.target.oid,path,content:Buffer.from(JSON.stringify(rows)).toString('base64')}
+    const files:PresenceFileChange[]=[{key:'content',path,contents:JSON.stringify(rows)}]
     if (name) {
       // A peer's accepted heartbeat can be slightly ahead of this writer's clock.
       // Keep its name binding until expiry so its branch report remains discoverable.
       reports=reports.filter(r=>r.id!==own.id && Date.now()-r.at<presenceFreshFor && rows.some(row=>row.id===r.id && row.at===r.at))
       reports.push({id:own.id,at:own.at,name})
-      variables.namesPath=namePath
-      variables.names=Buffer.from(JSON.stringify({repositoryId,reports})).toString('base64')
+      files.push({key:'names',path:namePath,contents:JSON.stringify({repositoryId,reports})})
     }
-    let extraVariables=name ? ',$names:Base64String!,$namesPath:String!' : ''
-    let extraFile=name ? ',{path:$namesPath,contents:$names}' : ''
     details.delete(own.id)
     workingCounts.delete(own.id)
     if (ownDetails?.complete===false) incomplete.add(own.id)
@@ -407,36 +472,10 @@ export async function syncPresence(gh: GhRunner, repositoryId: string, own?: Rep
     if (ownDetails) {
       details.set(own.id,ownDetails.branches)
       if (own.workingAgents!==undefined) workingCounts.set(own.id,own.workingAgents)
-      variables.branchesPath=branchesPath(own.id)
-      variables.branches=Buffer.from(ownDetails.legacy).toString('base64')
-      extraVariables+=',$branches:Base64String!,$branchesPath:String!'
-      extraFile+=',{path:$branchesPath,contents:$branches}'
-      if (ownDetails.sessions) {
-        variables.sessionsPath=sessionsPath(own.id)
-        variables.sessions=Buffer.from(ownDetails.sessions).toString('base64')
-        extraVariables+=',$sessions:Base64String!,$sessionsPath:String!'
-        extraFile+=',{path:$sessionsPath,contents:$sessions}'
-      }
+      files.push({key:'branches',path:branchesPath(own.id),contents:ownDetails.legacy})
+      if (ownDetails.sessions) files.push({key:'sessions',path:sessionsPath(own.id),contents:ownDetails.sessions})
     }
-    try {
-      if (publication) {
-        await publication.checkCheckout()
-        const fresh=await lookup()
-        if (fresh.ref?.id!==ref.id) throw new Error('Presence ref changed')
-      }
-      const written = await query('mutation($ref:ID!,$oid:GitObjectID!,$content:Base64String!,$path:String!'+extraVariables+'){createCommitOnBranch(input:{branch:{id:$ref},expectedHeadOid:$oid,message:{headline:"Update workstation presence [skip ci]"},fileChanges:{additions:[{path:$path,contents:$content}'+extraFile+']}}){commit{oid}}}', variables)
-      if (!written.createCommitOnBranch?.commit?.oid) throw new Error('Presence update unconfirmed')
-    } catch (error) {
-      // Only a changed head on this same ref warrants replay against a fresh snapshot.
-      if (retry) {
-        const latest=(await lookup()).ref
-        if (latest?.id===ref.id && latest.target?.oid!==ref.target.oid) {
-          return snapshot(latest,false)
-        }
-      }
-      throw error
-    }
-    return visible()
+    return (await commit(files)) ?? visible()
   }
   return snapshot(ref,true)
 }

@@ -47,7 +47,9 @@ One repository scan reads up to 30 open PRs, 40 recently updated open issues and
 
 Merged-branch cleanup runs on each installed machine using its own Git checkout and GitHub account. It enrolls eligible repositories automatically. [Cleanup rules](BRANCH-CLEANUP.md)
 
-The dedicated `autopilot/presence` branch contains the workstation name, installation ID, heartbeat, and each reported agent’s opaque identifier, branch, type and activity state. Select **Manage sharing → Stop sharing** to turn off reporting. Prior commits remain in Git history.
+The dedicated `autopilot/presence` branch contains the workstation name, installation ID, heartbeat, and each reported agent’s opaque identifier, branch, type and activity state.
+
+Select **Manage sharing → Stop sharing** to stop publishing and remove the workstation’s current report. Teammates lose its badge on their next successful refresh. If GitHub is unreachable, the badge expires 30 minutes after the last heartbeat. Prior commits remain in Git history.
 
 ## Run one supervised assignment
 

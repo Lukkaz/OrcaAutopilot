@@ -1587,6 +1587,47 @@ test('project stations require a fresh named report, ignore the local duplicate,
   assert.deepEqual(confirmations,[{intent,enabled:true,shareName:'Local studio'}])
   await view.unmount()
 })
+test('the newest complete station read removes withdrawn peers in All and in the selected project',async()=>{
+  const now=Date.now()
+  const target={projectId:'one',fullName:'team/repo',nodeId:'repo'}
+  const departed={id:'departed',name:'Departed peer',at:now-500,assigned:0}
+  const remaining={id:'remaining',name:'Remaining peer',at:now-500,assigned:0}
+  const directory={...inventory,projects:[...inventory.projects,{...local,id:'clone',name:'Clone'}]}
+  for (const selection of ['All','Example']) {
+    let data:DashboardSnapshot={...fresh,revision:now,onboarded:true,observedRepository:target.fullName,issueRepository:target,
+      presence:{enabled:false,target,status:'reported',rows:[departed,remaining],membership:{observedAt:now-100,complete:true}}}
+    let source:OverviewProject={projectId:'one',repository:target.fullName,stations:[departed,remaining],claims:[],tasks:[],
+      sources:{tasks:'current',claims:'current',stations:'current'},stationMembership:{observedAt:now-80,complete:true}}
+    const view=await mount(panel,{host:mockHost({requests:{
+      'dashboard.get':()=>data,'dashboard.inventory':()=>directory,
+      'dashboard.overview':()=>({observedAt:now,partial:false,projects:[source,{...source,projectId:'clone'}]})
+    }})})
+    try {
+      if (selection!=='All') await chooseProject(view,selection)
+      const seen=(name:string)=>!!view.find({type:'Box',text:'Connected '+name})
+      const snapshot=async(rows:typeof source.stations,observedAt:number,complete:boolean)=>{
+        data={...data,revision:data.revision+1,presence:{...data.presence!,rows,membership:{observedAt,complete}}}
+        await view.post('dashboard.changed',data)
+      }
+      assert.ok(seen(departed.name) && seen(remaining.name))
+      await snapshot([remaining],now-60,false)
+      assert.ok(seen(departed.name),'an incomplete read cannot revoke a peer')
+      await snapshot([remaining],now-60,true)
+      assert.ok(!seen(departed.name) && seen(remaining.name),'the newer snapshot removes only the departed peer')
+      await snapshot([],now-50,true)
+      assert.ok(!seen(departed.name) && !seen(remaining.name),'a verified empty snapshot clears older clone and coordinator reports')
+      source={...source,stations:[remaining],stationMembership:{observedAt:now-40,complete:true}}
+      await view.press({label:'Refresh'})
+      assert.ok(!seen(departed.name) && seen(remaining.name),'a later overview can report a returning peer')
+      await snapshot([departed],now-40,true)
+      assert.ok(!seen(departed.name) && seen(remaining.name),'equal read times consistently favor the complete overview')
+      source={...source,stations:[],stationMembership:{observedAt:now-20,complete:true}}
+      await view.press({label:'Refresh'})
+      assert.ok(!seen(departed.name) && !seen(remaining.name),'a verified empty overview clears the older snapshot')
+    } finally {await view.unmount()}
+  }
+})
+
 test('All lists projects in the picker and distinguishes partial project discovery from partial session counts',async()=>{
   const projects: ProjectInventory['projects'] = Array.from({length:10},(_,i)=>({
     ...local,id:'p'+i,name:'Project '+i,workspaces:0,working:0,waiting:0

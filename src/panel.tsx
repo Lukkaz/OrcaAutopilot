@@ -163,7 +163,7 @@ function refreshInterval(now:number) {
 function overviewContent(report:Overview) {
   // The overview contract carries a single repository activity per GitHub origin.
   return {...report,observedAt:undefined,projects:report.projects.map(project=>({
-    ...project,repositoryActivity:activityContent(project.repositoryActivity)
+    ...project,stationMembership:project.stationMembership?.complete,repositoryActivity:activityContent(project.repositoryActivity)
   }))}
 }
 async function refreshOverview(fresh=false) {
@@ -342,6 +342,7 @@ const snapshot=snapshotStore.value
 function snapshotContent(data:DashboardSnapshot) {
   const showLedgerTime=read(selectedProject)===data.repositoryId && read(drawer)==='activity'
   return {...data,revision:undefined,discoveryAt:undefined,
+    presence:data.presence && {...data.presence,membership:data.presence.membership?.complete},
     ledger:data.ledger && {...data.ledger,observedAt:showLedgerTime ? data.ledger.observedAt : !!data.ledger.observedAt},
     readiness:data.readiness.map(row=>row.label==='Last GitHub scan' && row.ready ? {...row,detail:''} : row)}
 }
@@ -920,7 +921,7 @@ const stageTones:Record<DashboardTask['stage'],Tone> = {
   queue:'neutral',active:'accent',review:'warning',ci:'accent',merge:'accent',complete:'success',blocked:'danger'
 }
 
-type TeamProject=Pick<OverviewProject,'projectId'|'repository'|'claims'|'tasks'|'sources'|'localInstallation'|'localNameShared'|'stations'|'repositoryActivity'|'repositoryActivityStatus'|'policy'>
+type TeamProject=Pick<OverviewProject,'projectId'|'repository'|'claims'|'tasks'|'sources'|'localInstallation'|'localNameShared'|'stations'|'stationMembership'|'repositoryActivity'|'repositoryActivityStatus'|'policy'>
 
 function connectedWorkstations(projects:TeamProject[]) {
   const now=Date.now()
@@ -929,6 +930,15 @@ function connectedWorkstations(projects:TeamProject[]) {
   const localIds=new Set(projects.map(project=>project.localInstallation))
   localIds.add(read(snapshot)?.localInstallation)
   const peers=new Map<string,RosterStation>()
+  // Clones can have an older overview of the same GitHub presence branch.
+  const membership=new Map<string,{observedAt:number; ids:Set<string>}>()
+  for (const project of projects) {
+    const read=project.stationMembership
+    const repo=project.repository.toLowerCase()
+    const previous=membership.get(repo)
+    if (read?.complete && (!previous || previous.observedAt<read.observedAt))
+      membership.set(repo,{observedAt:read.observedAt,ids:new Set(project.stations.map(station=>station.id))})
+  }
   // A newer report with zero branches supersedes an older report from another checkout of this repository.
   const reports=new Map<string,{project:TeamProject;station:Station}>()
   for (const project of projects) {
@@ -940,7 +950,10 @@ function connectedWorkstations(projects:TeamProject[]) {
         }
         continue
       }
-      const key=JSON.stringify([project.repository.toLowerCase(),station.id])
+      const repo=project.repository.toLowerCase()
+      const latest=membership.get(repo)
+      if (latest && (project.stationMembership?.observedAt ?? station.at)<latest.observedAt && !latest.ids.has(station.id)) continue
+      const key=JSON.stringify([repo,station.id])
       const prior=reports.get(key)
       if (!prior || station.at>prior.station.at || (station.at===prior.station.at && station.branches && !prior.station.branches))
         reports.set(key,{project,station})
@@ -1134,17 +1147,24 @@ function queueTasksComplete(data:DashboardSnapshot,shared:OverviewProject|undefi
     return !!shared.observationOnly && !data.onboarded || (shared.workTasksComplete ?? shared.sources.tasks==='current')
   return !data.onboarded || (data.workTasksComplete ?? (!!data.totals && !data.omittedTasks))
 }
-function observedTeam(data:DashboardSnapshot,shared:OverviewProject|undefined,at:number,localRows=data.presence?.rows ?? []) {
+function observedTeam(data:DashboardSnapshot,shared:OverviewProject|undefined,at:number,presence:DashboardSnapshot['presence']|null=data.presence) {
   const ledger=shared && shared.sources.claims!=='unavailable' && at>(data.ledger?.observedAt ?? 0)
     ? {claims:shared.claims,status:shared.sources.claims,observedAt:at} : data.ledger
-  const stations=new Map(shared?.stations.map(station=>[station.id,station]))
+  const localRows=presence?.rows ?? []
+  const local=presence?.membership
+  const remote=shared?.stationMembership ?? (shared && shared.sources.stations!=='unavailable'
+    ? {observedAt:at,complete:shared.sources.stations==='current'} : undefined)
+  // A complete read sees removals even when every remaining heartbeat is unchanged.
+  const localNewer=local && (!remote || local.observedAt>remote.observedAt || local.observedAt===remote.observedAt && local.complete && !remote.complete)
+  const localIds=localNewer && local.complete ? new Set(localRows.map(station=>station.id)) : undefined
+  const stations=new Map(shared?.stations.filter(station=>!localIds || localIds.has(station.id)).map(station=>[station.id,station]))
   for (const station of localRows) {
     const prior=stations.get(station.id)
-    if (!prior && shared?.sources.stations==='current' && station.at<=at) continue
+    if (!prior && remote?.complete && (local?.observedAt ?? station.at)<=remote.observedAt) continue
     if (!prior || station.at>prior.at || (station.at===prior.at && prior.branchesPartial &&
         (station.branches?.length ?? 0)>(prior.branches?.length ?? 0))) stations.set(station.id,station)
   }
-  return {ledger,stations:[...stations.values()]}
+  return {ledger,stations:[...stations.values()],stationMembership:localNewer ? local : remote}
 }
 
 function rosterProject(data:DashboardSnapshot,report:Overview|null):TeamProject {
@@ -1161,13 +1181,13 @@ function rosterProject(data:DashboardSnapshot,report:Overview|null):TeamProject 
     (!activityOrigin || activityOrigin===origin) && (!entry || entry.repository.toLowerCase()===origin) &&
     [data.issueRepository,data.operatorRepository].every(repo=>!repo || scope(repo)===scope(target))
   const at=report?.observedAt ?? 0
-  const {stations,ledger}=observedTeam(data,shared,at,current ? presence.rows : [])
+  const {stations,ledger,stationMembership}=observedTeam(data,shared,at,current ? presence : null)
   const selected=projectId===read(selectedProject)
   const verified=activityOrigin && activityOrigin===origin && !identityExpired(projectId,activity?.activity,report)
   const work=selected ? (verified ? activity?.activity : undefined) : shared?.repositoryActivity
   const policy=shared?.policy ?? (work && repositoryOrigin(data)===work.repository.toLowerCase()
     ? {mode:data.mode,base:work.base,branchProtection:'unknown' as const} : undefined)
-  return {projectId,repository:origin ?? '',stations,localInstallation:data.localInstallation ?? shared?.localInstallation,
+  return {projectId,repository:origin ?? '',stations,stationMembership,localInstallation:data.localInstallation ?? shared?.localInstallation,
     localNameShared:current && presence.enabled && presence.shareName && presence.status==='reported' ? true : undefined,
     policy:policy && {...policy,mode:data.mode},repositoryActivity:work,
     repositoryActivityStatus:selected ? work ? work.partial?'partial':'current' : 'unavailable' : shared?.repositoryActivityStatus,

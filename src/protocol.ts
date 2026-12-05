@@ -68,6 +68,7 @@ export type StationBranch = {branch:string; provider:string; agentKey?:string; d
   unavailable?:'insufficient-history'|'insufficient-tail'}
 export type Station = { id: string; at: number; assigned: number; workingAgents?:number; name?: string; branches?: StationBranch[]; branchesPartial?: true }
 export type SourceStatus = 'current' | 'partial' | 'unavailable'
+export type StationMembership = {observedAt:number; complete:boolean}
 export interface OverviewProject {
   workTasksComplete?:boolean
   waitingIssues?:number
@@ -84,6 +85,7 @@ export interface OverviewProject {
   tasks: DashboardTask[]
   claims: Ownership[]
   stations: Station[]
+  stationMembership?: StationMembership
   sources: Record<'tasks' | 'claims' | 'stations', SourceStatus>
 }
 export interface Overview { observedAt: number; partial: boolean; projects: OverviewProject[] }
@@ -130,7 +132,7 @@ export interface DashboardSnapshot {
   waitingIssues?:number
   observedRepository?: string
   discoveryAt?: number
-  presence?: { target: TaskRepository; enabled: boolean; shareName?: boolean; shareBranches?: boolean; publicDecision?:{account:string;pending:boolean}; status: 'waiting' | 'reported' | 'unavailable'; rows: Station[] }
+  presence?: { target: TaskRepository; enabled: boolean; shareName?: boolean; shareBranches?: boolean; publicDecision?:{account:string;pending:boolean}; status: 'waiting' | 'reported' | 'unavailable'; rows: Station[]; membership?: StationMembership }
   ledger?: { status: 'current' | 'stale' | 'unknown' | 'partial'; observedAt?: number; claims: Ownership[] }
   resources?: { memoryPercent?: number; cliAgents?: string[]; assigned: number; preferredAgent?: string; roleAgents?: Partial<Record<'implementation' | 'review' | 'remediation', 'codex' | 'claude'>> }
   localInstallation?: string
