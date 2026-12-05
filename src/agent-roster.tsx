@@ -4,14 +4,20 @@ import { assignmentRoles, branchProgress, compactEffort, type BranchEvidence, ty
 import {branchFreshFor} from './forecast-display'
 import type { DashboardTask, OverviewProject, Ownership, ProjectInventory, StationBranch } from './protocol'
 
+type BranchReport = StationBranch & {projectId:string;at?:number}
 export type RosterStation = { key:string; title:string; detail:string; state:string; tone:Tone; observedAt?:number; assigned?:number;
-  branchReports?:(StationBranch & {projectId:string;at?:number})[]; counts?:Map<string,{assigned:number;at:number;empty:boolean}> }
+  branchReports?:BranchReport[]; counts?:Map<string,{assigned:number;at:number;empty:boolean}> }
 type Project = Pick<OverviewProject,'projectId'|'repository'|'claims'|'tasks'|'sources'|'localInstallation'|'repositoryActivity'|'repositoryActivityStatus'|'policy'>
 
 function providerName(name?:string) {
   if (/^codex$/i.test(name ?? '')) return 'Codex'
   if (/^claude(?:[ -]code)?$/i.test(name ?? '')) return 'Claude Code'
   return name
+}
+
+function freshReportAt(branch:BranchReport, stationAt:number|undefined, now:number) {
+  const at=branch.at ?? stationAt
+  if (at!==undefined && at<=now && now-at<branchFreshFor) return at
 }
 
 function issueObservations(scoped:readonly Project[]) {
@@ -45,7 +51,7 @@ export function resetBranchPage() {
 }
 const branchesPerPage = 3
 type BranchRow = {station:string; branch:string; projectId:string; project:string; provider?:string; task?:DashboardTask; claimed:boolean;
-  evidence?:BranchEvidence; sessionKey?:string}
+  assignment?:string; evidence?:BranchEvidence; sessionKey?:string}
 
 function issueProgress(project:Project|undefined, issue:number|undefined, now:number, branch?:string):BranchGoal|undefined {
   const activity=project?.repositoryActivity
@@ -70,7 +76,7 @@ function issueProgress(project:Project|undefined, issue:number|undefined, now:nu
   }
   const row=activity.issues.find(item=>item.number===issue) ?? activity.branchEvidence?.issues.find(item=>item.number===issue)
   const closed=activity.closedIssues?.find(item=>item.number===issue)
-  if (closed) return row || pr ? undefined : {issue,closed:true,completedGoal:closed.completedGoal}
+  if (closed) return row ? undefined : {issue,closed:true,completedGoal:closed.completedGoal}
   const counts=row?.subIssues ?? pr?.goalChecklist
   const checklist=counts && Number.isSafeInteger(counts.total) && Number.isSafeInteger(counts.completed) &&
     counts.total>0 && counts.completed>=0 && counts.completed<=counts.total ? counts : undefined
@@ -130,6 +136,7 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
   const selectedName=selected?.name || projects[0]?.repository || projectId
   const sessionKey=(project:string,workspace:string,terminal:string)=>JSON.stringify([project,workspace,terminal])
   const linked=new Set<string>()
+  const supersededReports=new Set<BranchReport>()
   const sessionIndex=new Map(localSessions.flatMap(s=>s.terminalId ?
     [[sessionKey(s.projectId,s.workspaceId,s.terminalId),s] as const] : []))
   for (const {project,claim,task} of issueObservations(projects.filter(p=>p.repository)).values()) {
@@ -150,20 +157,33 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
     const phase=task.state.replace(/^Paused \/ /,'')
     const goal=issueProgress(project,claim?.issue,now,session?.branch || claim?.branch)
     if (goal?.closed) continue
-    if (paused && !goal) continue
     const suspended=paused ? 'paused' : task.effortState
-    if (suspended && (!projectId || !goal)) { if (key && claim?.execution===task.execution) linked.add(key); continue }
+    if (suspended && (!projectId || !goal) && key && claim?.execution===task.execution) linked.add(key)
     const role=phase==='REVIEWING' ? 'reviewer' : 'author'
-    if (!assignmentRoles.has(phase) || task.role!==role || (!suspended && task.stage!==(role==='reviewer'?'review':'active')) ||
+    const assignment=assignmentRoles.get(phase)
+    if (!assignment || task.role!==role || (!suspended && task.stage!==(role==='reviewer'?'review':'active')) ||
         !claim || claim.expiresAt<=now || claim.heartbeatAt>now || !task.execution || task.execution!==claim.execution ||
           project.sources.claims!=='current' || (!task.journal && project.sources.tasks!=='current')) continue
     const local=claim.installation===project.localInstallation
-    // An explicit suspended report is valid only for the selected project.
+    if (!task.journal && now-claim.heartbeatAt>=15*60_000) continue
     const station=local?'local':claim.installation
-    const witness=stationByKey.get(station)?.branchReports?.find(b=>b.projectId===project.projectId &&
-      b.branch===claim.branch && b.issue===claim.issue && providerName(b.provider)===providerName(task.agent) &&
-      b.state && b.at!==undefined && b.at>=claim.heartbeatAt && b.at<=now && now-b.at<branchFreshFor)
-    const proof=stationByKey.get(station)?.counts?.get(project.repository.toLowerCase())
+    const report=stationByKey.get(station)
+    let witness:BranchReport|undefined
+    let newerPresence=false
+    for (const b of report?.branchReports ?? []) {
+      if (byProject.get(b.projectId)?.repository.toLowerCase()!==project.repository.toLowerCase() ||
+          b.branch!==claim.branch || b.issue!==claim.issue || providerName(b.provider)!==providerName(task.agent)) continue
+      const at=freshReportAt(b,report?.observedAt,now)
+      if (at===undefined) continue
+      if (!local && suspended && !task.journal) {
+        // A peer can resume between heartbeats. A tied timestamp still supports the verified suspension.
+        if (at<=claim.heartbeatAt) supersededReports.add(b)
+        else newerPresence=true
+      }
+      if (b.state && at>=claim.heartbeatAt) witness=b
+    }
+    if (newerPresence || (suspended && (!projectId || !goal))) continue
+    const proof=report?.counts?.get(project.repository.toLowerCase())
     const empty=!!proof?.empty && proof.at>=claim.heartbeatAt && now-proof.at<branchFreshFor
     if ((witness || empty) && (!projectId || !goal)) continue
     if (task.journal) {
@@ -171,16 +191,15 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
       if (!suspended && session?.state!=='working' && !(projectId && goal && (session?.state==='waiting' || session?.state==='blocked'))) continue
     } else {
       // Shared role reports are read from the claim's exact heartbeat, generation and execution.
-      const report=stationByKey.get(station)
-      const scoped=report?.counts?.get(project.repository.toLowerCase())
-      const idleAfterClaim=(scoped?.assigned ?? report?.assigned)===0 && (scoped?.at ?? report?.observedAt ?? now)>=claim.heartbeatAt
-      if (now-claim.heartbeatAt>=15*60_000 || ((!empty && !witness && !suspended) && (idleAfterClaim || (local && locallyIdle)))) continue
+      const assigned=report?.counts ? proof?.assigned : report?.assigned
+      const idleAfterClaim=assigned===0 && (proof?.at ?? report?.observedAt ?? now)>=claim.heartbeatAt
+      if (!empty && !witness && !suspended && (idleAfterClaim || (local && locallyIdle))) continue
     }
     const branch=session?.branch || claim.branch
     if (branch) {
       if (key) linked.add(key)
       rows.push({station,branch,projectId:project.projectId,project:projectNames.get(project.projectId) || project.repository,
-        provider:session?.provider || task.agent,task,claimed:!session?.branch,evidence:{
+        provider:session?.provider || task.agent,task,assignment,claimed:!session?.branch,evidence:{
           goal,state:suspended ?? witness?.state ?? (empty ? 'last-known' : session?.state==='waiting' || session?.state==='blocked' ? session.state : undefined)}})
     }
   }
@@ -201,20 +220,29 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
   const localIds=new Set(projects.map(p=>p.localInstallation))
   const reportKey=(station:string,repository:string,branch:string,provider?:string)=>
     JSON.stringify([station,repository.toLowerCase(),branch,providerName(provider)?.toLowerCase()])
-  const reported=new Set(rows.map(r=>reportKey(r.station,byProject.get(r.projectId)?.repository || '',r.branch,r.provider)))
+  const reported=new Map<string,Set<number|undefined>>()
+  for (const row of rows) {
+    const key=reportKey(row.station,byProject.get(row.projectId)?.repository || '',row.branch,row.provider)
+    const issues=reported.get(key) ?? new Set<number|undefined>()
+    issues.add(row.task ? Number(row.task.issue.slice(1)) : row.evidence?.goal?.issue)
+    reported.set(key,issues)
+  }
   for (const station of stationByKey.values()) {
     if (station.key==='local' || localIds.has(station.key)) continue
     for (const report of station.branchReports ?? []) {
+      if (supersededReports.has(report)) continue
       const project=byProject.get(report.projectId)
       if (!project || (inventory && !visibleProjects.has(report.projectId))) continue
-      const at=report.at ?? station.observedAt
-      if (at===undefined || at>now || now-at>=branchFreshFor) continue
+      if (freshReportAt(report,station.observedAt,now)===undefined) continue
       const goal=issueProgress(project,report.issue,now,report.branch) ?? (report.issue ? {issue:report.issue} : undefined)
       if (goal?.closed || (!report.issue && !goal?.hasPull && !report.dispatchedTask)) continue
       if (report.state && !(projectId && (goal?.issue || goal?.hasPull))) continue
       const key=reportKey(station.key,project.repository,report.branch,report.provider)
-      if (reported.has(key)) continue
-      reported.add(key)
+      const issues=reported.get(key) ?? new Set<number|undefined>()
+      const issue=report.issue ?? goal?.issue
+      if (issues.has(undefined) || issues.has(issue) || (!issue && issues.size)) continue
+      issues.add(issue)
+      reported.set(key,issues)
       rows.push({station:station.key,projectId:report.projectId,project:projectNames.get(report.projectId) || project.repository,
         branch:report.branch,provider:report.provider,claimed:false,evidence:{goal,state:report.state}})
     }
@@ -268,7 +296,7 @@ function branchRoster(stations:readonly RosterStation[], projects:readonly Proje
         const task=member.task
         const issue=task?.issue ?? (member.evidence?.goal?.issue ? '#'+member.evidence.goal.issue : undefined)
         const details=projectId===undefined ? [row.project,provider,issue] :
-          [issue,provider,task && assignmentRoles.get(task.state),stationByKey.get(member.station)?.title]
+          [issue,provider,member.assignment,stationByKey.get(member.station)?.title]
         return [{key:task?.id ?? JSON.stringify([member.station,member.sessionKey,provider,index]),
           detail:details.filter(Boolean).join(' · '),evidence:member.evidence}]
       })
