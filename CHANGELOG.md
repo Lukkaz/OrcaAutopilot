@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.28
 
 - Branch progress lists each active agent, including agents working on the same branch. Each row shows the ETA for the linked issue or PR, or **ETA unavailable** when a forecast is missing.
 - Workstations share changed activity every two minutes and send a heartbeat every five minutes. The local workstation appears as connected after it publishes a named report with sharing enabled.
