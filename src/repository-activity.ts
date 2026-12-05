@@ -1,3 +1,4 @@
+import {checkpointAge,checkpointHistoryPages,checkpointFields,checkpointReviews,mergeTime,type CheckpointHistory} from './checkpoint-eta.ts'
 import {gatePolicy,type Steps} from './pr-milestones.ts'
 import {enrichMilestones} from './milestone-observations.ts'
 import {gateState,observedStepForecast,forecastStage,preferRepositoryMedian,recordForecasts,type Accuracy} from './pr-forecast-journal.ts'
@@ -60,6 +61,7 @@ export type RepositoryActivity = {
     goalLinkMissing?:true
     prMergeForecast?:PullMergeEstimate
     repositoryMedian?:GoalForecastRange
+    checkpointModel?:true
     originalModelEta?:number
     usedRepositoryMedian?:true
     goalForecastReason?:ForecastReason
@@ -128,6 +130,7 @@ const repositoryQuery = (fields:string) => `query RepositoryActivity($owner:Stri
       totalCount nodes {
         ...activityPull
         ${pullGoalFields}
+        ${checkpointReviews}
         createdAt headRefName headRepository { nameWithOwner }
         mergeable mergeStateStatus
         latestReviews(first:${reviewLimit}) { nodes { ...submittedReview } pageInfo { hasNextPage } }
@@ -139,7 +142,7 @@ const repositoryQuery = (fields:string) => `query RepositoryActivity($owner:Stri
       totalCount edges { cursor } nodes { ...activityPull } pageInfo { hasNextPage }
     }
     goalHistory:pullRequests(first:${goalHistoryLimit}, states:[MERGED], orderBy:{field:UPDATED_AT,direction:DESC}) {
-      pageInfo { hasNextPage endCursor } nodes { number baseRefName mergedAt ${pullGoalFields} ${headChecks} }
+      pageInfo { hasNextPage endCursor } nodes { number baseRefName mergedAt ${pullGoalFields} ${checkpointFields} ${headChecks} }
     }
   }
 }
@@ -298,28 +301,41 @@ export async function readRepositoryActivity(repository: string, gh: GhRunner = 
   if (repo.id!==tracking.repositoryId || reply.data.viewer?.id!==tracking.viewerId) throw new Error('Forecast repository or account changed.')
   const page=repo.goalHistory?.pageInfo, archive=tracking.archive
   const archiveKey=JSON.stringify([activity.base,page?.endCursor])
-  const needsHistory=activity.pulls.some(pr=>pr.goalForecastReason==='history' || pr.goalForecastReason==='uncertain')
+  const atCheckpoint=activity.pulls.some(pr=>pr.goalEligible && pr.createdAt && checkpointAge(activity.observedAt-pr.createdAt))
+  const needsHistory=atCheckpoint || activity.pulls.some(pr=>pr.goalForecastReason==='history' || pr.goalForecastReason==='uncertain')
   if (archive && needsHistory && page?.hasNextPage && cursor(page.endCursor)) {
-    if (archive.cursor!==archiveKey || !archive.at || activity.observedAt-archive.at>=15*60_000) {
+    if (archive.cursor!==archiveKey || atCheckpoint && !archive.checkpoint || !archive.at || activity.observedAt-archive.at>=15*60_000) {
       const document=`query OlderGoalHistory($owner:String!,$name:String!,$after:String!) {
         viewer { id } repository(owner:$owner,name:$name) { id nameWithOwner
           goalHistory:pullRequests(first:100,after:$after,states:[MERGED],orderBy:{field:UPDATED_AT,direction:DESC}) {
-            nodes { number baseRefName mergedAt ${pullGoalFields} }
+            pageInfo { hasNextPage endCursor } nodes { number baseRefName mergedAt ${pullGoalFields} ${atCheckpoint ? checkpointFields : ''} }
           }
         }
       }`
-      try {
-        const extra=await queryRepository(repository,document,gh,page.endCursor)
-        if (extra.data.viewer?.id!==tracking.viewerId || extra.data.repository.id!==tracking.repositoryId)
-          throw new Error('Historical repository identity changed.')
-        if (extra.errors?.length || !Array.isArray(extra.data.repository.goalHistory?.nodes)) throw new Error('Incomplete history.')
-        archive.rows=extra.data.repository.goalHistory.nodes.slice(0,100).flatMap((raw:unknown)=>
-          completedGoal(raw,repository,activity.base,activity.observedAt) ?? [])
-      } catch { archive.rows=[] }
+      const checkpoint:CheckpointHistory={rows:[],merges:[]}
+      archive.rows=[]
+      let after=page.endCursor
+      const visited=new Set<string>()
+      for (let i=0;i<(atCheckpoint ? checkpointHistoryPages : 1) && cursor(after) && !visited.has(after);i++) {
+        visited.add(after)
+        try {
+          const extra=await queryRepository(repository,document,gh,after)
+          const history=extra.data.repository.goalHistory
+          if (extra.data.viewer?.id!==tracking.viewerId || extra.data.repository.id!==tracking.repositoryId ||
+              extra.errors?.length || !Array.isArray(history?.nodes)) break
+          const rows=history.nodes.slice(0,100)
+          const goals=rows.flatMap((raw:unknown)=>completedGoal(raw,repository,activity.base,activity.observedAt) ?? [])
+          if (i===0) archive.rows=goals
+          checkpoint.rows.push(...goals)
+          checkpoint.merges.push(...rows.flatMap((raw:unknown)=>mergeTime(raw,repository,activity.base,activity.observedAt) ?? []))
+          after=history.pageInfo?.hasNextPage ? history.pageInfo.endCursor : undefined
+        } catch { break }
+      }
+      archive.checkpoint=atCheckpoint ? checkpoint : undefined
       archive.cursor=archiveKey
       archive.at=activity.observedAt
     }
-    if (archive.rows?.length) activity=projectActivity(repository,{...reply,errors},undefined,archive.rows)
+    if (archive.rows?.length || archive.checkpoint?.rows.length) activity=projectActivity(repository,{...reply,errors},undefined,archive.rows,archive.checkpoint)
   }
   const observations=new Map()
   for (const {issue} of [...tracking.branches,...tracking.records]) {
@@ -358,9 +374,10 @@ export async function readRepositoryActivity(repository: string, gh: GhRunner = 
   if (result.predictions.length) activity.prePrPredictions=result.predictions
   if (tracking.journal) {
     for (const pr of activity.pulls) {
+      if (pr.goalForecastRange?.cohort==='checkpoint') pr.checkpointModel=true
       const modeled=pr.goalForecast ?? pr.goalForecastRange
       if (modeled && pr.repositoryMedian && pr.createdAt && preferRepositoryMedian(tracking.journal.records,
-          forecastStage(activity.observedAt-pr.createdAt),activity.observedAt)) {
+          forecastStage(activity.observedAt-pr.createdAt),activity.observedAt,pr.checkpointModel)) {
         pr.originalModelEta=modeled.eta
         pr.usedRepositoryMedian=true
         delete pr.goalForecast
@@ -382,6 +399,7 @@ export async function readRepositoryActivity(repository: string, gh: GhRunner = 
   }
   for (const pr of activity.pulls) {
     delete pr.repositoryMedian
+    delete pr.checkpointModel
     delete pr.originalModelEta
     delete pr.usedRepositoryMedian
   }
@@ -411,7 +429,7 @@ export async function readRepositoryMergedPage(input:IssuePageRequest, gh:GhRunn
   return {repository,pulls,mergedPage}
 }
 
-function projectActivity(repository:string, reply:Awaited<ReturnType<typeof queryRepository>>, window?:'issues'|'merged',older:GoalTimeline[]=[]):RepositoryActivity {
+function projectActivity(repository:string, reply:Awaited<ReturnType<typeof queryRepository>>, window?:'issues'|'merged',older:GoalTimeline[]=[],checkpoint?:CheckpointHistory):RepositoryActivity {
   const repo=reply.data.repository
   const errors:{path?:unknown}[]=Array.isArray(reply.errors) ? reply.errors : []
   const queueError=(error:{path?:unknown})=>Array.isArray(error?.path) &&
@@ -757,8 +775,10 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
       if (Array.isArray(mergedHistory) && (eligible || stageOnly) && Array.isArray(goalNodes) &&
           goalNodes.length===1 && record(goalNodes[0]).number===pr.branchIssue) {
         const first=pullGoalModel(repository,pr.base,raw,mergedHistory,result.observedAt,true,rawOpen,[],milestones)
-        const expand=older.length && (first.goalForecastReason==='history' || first.goalForecastReason==='uncertain')
-        Object.assign(pr,expand ? pullGoalModel(repository,pr.base,raw,mergedHistory,result.observedAt,true,rawOpen,older,milestones) : first)
+        const extra=eligible && pr.createdAt && checkpointAge(result.observedAt-pr.createdAt) ? checkpoint : undefined
+        const expand=extra || older.length && (first.goalForecastReason==='history' || first.goalForecastReason==='uncertain')
+        Object.assign(pr,expand ? pullGoalModel(repository,pr.base,raw,mergedHistory,result.observedAt,true,rawOpen,
+          extra?.rows ?? older,milestones,extra?.merges) : first)
       }
     }
   }

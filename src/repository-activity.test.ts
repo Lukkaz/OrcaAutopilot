@@ -142,7 +142,8 @@ test('carries an earlier estimate, caches verified older timelines and scores cl
     return readRepositoryActivity('team/repo',async args=>{
       const older=args[5].includes('query OlderGoalHistory')
       if (older) archiveCalls++
-      const goalHistory=older ? {nodes:history} : {nodes:[],pageInfo:{hasNextPage:secondPage,endCursor:'next'}}
+      const goalHistory=older ? (archiveCalls===1 ? {nodes:history,pageInfo:{hasNextPage:true,endCursor:'last'}} :
+        {nodes:[sample(25,true)],pageInfo:{hasNextPage:false}}) : {nodes:[],pageInfo:{hasNextPage:secondPage,endCursor:'next'}}
       return JSON.stringify({data:{viewer:{id:'viewer'},repository:{...repo,id:'repo',open:page(completion ? [] : [item]),
         goalHistory,...(completion && {forecastPull12:completion})}}})
     },tracking)
@@ -152,10 +153,12 @@ test('carries an earlier estimate, caches verified older timelines and scores cl
   assert.equal(carried.checkpointAccuracy?.issued,1)
   assert.equal(journal[0].source,'earlier')
   const extended=await tracked(true)
-  assert.equal(extended.pulls[0].goalForecastRange?.cohort,'repository')
+  assert.equal(extended.pulls[0].goalForecastRange?.cohort,'checkpoint')
+  assert.equal(extended.pulls[0].goalForecastRange?.samples,4)
+  assert.equal(journal[0].checkpointModel,true)
   assert.equal(extended.prePrPredictions,undefined)
   await tracked(true)
-  assert.equal(archiveCalls,1)
+  assert.equal(archiveCalls,2)
   const completed=sample(12,true)
   completed.createdAt=at(25)
   completed.mergedAt=new Date().toISOString()

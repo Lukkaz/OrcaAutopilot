@@ -1,3 +1,4 @@
+import {checkpointAge,checkpointEstimate,checkpointTrace,checkpointState,mergeTime,type CheckpointTrace,type MergeTime} from './checkpoint-eta.ts'
 import {milestoneEstimate,type GatePolicy,type Peer,type Steps} from './pr-milestones.ts'
 import { sourceTime } from './activity-time.ts'
 import { completionMedian } from './completion-median.ts'
@@ -6,7 +7,7 @@ export const goalHistoryLimit=60
 
 // Interpolate into the existing bounded open and merged PR selections alongside activityPull.
 export const pullGoalFields = `
-  createdAt state isCrossRepository repository { nameWithOwner }
+  createdAt state isCrossRepository author { login } repository { nameWithOwner }
   goalIssue: closingIssuesReferences(first:1) { totalCount nodes {
     number repository { nameWithOwner } createdAt closedAt state stateReason
     subIssuesSummary { completed total } issueDependenciesSummary { blockedBy }
@@ -50,7 +51,7 @@ function linked(value:unknown, repository:string, base:string) {
 }
 
 export type GoalForecastRange = {
-  cohort:'green-head'|'similar-intake'|'repository'|'ci-review'
+  cohort:'green-head'|'similar-intake'|'repository'|'ci-review'|'checkpoint'
   issueStartedAt:number
   eta:number
   etaLow:number
@@ -69,7 +70,7 @@ export type GoalHistoryEvidence = {
 }
 
 type Link = NonNullable<ReturnType<typeof linked>>
-export type GoalTimeline={pull:number;issue:number;started:number;opened:number;merged:number;closed:number}
+export type GoalTimeline={pull:number;issue:number;started:number;opened:number;merged:number;closed:number;author?:string;trace?:CheckpointTrace}
 export function completedGoal(raw:unknown,repository:string,base:string,now:number):GoalTimeline|undefined {
   const past=linked(raw,repository,base)
   if (!past || past.pr.state!=='MERGED' || past.issue.state!=='CLOSED' || past.issue.stateReason!=='COMPLETED') return
@@ -79,7 +80,10 @@ export function completedGoal(raw:unknown,repository:string,base:string,now:numb
   if (changes?.length!==1 || event.__typename!=='ClosedEvent' || closer.__typename!=='PullRequest' ||
       identity(closer,repository)!==past.prNumber || closed===undefined || merged===undefined ||
       merged<past.opened || closed<merged || closed>now) return
-  return {pull:past.prNumber,issue:past.issueNumber,started:past.started,opened:past.opened,merged,closed}
+  const author=row(past.pr.author).login
+  const trace=checkpointTrace(past.pr)
+  return {pull:past.prNumber,issue:past.issueNumber,started:past.started,opened:past.opened,merged,closed,
+    ...(typeof author==='string' && {author:author.toLowerCase()}),...(trace && {trace})}
 }
 export function prePrIssueHistory(raw:unknown,repository:string,base:string,now:number) {
   const samples=new Map<number,{ageAtPull:number;duration:number}>()
@@ -163,7 +167,7 @@ type GoalModel = {
  * lower bounds only. A green-head range additionally assumes the same head goes on to merge.
  */
 export function pullGoalModel(repository:string, defaultBranch:string, rawOpenPr:unknown, rawMergedNodes:unknown,
-  observedAt:number, eligible:boolean, openPeers:unknown[]=[], older:readonly GoalTimeline[]=[], milestones?:{policy:GatePolicy;live:boolean;stageOnly?:boolean}):GoalModel {
+  observedAt:number, eligible:boolean, openPeers:unknown[]=[], older:readonly GoalTimeline[]=[], milestones?:{policy:GatePolicy;live:boolean;stageOnly?:boolean},olderMerges:readonly MergeTime[]=[]):GoalModel {
   const model:GoalModel={}
   if (eligible!==true || !/^[\w.-]+\/[\w.-]+$/.test(repository) || !defaultBranch ||
       !Number.isSafeInteger(observedAt) || !Array.isArray(rawMergedNodes) || rawMergedNodes.length>goalHistoryLimit ||
@@ -172,7 +176,9 @@ export function pullGoalModel(repository:string, defaultBranch:string, rawOpenPr
   if (!current || !openGoal(current)) return {goalForecastReason:'unverified'}
   const {pr,started,opened}=current, updated=sourceTime(pr.updatedAt)
   if (updated===undefined || updated<opened || updated>observedAt) return {goalForecastReason:'stale'}
-  if (observedAt-updated>day || observedAt-started>30*day) {
+  const atCheckpoint=checkpointAge(observedAt-opened)
+  const oldIssue=observedAt-started>30*day
+  if (observedAt-updated>day || oldIssue && !atCheckpoint) {
     // Freshly verified gates still describe the head while an idle PR has no time forecast.
     const steps=milestones && milestoneEstimate(pr,milestones.policy,observedAt,[],milestones.live)?.steps
     return {goalForecastReason:'stale',...(steps && {goalSteps:steps})}
@@ -180,7 +186,7 @@ export function pullGoalModel(repository:string, defaultBranch:string, rawOpenPr
 
   const age=observedAt-opened, lead=Math.max(hour,opened-started), green=greenHeadAt(current,observedAt)
   const intake=cohort(), checked=cohort(), repositoryPeers=cohort()
-  const stagePeers:Peer[]=[]
+  const stagePeers:Peer[]=[],goals:GoalTimeline[]=[]
   const pulls=new Set([current.prNumber]), issues=new Set([current.issueNumber])
   function add(link:Link, merged:number|undefined, end:number) {
     if (merged===undefined) observe(repositoryPeers,link.opened,age,undefined,end)
@@ -204,6 +210,7 @@ export function pullGoalModel(repository:string, defaultBranch:string, rawOpenPr
     if (!timeline) continue
     stagePeers.push({raw,opened:past.opened,closed:timeline.closed,merged:timeline.merged})
     if (!unique(past)) return {goalForecastReason:'unverified'}
+    goals.push(timeline)
     if (observedAt-timeline.closed<=180*day) observe(repositoryPeers,past.opened,age,timeline.merged,timeline.closed)
     if (observedAt-timeline.closed<=30*day) add(past,timeline.merged,timeline.closed)
   }
@@ -211,6 +218,7 @@ export function pullGoalModel(repository:string, defaultBranch:string, rawOpenPr
     if (pulls.has(timeline.pull) || issues.has(timeline.issue) || timeline.closed>observedAt || observedAt-timeline.closed>180*day) continue
     pulls.add(timeline.pull)
     issues.add(timeline.issue)
+    goals.push(timeline)
     observe(repositoryPeers,timeline.opened,age,timeline.merged,timeline.closed)
   }
   for (const raw of openPeers) {
@@ -245,6 +253,21 @@ export function pullGoalModel(repository:string, defaultBranch:string, rawOpenPr
     model.goalForecastRange=checkedRange
     return model
   }
+  if (broad && model.repositoryMedian && atCheckpoint) {
+    const author=row(pr.author).login
+    const merges=new Map<number,MergeTime>()
+    for (const raw of rawMergedNodes) {
+      const p=mergeTime(raw,repo,defaultBranch,observedAt)
+      if (p) merges.set(p.pull,p)
+    }
+    for (const p of olderMerges) if (!merges.has(p.pull)) merges.set(p.pull,p)
+    const state=checkpointState(checkpointTrace(pr),observedAt)
+    const forecast=checkpointEstimate({pull:current.prNumber,opened,started,reviewed:state.reviewed,draft:typeof pr.isDraft==='boolean' ? pr.isDraft : undefined,
+      author:typeof author==='string' ? author.toLowerCase() : undefined},
+      goals,[...merges.values()],observedAt)
+    if (forecast) return {...model,goalForecastRange:{...forecast,cohort:'checkpoint',issueStartedAt:started,censored:broad.censored}}
+  }
+  if (oldIssue) return {goalSteps:model.goalSteps,goalForecastReason:'stale'}
   const range=historicalRange(intake,opened,started,observedAt,'similar-intake')
   if (range && age<=7*day && range.samples>=intake.durations.length/4) {
     // Bound the empirical median by putting each unresolved peer at its last observed age

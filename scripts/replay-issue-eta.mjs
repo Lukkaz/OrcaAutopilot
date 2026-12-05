@@ -2,6 +2,7 @@
 import {readFileSync} from 'node:fs'
 import {resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
+import {checkpointState,checkpointTrace,checkpointHistoryPages,mergeTime} from '../src/checkpoint-eta.ts'
 import {gatePolicy} from '../src/pr-milestones.ts'
 import {gateState,observedStepForecast,preferRepositoryMedian} from '../src/pr-forecast-journal.ts'
 import {completedGoal,pullGoalModel,goalHistoryLimit} from '../src/pull-goal.ts'
@@ -19,6 +20,7 @@ const verified=history.flatMap(pr=>{
 })
 function asOpen(pr,at) {
   const copy=structuredClone(pr)
+  copy.isDraft=checkpointState(checkpointTrace(pr),at).draft
   copy.state='OPEN'
   copy.mergedAt=null
   copy.updatedAt=new Date(at).toISOString()
@@ -46,7 +48,7 @@ for (const {pr,goal} of verified.sort((a,b)=>a.goal.opened-b.goal.opened)) {
   const current=asOpen(pr,at)
   const peers=[current,...verified.filter(peer=>peer.goal.pull!==goal.pull && peer.goal.opened<=at && peer.goal.merged>at)
     .map(peer=>asOpen(peer.pr,at)),...open.filter(p=>Date.parse(p.createdAt)<=at && p.goalIssue?.nodes?.length===1).map(p=>asOpen(p,at))]
-  const older=merged.slice(goalHistoryLimit,goalHistoryLimit+100).flatMap(p=>completedGoal(p,name,base,at) ?? [])
+  const extra=merged.slice(goalHistoryLimit,goalHistoryLimit+100*checkpointHistoryPages)
   let steps,usedMilestones=false
   function estimate(model,key) {
     const journal=journals[key]
@@ -59,15 +61,19 @@ for (const {pr,goal} of verified.sort((a,b)=>a.goal.opened-b.goal.opened)) {
       return copy
     }) : recent
     let output=model(name,base,current,window,at,true,peers,[],options)
-    if (older.length && ['uncertain','history'].includes(output.goalForecastReason))
-      output=model(name,base,current,window,at,true,peers,older,options)
+    if (extra.length && (key==='current' || ['uncertain','history'].includes(output.goalForecastReason))) {
+      const archive=key==='current' ? extra : extra.slice(0,100)
+      output=model(name,base,current,window,at,true,peers,archive.flatMap(p=>completedGoal(p,name,base,at) ?? []),options,
+        archive.flatMap(p=>mergeTime(p,name,base,at) ?? []))
+    }
     if (key==='current') steps=output.goalSteps
     const observed=key==='current' && output.goalForecastReason!=='stale' && output.goalForecastRange?.cohort!=='ci-review' ?
       observedStepForecast(journal,steps,goal.pull,goal.opened,at) : undefined
     const modelPoint=observed ?? output.goalForecast ?? output.goalForecastRange
     const simple=output.repositoryMedian
-    const useSimple=simple && modelPoint && preferRepositoryMedian(journal,'20-minute',at)
-    journal.push({pull:goal.pull,opened:goal.opened,gateState:key==='current' ? gateState(steps) : undefined,stage:'20-minute',at,modelEta:modelPoint?.eta,simpleEta:simple?.eta,closed:goal.closed})
+    const checkpointModel=modelPoint?.cohort==='checkpoint' ? true : undefined
+    const useSimple=simple && modelPoint && preferRepositoryMedian(journal,'20-minute',at,checkpointModel)
+    journal.push({checkpointModel,pull:goal.pull,opened:goal.opened,gateState:key==='current' ? gateState(steps) : undefined,stage:'20-minute',at,modelEta:modelPoint?.eta,simpleEta:simple?.eta,closed:goal.closed})
     if (key==='current') usedMilestones=!useSimple && modelPoint?.cohort==='ci-review'
     return useSimple ? simple : modelPoint
   }
