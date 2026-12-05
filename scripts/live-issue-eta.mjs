@@ -46,15 +46,19 @@ if (mode==='capture') {
   }
   await sleep(Math.max(0,checkpoint-Date.now()))
   const acquisitionStart=Date.now()
-  let issued,observedAt,error
+  let issued,observedAt,openPullTotal,context,error
   try {
     const activity=await readRepositoryActivity(repo,activityQuery,{repositoryId:repository.id,viewerId:viewer.id,
       branchNames:[pull.headRefName],branches:[],records:[],archive:{},save:async()=>{},
       journal:{records:[],save:async rows=>{issued=rows.find(r=>r.pull===number && r.opened===opened)}}})
     observedAt=activity.observedAt
+    openPullTotal=activity.openPullTotal
+    const target=[...activity.pulls,...(activity.branchEvidence?.pulls ?? [])].find(p=>p.number===number && !p.merged)
+    if (target) context={cohort:target.goalForecastRange?.cohort,reason:target.goalForecastReason,
+      head:target.head,ci:target.goalSteps?.ci,review:target.goalSteps?.review}
   } catch(e) {error=e.message}
   const result={...plan,acquisitionStart,issuedAt:Date.now(),observedAt,issue:issued?.issue,eta:issued?.eta,
-    medianEta:issued?.simpleEta,source:issued?.source,error}
+    medianEta:issued?.simpleEta,source:issued?.source,openPullTotal,context,error}
   await publish(file+'.issued.json',result)
   console.log(JSON.stringify(result))
 } else {

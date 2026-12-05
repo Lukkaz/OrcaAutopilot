@@ -35,7 +35,7 @@ export function checkpointState(trace:CheckpointTrace|undefined,at:number) {
     reviewed:trace?.reviewAt!==undefined && trace.reviewAt<=at ? true : trace?.reviewsComplete ? false : undefined}
 }
 
-export type MergeTime={pull:number;opened:number;merged:number}
+export type MergeTime={pull:number;opened:number;merged:number;author?:string}
 export const checkpointHistoryPages=4
 export type CheckpointHistory={rows:GoalTimeline[];merges:MergeTime[]}
 export type CheckpointTarget={pull:number;opened:number;started:number;author?:string;draft?:boolean;reviewed?:boolean}
@@ -49,7 +49,8 @@ export function mergeTime(raw:unknown,repo:string,base:string,at:number):MergeTi
       p.repository?.nameWithOwner?.toLowerCase()!==repo || !Number.isSafeInteger(p.number) || p.number<=0) return
   const opened=sourceTime(p.createdAt),merged=sourceTime(p.mergedAt)
   if (opened===undefined || merged===undefined || merged<opened || merged>at) return
-  return {pull:p.number,opened,merged}
+  const author=p.author?.login
+  return {pull:p.number,opened,merged,...(typeof author==='string' && {author:author.toLowerCase()})}
 }
 
 type Sample={value:number;weight:number}
@@ -112,7 +113,52 @@ function workCalendar(history:MergeTime[]) {
   return {position,advance}
 }
 
-export function checkpointEstimate(target:CheckpointTarget,goals:readonly GoalTimeline[],merges:readonly MergeTime[],at:number) {
+function median(values:number[]) {
+  values.sort((a,b)=>a-b)
+  return (values[(values.length-1)>>1]+values[values.length>>1])/2
+}
+
+// Compare the most recent eight gaps between verified closures to the preceding
+// gaps. A burst or a pause can shift the estimate without multiplying it severalfold.
+function closurePace(goals:GoalTimeline[]) {
+  if (goals.length<17) return 1
+  const times=goals.map(g=>g.closed).sort((a,b)=>b-a).slice(0,41)
+  const gaps=times.slice(1).map((t,i)=>times[i]-t)
+  const relative=(median(gaps.slice(0,8))+60_000)/(median(gaps.slice(8))+60_000)
+  return Math.pow(Math.max(.25,Math.min(4,relative)),.25)
+}
+
+function mergeDelay(target:CheckpointTarget,history:MergeTime[],age:number,at:number,lag:number,prior:number) {
+  const weekday=(t:number)=>new Date(t).getUTCDay()%6!==0
+  const openingHour=new Date(target.opened).getUTCHours(), workingDay=weekday(target.opened)
+  const samples:Sample[]=[]
+  let mass=0,squares=0
+  for (const p of history) {
+    const delay=p.merged-p.opened-age
+    if (delay<=0) continue
+    const difference=Math.abs(new Date(p.opened).getUTCHours()-openingHour)
+    const clock=.25+.75*Math.exp(-Math.min(difference,24-difference)/3)
+    const recency=.3+.7*Math.exp(-(at-p.merged)/(28*day))
+    const weight=(target.author && target.author===p.author ? 6 : 1)*
+      (workingDay===weekday(p.opened) ? 1 : .35)*clock*recency
+    samples.push({value:delay+lag,weight})
+    mass+=weight
+    squares+=weight*weight
+  }
+  if (samples.length<3) return
+  samples.sort((a,b)=>a.value-b.value)
+  let cumulative=0
+  for (const sample of samples) {
+    cumulative+=sample.weight
+    if (cumulative>=mass/2) {
+      const effective=mass*mass/squares
+      return prior*Math.pow(sample.value/prior,effective/(effective+24))
+    }
+  }
+}
+
+export function checkpointEstimate(target:CheckpointTarget,goals:readonly GoalTimeline[],merges:readonly MergeTime[],at:number,
+  gateFactor=1,censorDelay?:number) {
   const age=at-target.opened
   if (!checkpointAge(age)) return
   const eligible=goals.filter(g=>g.pull!==target.pull && g.closed<=at && at-g.closed<=180*day && g.merged-g.opened>age)
@@ -131,14 +177,21 @@ export function checkpointEstimate(target:CheckpointTarget,goals:readonly GoalTi
     // Partially pool calendar-adjusted and ordinary elapsed time.
     values.push({value:Math.sqrt(wall*(calendar.advance(at,work)-at)),weight})
   }
-  const median=center(values,eligible.length)
+  const context=center(values,eligible.length)
   const remaining=eligible.map(g=>g.closed-g.opened-age).sort((a,b)=>a-b)
   const prior=(remaining[(remaining.length-1)>>1]+remaining[remaining.length>>1])/2
   const mass=values.reduce((s,p)=>s+p.weight,0)
   const effective=mass*mass/values.reduce((s,p)=>s+p.weight*p.weight,0)
   const trust=effective/(effective+12)
   const low=remaining[0],high=remaining[remaining.length-1]
-  const delay=Math.max(low,Math.min(high,Math.round(prior*Math.pow(median/prior,trust))))
+  const linkedDelay=prior*Math.pow(context/prior,trust)
+  const transfer=mergeDelay(target,history,age,at,median(eligible.map(g=>g.closed-g.merged)),prior)
+  const combined=transfer===undefined ? linkedDelay : Math.sqrt(linkedDelay*transfer)
+  // Unfinished peers can lengthen the risk-set median. Only the supported
+  // upward adjustment is used; an even-sized lower median cannot shorten it.
+  const censorFactor=censorDelay===undefined ? 1 : Math.sqrt(Math.max(1,censorDelay/prior))
+  const estimate=combined*closurePace(eligible)*gateFactor*censorFactor
+  const delay=Math.max(low,Math.min(high,Math.round(estimate)))
   if (delay<=0 || delay>7*day) return
   return {eta:at+delay,etaLow:at+low,etaHigh:at+high,samples:eligible.length}
 }

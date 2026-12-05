@@ -227,7 +227,7 @@ test('carries an earlier estimate, caches verified older timelines and scores cl
   const extended=await tracked(true)
   assert.equal(extended.pulls[0].goalForecastRange?.cohort,'checkpoint')
   assert.equal(extended.pulls[0].goalForecastRange?.samples,4)
-  assert.equal(journal[0].checkpointModel,true)
+  assert.equal(journal[0].checkpointModel,2)
   assert.equal(extended.prePrPredictions,undefined)
   await tracked(true)
   assert.equal(archiveCalls,2)

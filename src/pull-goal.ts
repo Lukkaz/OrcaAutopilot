@@ -230,17 +230,18 @@ export function pullGoalModel(repository:string, defaultBranch:string, rawOpenPr
   }
 
   const broad=historicalRange(repositoryPeers,opened,started,observedAt,'repository')
-  if (broad && age<=7*day && !milestones?.stageOnly) {
+  if (broad && age<=7*day && (!milestones?.stageOnly || atCheckpoint)) {
     const eta=opened+median([...repositoryPeers.survivors])
     if (eta-observedAt<=7*day) model.repositoryMedian={...broad,eta}
   }
+  const candidate=milestones && milestoneEstimate(pr,milestones.policy,observedAt,stagePeers,milestones.live)
   if (milestones) {
-    const candidate=milestoneEstimate(pr,milestones.policy,observedAt,stagePeers,milestones.live)
     model.goalSteps=candidate?.steps ?? {basis:'steps',requiredCI:false,requiredReview:false}
     if (candidate?.steps.ci==='rework' || candidate?.steps.review==='rework') delete model.repositoryMedian
-    if (candidate?.range) return {...model,goalForecastRange:candidate.range}
-    if (milestones.stageOnly || candidate?.steps.ci==='rework' || candidate?.steps.review==='rework')
-      return {...model,goalForecastReason:'history'}
+    if (candidate?.range && (!atCheckpoint || !model.repositoryMedian))
+      return {...model,goalForecastRange:candidate.range}
+    if ((milestones.stageOnly && !candidate?.range) || candidate?.steps.ci==='rework' || candidate?.steps.review==='rework')
+      return {goalSteps:model.goalSteps,goalForecastReason:'history'}
   }
   if (intake.durations.length) model.goalHistoryEvidence={
     completed:intake.durations.length,stillOpenAtAge:intake.survivors.length,censored:intake.censored.length,
@@ -248,10 +249,6 @@ export function pullGoalModel(repository:string, defaultBranch:string, rawOpenPr
     shortestPrToCloseMs:Math.min(...intake.durations),longestPrToCloseMs:Math.max(...intake.durations)
   }
   const checkedRange=green===undefined ? undefined : historicalRange(checked,green,started,observedAt,'green-head')
-  if (checkedRange) {
-    model.goalForecastRange=checkedRange
-    return model
-  }
   if (broad && model.repositoryMedian && atCheckpoint) {
     const author=row(pr.author).login
     const merges=new Map<number,MergeTime>()
@@ -263,9 +260,11 @@ export function pullGoalModel(repository:string, defaultBranch:string, rawOpenPr
     const state=checkpointState(checkpointTrace(pr),observedAt)
     const forecast=checkpointEstimate({pull:current.prNumber,opened,started,reviewed:state.reviewed,draft:typeof pr.isDraft==='boolean' ? pr.isDraft : undefined,
       author:typeof author==='string' ? author.toLowerCase() : undefined},
-      goals,[...merges.values()],observedAt)
+      goals,[...merges.values()],observedAt,candidate?.gateFactor,
+      broad.censored ? broad.eta-observedAt : undefined)
     if (forecast) return {...model,goalForecastRange:{...forecast,cohort:'checkpoint',issueStartedAt:started,censored:broad.censored}}
   }
+  if (candidate?.range || checkedRange) return {...model,goalForecastRange:candidate?.range ?? checkedRange}
   if (oldIssue) return {goalSteps:model.goalSteps,goalForecastReason:'stale'}
   const range=historicalRange(intake,opened,started,observedAt,'similar-intake')
   if (range && age<=7*day && range.samples>=intake.durations.length/4) {

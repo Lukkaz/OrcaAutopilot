@@ -59,6 +59,17 @@ test('matches joint CI and review state at the checkpoint and measures actual wa
   current.milestoneCommits.totalCount=4
   assert.equal(milestoneEstimate(current,policy,t+20*m,peers,false),undefined)
 })
+test('a common CI state cannot move the checkpoint ETA without observed contrasting peers',()=>{
+  const current=pull(0,10,'APPROVED')
+  const peer=(i:number,fast:boolean)=>{
+    const open=-2000-i*150, duration=fast ? 50 : 130
+    return {raw:pull(open,fast ? 10 : 60,'APPROVED'),opened:t+open*m,merged:t+(open+duration)*m,closed:t+(open+duration)*m}
+  }
+  const passed=[0,1,2,3].map(i=>peer(i,true)),waiting=[4,5,6,7,8].map(i=>peer(i,false))
+  assert.equal(milestoneEstimate(current,policy,t+20*m,passed)?.gateFactor,1)
+  assert.ok(milestoneEstimate(current,policy,t+20*m,[...passed,...waiting])!.gateFactor!<1)
+})
+
 test('optional and incomplete requirements cannot award progress; three prior repairs can supply a repair ETA',()=>{
   const current=pull(0,40)
   const observed=gatePolicy({branchProtectionRule:null,refUpdateRule:null,rules:{nodes:[],pageInfo:{hasNextPage:false}}})

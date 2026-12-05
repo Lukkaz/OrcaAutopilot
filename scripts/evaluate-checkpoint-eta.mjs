@@ -64,10 +64,10 @@ function forecast(engine,select,history,options) {
   if (archiveAvailable && (newModel || ['history','uncertain'].includes(out.goalForecastReason)))
     out=engine(name,base,target,recent,at,true,peers,older,undefined,merges)
   const point=out.goalForecast ?? out.goalForecastRange, simple=out.repositoryMedian
-  const contextual=point?.cohort==='checkpoint' ? true : undefined
+  const contextual=point?.cohort==='checkpoint' ? (newModel ? 2 : true) : undefined
   const useSimple=point && simple && select(history,'20-minute',at,contextual)
   return {eta:useSimple ? simple.eta : point?.eta,contextual:!!contextual && !useSimple,
-    record:{pull:target.number,at,stage:'20-minute',...(contextual && {checkpointModel:true}),modelEta:point?.eta,simpleEta:simple?.eta}}
+    record:{pull:target.number,at,stage:'20-minute',...(contextual && {checkpointModel:contextual}),modelEta:point?.eta,simpleEta:simple?.eta}}
 }
 function run(file,recentIds) {
   const snapshot=JSON.parse(readFileSync(file,'utf8'))

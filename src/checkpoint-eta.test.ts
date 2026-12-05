@@ -41,6 +41,23 @@ test('a +20m forecast uses completed survivors available by the landmark and cap
     createdAt:iso(start),mergedAt:iso(at+minute)},'a/b','main',at),undefined)
 })
 
+test('merge timing transfers author-specific waits only from known surviving merges',()=>{
+  const target={pull:1,opened:start,started:start-day,author:'quick'}
+  const goals=[30,70,100,170,300,500].map((duration,i)=>{
+    const opened=start-(40+i)*day
+    return {pull:i+2,issue:i+200,opened,started:opened-day,merged:opened+duration*minute,closed:opened+duration*minute}
+  })
+  const merges=Array.from({length:60},(_,i)=>{
+    const opened=start-(i+3)*day,fast=i%2===0
+    return {pull:100+i,opened,merged:opened+(fast ? 35 : 400)*minute,author:fast ? 'quick' : 'slow'}
+  })
+  const predict=(author:string,history=merges)=>checkpointEstimate({...target,author},goals,history,at)!.eta
+  assert.ok(predict('quick')<predict('slow'))
+  assert.equal(predict('quick',[...merges,{pull:903,author:'quick',opened:start-day,merged:at+minute}]),predict('quick'))
+  assert.equal(preferRepositoryMedian(goals.map(g=>({stage:'20-minute',issue:g.issue,pull:g.pull,opened:1,
+    at:10,modelEta:80,simpleEta:50,closed:53,checkpointModel:true})), '20-minute',100,2),false)
+})
+
 test('selecting a checkpoint forecast uses scores from the same algorithm generation',()=>{
   const records:IssuedForecast[]=Array.from({length:5},(_,i)=>({stage:'20-minute',issue:i+20,pull:i+1,opened:1,at:10,
     modelEta:80,simpleEta:50,closed:53}))

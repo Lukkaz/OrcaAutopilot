@@ -62,7 +62,7 @@ export type RepositoryActivity = {
     goalLinkMissing?:true
     prMergeForecast?:PullMergeEstimate
     repositoryMedian?:GoalForecastRange
-    checkpointModel?:true
+    checkpointModel?:true|2
     originalModelEta?:number
     usedRepositoryMedian?:true
     goalForecastReason?:ForecastReason
@@ -313,7 +313,8 @@ export async function readRepositoryActivity(repository: string, gh: GhRunner = 
   if (repo.id!==tracking.repositoryId || reply.data.viewer?.id!==tracking.viewerId) throw new Error('Forecast repository or account changed.')
   const page=repo.goalHistory?.pageInfo, archive=tracking.archive
   const archiveKey=JSON.stringify([activity.base,page?.endCursor])
-  const atCheckpoint=activity.pulls.some(pr=>pr.goalEligible && pr.createdAt && checkpointAge(activity.observedAt-pr.createdAt))
+  const atCheckpoint=activity.pulls.some(pr=>(pr.goalEligible || pr.goalForecastRange?.cohort==='ci-review' ||
+    pr.goalForecastRange?.cohort==='checkpoint') && pr.createdAt && checkpointAge(activity.observedAt-pr.createdAt))
   const needsHistory=atCheckpoint || activity.pulls.some(pr=>pr.goalForecastReason==='history' || pr.goalForecastReason==='uncertain')
   if (archive && needsHistory && page?.hasNextPage && cursor(page.endCursor)) {
     if (archive.cursor!==archiveKey || atCheckpoint && !archive.checkpoint || !archive.at || activity.observedAt-archive.at>=15*60_000) {
@@ -367,7 +368,7 @@ export async function readRepositoryActivity(repository: string, gh: GhRunner = 
     const last=tracking.journal.records.find(r=>r.pull===pr.number && r.issue===pr.branchIssue && r.at<=activity.observedAt)
     if (key && last?.gateState===key && last.head===pr.head && last.remaining!==undefined && pr.goalSteps.remaining!==undefined)
       pr.goalSteps.remaining=last.remaining
-    if (pr.goalForecastRange?.cohort==='ci-review' || pr.goalForecastReason==='stale') continue
+    if (pr.goalForecastRange?.cohort==='ci-review' || pr.goalForecastRange?.cohort==='checkpoint' || pr.goalForecastReason==='stale') continue
     const learned=observedStepForecast(tracking.journal.records,pr.goalSteps,pr.number,pr.createdAt,activity.observedAt)
     if (learned) {
       delete pr.goalForecast
@@ -386,7 +387,7 @@ export async function readRepositoryActivity(repository: string, gh: GhRunner = 
   if (result.predictions.length) activity.prePrPredictions=result.predictions
   if (tracking.journal) {
     for (const pr of activity.pulls) {
-      if (pr.goalForecastRange?.cohort==='checkpoint') pr.checkpointModel=true
+      if (pr.goalForecastRange?.cohort==='checkpoint') pr.checkpointModel=2
       const modeled=pr.goalForecast ?? pr.goalForecastRange
       if (modeled && pr.repositoryMedian && pr.createdAt && preferRepositoryMedian(tracking.journal.records,
           forecastStage(activity.observedAt-pr.createdAt),activity.observedAt,pr.checkpointModel)) {
@@ -796,7 +797,7 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
       if (Array.isArray(mergedHistory) && (eligible || stageOnly) && Array.isArray(goalNodes) &&
           goalNodes.length===1 && record(goalNodes[0]).number===pr.branchIssue) {
         const first=pullGoalModel(repository,pr.base,raw,mergedHistory,result.observedAt,true,allOpen,[],milestones)
-        const extra=eligible && pr.createdAt && checkpointAge(result.observedAt-pr.createdAt) ? checkpoint : undefined
+        const extra=(eligible || first.goalForecastRange) && pr.createdAt && checkpointAge(result.observedAt-pr.createdAt) ? checkpoint : undefined
         const expand=extra || older.length && (first.goalForecastReason==='history' || first.goalForecastReason==='uncertain')
         Object.assign(pr,expand ? pullGoalModel(repository,pr.base,raw,mergedHistory,result.observedAt,true,allOpen,
           extra?.rows ?? older,milestones,extra?.merges) : first)

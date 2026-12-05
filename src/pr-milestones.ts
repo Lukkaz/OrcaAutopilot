@@ -156,7 +156,7 @@ export function milestoneEstimate(raw:unknown,policy:GatePolicy,at:number,peers:
       if (!known.some(other=>other!==key && current[other]?.state==='rework')) comparisons.push([key])
     }
   }
-  const groups=comparisons.map(keys=>({keys,finished:[] as number[],censored:[] as number[],possible:[] as number[]}))
+  const groups=comparisons.map(keys=>({keys,finished:[] as number[],censored:[] as number[],possible:[] as number[],reference:[] as number[]}))
   const age=at-opened
   for (const peer of peers) {
     if (peer.opened>at || peer.closed!==undefined && (peer.closed>at || at-peer.closed>180*day)) continue
@@ -180,6 +180,7 @@ export function milestoneEstimate(raw:unknown,policy:GatePolicy,at:number,peers:
     const past=gates(obj(peer.raw),policy,checkpoint,false)
     for (const group of groups) {
       const comparable=group.keys.filter(k=>past?.[k] && past[k]?.state!=='unknown')
+      if (peer.closed && comparable.length===group.keys.length) group.reference.push(end-checkpoint)
       if (past && comparable.some(k=>k==='ci' ? !sameCheck(current,past) : current.review?.state!==past.review?.state)) continue
       if (comparable.length!==group.keys.length) {
         if (!peer.closed) group.possible.push(at-checkpoint)
@@ -191,14 +192,21 @@ export function milestoneEstimate(raw:unknown,policy:GatePolicy,at:number,peers:
   const credit=shares.length>=3 ? median(shares) : parts.filter(g=>g.state==='passed').length/(parts.length+1)
   if (policy.known && parts.length && !parts.every(g=>g.state==='unknown'))
     steps.remaining=Math.max(1,100-Math.min(99,Math.round(100*credit)))
-  for (const {finished,censored,possible} of groups.sort((a,b)=>b.keys.length-a.keys.length || b.finished.length-a.finished.length)) {
+  for (const {finished,censored,possible,reference} of groups.sort((a,b)=>b.keys.length-a.keys.length || b.finished.length-a.finished.length)) {
     const delay=completionMedian(finished,censored)
     // An off-page unfinished peer with unknown gate state can still match.
     // Publish only if including every such peer leaves the median supported and unchanged.
     const stable=!possible.length || delay===completionMedian(finished,[...censored,...possible])
-    if (stable && delay!==undefined && delay>0 && delay<=7*day && censored.length+possible.length<finished.length)
-      return {steps,range:{cohort:'ci-review' as const,issueStartedAt:opened,eta:at+delay,
+    if (stable && delay!==undefined && delay>0 && delay<=7*day && censored.length+possible.length<finished.length) {
+      // A common gate state provides no evidence that this PR is faster or
+      // slower. Compare with confidently observed peers in a different state.
+      const other=reference.length-finished.length
+      const support=Math.min(other,finished.length)
+      const relative=support>=3 ? Math.max(.5,Math.min(2,delay/median(reference))) : 1
+      const gateFactor=Math.pow(relative,support/(support+8))
+      return {steps,gateFactor,range:{cohort:'ci-review' as const,issueStartedAt:opened,eta:at+delay,
         etaLow:at+Math.min(...finished),etaHigh:at+Math.max(...finished),samples:finished.length,censored:censored.length}}
+    }
   }
   return {steps}
 }

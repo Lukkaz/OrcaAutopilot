@@ -67,11 +67,11 @@ for (const {pr,goal} of verified.sort((a,b)=>a.goal.opened-b.goal.opened)) {
         archive.flatMap(p=>mergeTime(p,name,base,at) ?? []))
     }
     if (key==='current') steps=output.goalSteps
-    const observed=key==='current' && output.goalForecastReason!=='stale' && output.goalForecastRange?.cohort!=='ci-review' ?
+    const observed=key==='current' && output.goalForecastReason!=='stale' && output.goalForecastRange?.cohort!=='ci-review' && output.goalForecastRange?.cohort!=='checkpoint' ?
       observedStepForecast(journal,steps,goal.pull,goal.opened,at) : undefined
     const modelPoint=observed ?? output.goalForecast ?? output.goalForecastRange
     const simple=output.repositoryMedian
-    const checkpointModel=modelPoint?.cohort==='checkpoint' ? true : undefined
+    const checkpointModel=modelPoint?.cohort==='checkpoint' ? (key==='current' ? 2 : true) : undefined
     const useSimple=simple && modelPoint && preferRepositoryMedian(journal,'20-minute',at,checkpointModel)
     journal.push({checkpointModel,pull:goal.pull,opened:goal.opened,gateState:key==='current' ? gateState(steps) : undefined,stage:'20-minute',at,modelEta:modelPoint?.eta,simpleEta:simple?.eta,closed:goal.closed})
     if (key==='current') usedMilestones=!useSimple && modelPoint?.cohort==='ci-review'
