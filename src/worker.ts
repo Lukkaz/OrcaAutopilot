@@ -7,6 +7,7 @@ import { observedTasks, readOverview, teamSources, type TeamProgress } from './o
 import { inspectStudio } from './studio'
 import type { ProjectInventory } from './protocol'
 import { readProjectInventory, readWorkspaceProject } from './project-inventory'
+import { createSharedProjectReader } from './shared-project-directory'
 import {readLinkedIssueBinder} from './linked-issue-progress'
 import {createCollectionScheduler} from './collection-scheduler'
 import {freshForecast} from './forecast-display'
@@ -94,6 +95,7 @@ type PresenceEntry = {
 }
 
 type Adapters = {
+  sharedProjectReader?: typeof createSharedProjectReader
   revealOperatorPanel?: (signal:AbortSignal)=>Promise<void>
   localName?: ()=>Promise<string|undefined>
   readLinks?:typeof readLinkedIssueBinder
@@ -173,6 +175,7 @@ export async function readObservationIdentity(repo:string,gh:(args:string[])=>Pr
 
 }
 const defaults: Adapters = {
+  sharedProjectReader:createSharedProjectReader,
   readLinks:readLinkedIssueBinder, collector:createCollectionScheduler,
   localName: localWorkstationName,
   repositoryActivity: repo => readRepositoryActivity(repo),
@@ -1092,9 +1095,15 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     return readingInventory
   }
   orca.panels.handle('dashboard.workspaceProject',({workspaceId})=>readWorkspaceProject(orca,workspaceId))
-  orca.panels.handle('dashboard.inventory', () => {
+  const sharedDirectory=adapters.sharedProjectReader?.()
+  orca.panels.handle('dashboard.inventory', async input => {
     lastPanelRead=Date.now()
-    return inventory()
+    if (!sharedDirectory || !orca.grantedCapabilities.includes('workspace:read')) return inventory()
+    const [native,shared]=await Promise.all([inventory(),sharedDirectory(input?.refresh===true)])
+    if (!shared.projects.length && !shared.partial) return native
+    const nativeIds=new Set(native.projects.map(project=>project.id))
+    return {...native,projects:[...native.projects,...shared.projects.filter(project=>!nativeIds.has(project.id))],
+      directoryPartial:!!native.directoryPartial || shared.partial,partial:native.partial || shared.partial}
   })
   orca.panels.handle('dashboard.get', async input => {
     lastPanelRead=Date.now()

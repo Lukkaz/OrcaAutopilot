@@ -108,6 +108,7 @@ export type ProjectInventory = {
     id: string
     name: string
     kind: 'git' | 'folder'
+    sharedServer?: string
     local: boolean
     hidden: boolean
     workspaces: number | null
@@ -168,7 +169,7 @@ declare module 'orca' {
     'dashboard.issuePage': {input:import('./repository-activity').IssuePageRequest; output:import('./repository-activity').IssuePageResult}
     'dashboard.overview': { input:{projectId?:string; refresh?:boolean}|undefined; output: Overview }
     'dashboard.workspaceProject': { input:{workspaceId?:string}; output:string|null }
-    'dashboard.inventory': { output: ProjectInventory }
+    'dashboard.inventory': { input:{refresh?:boolean}|undefined; output: ProjectInventory }
     'dashboard.studioReadiness': { input: TaskRepository; output: import('./studio').StudioReport }
     'dashboard.get': { input:{refresh?:boolean}|undefined; output: DashboardSnapshot }
     'dashboard.cleanupHistory': {output:readonly CollectionReceipt[]}
