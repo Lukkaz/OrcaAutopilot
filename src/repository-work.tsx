@@ -1,5 +1,5 @@
 import {createPageBrowser,pageSize,type PageWindow} from './repository-page-browser'
-import {pagedSection} from './item-pager'
+import {pageControls} from './item-pager'
 import { atom, Badge, Box, Button, host, Link, List, ListItem, plugin, read, Row, set, Stack, Tab, Tabs, Text, type Tone } from 'orca'
 import type { DashboardTask } from './protocol'
 import type { IssuePageResult, MergedPageResult, RepositoryActivity } from './repository-activity'
@@ -316,26 +316,29 @@ export function repositoryWork(work:RepositoryWork, projectId?:string|null, visi
           </Tab>)}
         </Tabs>
       </Row>
-      {loading && <Text muted>Reading repository work…</Text>}
-      {sources.some(s=>s.activity.registeredOrigin) && <Text muted size="xs">Showing GitHub activity from Orca’s saved origin. Check the registered checkout before starting automation.</Text>}
-      {unavailable && <Text muted size="sm">{unavailable}</Text>}
-      {unavailable?.includes('Install GitHub CLI') && <Link href="https://cli.github.com/">Install GitHub CLI</Link>}
-      {unavailable?.includes('Install Git on') && <Link href="https://git-scm.com/downloads">Install Git</Link>}
-      {!loading && !unavailable && missing.has(group.key) && <Text muted size="sm">{group.missing}</Text>}
-      {!group.count && !loading && !unavailable && !missing.has(group.key) && !(group.key==='issues' && incompleteIssues) && !(selected && group.key!=='issues' && countFor(group)!==0) && <Text muted size="sm">{sources.length ? group.empty : 'Repository activity unavailable.'}</Text>}
-      {pagedSection(current,pages,next=>changePage(next,group.key),<>
-      {group.count>0 && <List label={group.name+' results'}>
-        {pagedItems ?? (group.key==='issues' ? issues.slice(start,start+pageSize).map(row=>issueRow(row,many,projectId)) :
-          (group.key==='merged'?merged:open).slice(start,start+pageSize).map(row=>pullRow(row,many,group.key,projectId)))}
-      </List>}
-      {group.key==='issues' && incompleteIssues && current+1===pages && !unavailable && !missing.has('issues') && <Text muted size="xs">{shownIssueTotal===undefined
-          ? 'GitHub’s open-issue total is unavailable. Refresh the project to try again.'
-          : 'Loaded '+issues.length+' of '+shownIssueTotal+' open issues. Refresh the project to load more.'}</Text>}
-      {group.key==='merged' && selected && !mergedView && exactMerged!==undefined && exactMerged>merged.length && current+1===pages &&
-        <Text muted size="xs">{'Loaded '+merged.length+' of '+exactMerged+' merged pull requests. Refresh the project to load more.'}</Text>}
-      {group.key==='open' && exactOpen!==undefined && exactOpen>open.length && current+1===pages &&
-        <Text muted size="xs">{'Showing the latest '+open.length+' of '+exactOpen+' open pull requests.'}</Text>}
-      {browser?.error && <Text size="xs" tone="warning">{browser.error}</Text>}
-      </>,{height:252,gap:'sm',pending:browser?.pending})}
+      <Box height={284} gap="sm" shrink={false}>
+        <Box key={group.key+'-'+current} grow minHeight={0} minWidth={0} scroll="y" gap="sm">
+          {loading && <Text muted>Reading repository work…</Text>}
+          {sources.some(s=>s.activity.registeredOrigin) && <Text muted size="xs">Showing GitHub activity from Orca’s saved origin. Check the registered checkout before starting automation.</Text>}
+          {unavailable && <Text muted size="sm">{unavailable}</Text>}
+          {unavailable?.includes('Install GitHub CLI') && <Link href="https://cli.github.com/">Install GitHub CLI</Link>}
+          {unavailable?.includes('Install Git on') && <Link href="https://git-scm.com/downloads">Install Git</Link>}
+          {!loading && !unavailable && missing.has(group.key) && <Text muted size="sm">{group.missing}</Text>}
+          {!group.count && !loading && !unavailable && !missing.has(group.key) && !(group.key==='issues' && incompleteIssues) && !(selected && group.key!=='issues' && countFor(group)!==0) && <Text muted size="sm">{sources.length ? group.empty : 'Repository activity unavailable.'}</Text>}
+          {group.count>0 && <List label={group.name+' results'}>
+            {pagedItems ?? (group.key==='issues' ? issues.slice(start,start+pageSize).map(row=>issueRow(row,many,projectId)) :
+              (group.key==='merged'?merged:open).slice(start,start+pageSize).map(row=>pullRow(row,many,group.key,projectId)))}
+          </List>}
+          {group.key==='issues' && incompleteIssues && current+1===pages && !unavailable && !missing.has('issues') && <Text muted size="xs">{shownIssueTotal===undefined
+              ? 'GitHub’s open-issue total is unavailable. Refresh the project to try again.'
+              : 'Loaded '+issues.length+' of '+shownIssueTotal+' open issues. Refresh the project to load more.'}</Text>}
+          {group.key==='merged' && selected && !mergedView && exactMerged!==undefined && exactMerged>merged.length && current+1===pages &&
+            <Text muted size="xs">{'Loaded '+merged.length+' of '+exactMerged+' merged pull requests. Refresh the project to load more.'}</Text>}
+          {group.key==='open' && exactOpen!==undefined && exactOpen>open.length && current+1===pages &&
+            <Text muted size="xs">{'Showing the latest '+open.length+' of '+exactOpen+' open pull requests.'}</Text>}
+          {browser?.error && <Text size="xs" tone="warning">{browser.error}</Text>}
+        </Box>
+        {pageControls(current,pages,next=>changePage(next,group.key),'items',browser?.pending)}
+      </Box>
   </Stack>
 }
