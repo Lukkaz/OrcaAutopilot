@@ -103,6 +103,32 @@ function linkedPullFixture() {
   return {now,at,sample,one,current,run,history,skipped}
 }
 
+test('reads current-head milestones for a blocked review and rejects mismatched supplemental heads',async()=>{
+  const {current,at}=linkedPullFixture()
+  let sideHead=head
+  const fetch=async(args:string[])=>{
+    const detail=args[5].includes('query MilestoneDetails')
+    const fields=detail ? {
+      milestoneBase:{name:'main',branchProtectionRule:null,refUpdateRule:null,rules:{...page([
+        {type:'REQUIRED_STATUS_CHECKS',parameters:{requiredStatusChecks:[{context:'unit'}]}},
+        {type:'PULL_REQUEST',parameters:{requiredApprovingReviewCount:1}}
+      ])}},p12:{number:12,headRefOid:sideHead,reviewDecision:'REVIEW_REQUIRED',author:{login:'writer'},
+        milestoneCommits:{totalCount:1,...commit(head,[{...successful,name:'unit',startedAt:at(12),completedAt:at(8)}])},
+        milestoneReviews:{...page([]),totalCount:0},milestoneHeadEvents:page([])}
+    } : {...repo,open:page([{...current,commits:{...current.commits,totalCount:1},mergeStateStatus:'BLOCKED',reviewDecision:'REVIEW_REQUIRED'}]),
+      goalHistory:{nodes:[]}}
+    return JSON.stringify({data:{viewer:{id:'V1'},repository:{...fields,id:'R1',nameWithOwner:'team/repo'}}})
+  }
+  const readSteps=async()=>(await readRepositoryActivity('team/repo',fetch)).pulls[0]
+  const waiting=await readSteps()
+  assert.equal(waiting.goalEligible,undefined)
+  assert.equal(waiting.goalSteps?.ci,'passed')
+  assert.equal(waiting.goalSteps?.review,'waiting')
+  assert.equal(waiting.goalSteps?.remaining,67)
+  sideHead='c'.repeat(40)
+  assert.equal((await readSteps()).goalSteps?.remaining,undefined)
+})
+
 test('carries an earlier estimate, caches verified older timelines and scores closure after the PR leaves the feed',async()=>{
   const {now,at,sample,current,history}=linkedPullFixture()
   const archive:NonNullable<import('./pre-pr-estimate').PrePrRead['archive']>={}

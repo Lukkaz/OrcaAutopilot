@@ -1,3 +1,4 @@
+import {milestoneEstimate,type GatePolicy,type Peer,type Steps} from './pr-milestones.ts'
 import { sourceTime } from './activity-time.ts'
 import { completionMedian } from './completion-median.ts'
 
@@ -49,7 +50,7 @@ function linked(value:unknown, repository:string, base:string) {
 }
 
 export type GoalForecastRange = {
-  cohort:'green-head'|'similar-intake'|'repository'
+  cohort:'green-head'|'similar-intake'|'repository'|'ci-review'
   issueStartedAt:number
   eta:number
   etaLow:number
@@ -91,6 +92,11 @@ export function prePrIssueHistory(raw:unknown,repository:string,base:string,now:
 function openGoal(link:Link) {
   return link.pr.state==='OPEN' && link.pr.mergedAt===null && link.issue.state==='OPEN' &&
     link.issue.stateReason===null && link.issue.closedAt===null && issueChanges(link.issue)?.length===0
+}
+
+export function isOpenGoal(raw:unknown,repository:string,base:string) {
+  const link=linked(raw,repository,base)
+  return !!link && openGoal(link)
 }
 
 // The observed head must have a complete, terminal rollup with a positive result.
@@ -145,6 +151,7 @@ function historicalRange(group:Cohort, landmark:number, issueStartedAt:number, n
 
 export type ForecastReason='history'|'stale'|'uncertain'|'unverified'
 type GoalModel = {
+  goalSteps?:Steps
   repositoryMedian?:GoalForecastRange
   goalForecastReason?:ForecastReason
   goalHistoryEvidence?:GoalHistoryEvidence
@@ -156,7 +163,7 @@ type GoalModel = {
  * lower bounds only. A green-head range additionally assumes the same head goes on to merge.
  */
 export function pullGoalModel(repository:string, defaultBranch:string, rawOpenPr:unknown, rawMergedNodes:unknown,
-  observedAt:number, eligible:boolean, openPeers:unknown[]=[], older:readonly GoalTimeline[]=[]):GoalModel {
+  observedAt:number, eligible:boolean, openPeers:unknown[]=[], older:readonly GoalTimeline[]=[], milestones?:{policy:GatePolicy;live:boolean;stageOnly?:boolean}):GoalModel {
   const model:GoalModel={}
   if (eligible!==true || !/^[\w.-]+\/[\w.-]+$/.test(repository) || !defaultBranch ||
       !Number.isSafeInteger(observedAt) || !Array.isArray(rawMergedNodes) || rawMergedNodes.length>goalHistoryLimit ||
@@ -164,11 +171,16 @@ export function pullGoalModel(repository:string, defaultBranch:string, rawOpenPr
   const repo=repository.toLowerCase(), current=linked(rawOpenPr,repo,defaultBranch)
   if (!current || !openGoal(current)) return {goalForecastReason:'unverified'}
   const {pr,started,opened}=current, updated=sourceTime(pr.updatedAt)
-  if (updated===undefined || updated<opened || updated>observedAt || observedAt-updated>day ||
-      observedAt-started>30*day) return {goalForecastReason:'stale'}
+  if (updated===undefined || updated<opened || updated>observedAt) return {goalForecastReason:'stale'}
+  if (observedAt-updated>day || observedAt-started>30*day) {
+    // Freshly verified gates still describe the head while an idle PR has no time forecast.
+    const steps=milestones && milestoneEstimate(pr,milestones.policy,observedAt,[],milestones.live)?.steps
+    return {goalForecastReason:'stale',...(steps && {goalSteps:steps})}
+  }
 
   const age=observedAt-opened, lead=Math.max(hour,opened-started), green=greenHeadAt(current,observedAt)
   const intake=cohort(), checked=cohort(), repositoryPeers=cohort()
+  const stagePeers:Peer[]=[]
   const pulls=new Set([current.prNumber]), issues=new Set([current.issueNumber])
   function add(link:Link, merged:number|undefined, end:number) {
     if (merged===undefined) observe(repositoryPeers,link.opened,age,undefined,end)
@@ -190,6 +202,7 @@ export function pullGoalModel(repository:string, defaultBranch:string, rawOpenPr
     if (!past || past.pr.state!=='MERGED' || past.issue.state!=='CLOSED' || past.issue.stateReason!=='COMPLETED') continue
     const timeline=completedGoal(raw,repo,defaultBranch,observedAt)
     if (!timeline) continue
+    stagePeers.push({raw,opened:past.opened,closed:timeline.closed,merged:timeline.merged})
     if (!unique(past)) return {goalForecastReason:'unverified'}
     if (observedAt-timeline.closed<=180*day) observe(repositoryPeers,past.opened,age,timeline.merged,timeline.closed)
     if (observedAt-timeline.closed<=30*day) add(past,timeline.merged,timeline.closed)
@@ -205,20 +218,27 @@ export function pullGoalModel(repository:string, defaultBranch:string, rawOpenPr
     const peer=linked(raw,repo,defaultBranch)
     if (!peer || !openGoal(peer) || peer.opened>observedAt) continue
     if (!unique(peer)) return {goalForecastReason:'unverified'}
+    stagePeers.push({raw,opened:peer.opened})
     add(peer,undefined,observedAt)
   }
 
+  const broad=historicalRange(repositoryPeers,opened,started,observedAt,'repository')
+  if (broad && age<=7*day && !milestones?.stageOnly) {
+    const eta=opened+median([...repositoryPeers.survivors])
+    if (eta-observedAt<=7*day) model.repositoryMedian={...broad,eta}
+  }
+  if (milestones) {
+    const candidate=milestoneEstimate(pr,milestones.policy,observedAt,stagePeers,milestones.live)
+    model.goalSteps=candidate?.steps ?? {basis:'steps',requiredCI:false,requiredReview:false}
+    if (candidate?.steps.ci==='rework' || candidate?.steps.review==='rework') delete model.repositoryMedian
+    if (candidate?.range) return {...model,goalForecastRange:candidate.range}
+    if (milestones.stageOnly || candidate?.steps.ci==='rework' || candidate?.steps.review==='rework')
+      return {...model,goalForecastReason:'history'}
+  }
   if (intake.durations.length) model.goalHistoryEvidence={
     completed:intake.durations.length,stillOpenAtAge:intake.survivors.length,censored:intake.censored.length,
     issueStartedAt:started,prOpenedAt:opened,
     shortestPrToCloseMs:Math.min(...intake.durations),longestPrToCloseMs:Math.max(...intake.durations)
-  }
-  const broad=historicalRange(repositoryPeers,opened,started,observedAt,'repository')
-  if (broad && age<=7*day) {
-    // Score the ordinary repository median alongside the censor-adjusted forecast.
-    // It is eligible only when open peers still allow a median to be estimated.
-    const eta=opened+median([...repositoryPeers.survivors])
-    if (eta-observedAt<=7*day) model.repositoryMedian={...broad,eta}
   }
   const checkedRange=green===undefined ? undefined : historicalRange(checked,green,started,observedAt,'green-head')
   if (checkedRange) {

@@ -16,7 +16,7 @@ export type PrePrDisplay = PrePrPrediction & {revised?:true}
 export type PrePrAccuracy = {pending:number; completed:number; medianErrorMs?:number; latest?:PrePrRecord}
 export type PrePrRead = {
   journal?:{records:import('./pr-forecast-journal.ts').IssuedForecast[];save:(rows:import('./pr-forecast-journal.ts').IssuedForecast[])=>Promise<void>}
-  archive?:{cursor?:string;at?:number;rows?:import('./pull-goal.ts').GoalTimeline[]}
+  archive?:{milestones?:import('./milestone-observations.ts').MilestoneCache;cursor?:string;at?:number;rows?:import('./pull-goal.ts').GoalTimeline[]}
   branches:GoalBranch[]; records:PrePrRecord[]; repositoryId:string; viewerId:string
   save:(records:PrePrRecord[])=>Promise<void>
 }

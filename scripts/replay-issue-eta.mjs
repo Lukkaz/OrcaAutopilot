@@ -2,7 +2,8 @@
 import {readFileSync} from 'node:fs'
 import {resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
-import {preferRepositoryMedian} from '../src/pr-forecast-journal.ts'
+import {gatePolicy} from '../src/pr-milestones.ts'
+import {gateState,observedStepForecast,preferRepositoryMedian} from '../src/pr-forecast-journal.ts'
 import {completedGoal,pullGoalModel,goalHistoryLimit} from '../src/pull-goal.ts'
 
 const [snapshot,baselinePath]=process.argv.slice(2)
@@ -32,7 +33,8 @@ function median(values) {
   return (sorted[(sorted.length-1)>>1]+sorted[sorted.length>>1])/2
 }
 const minutes=value=>value===null ? null : Math.round(value/minute)
-const results=[], journal=[]
+const results=[], journals={current:[],previous:[]}
+const policy=gatePolicy(repo.milestoneBase)
 for (const {pr,goal} of verified.sort((a,b)=>a.goal.opened-b.goal.opened)) {
   const at=goal.opened+20*minute
   if (goal.merged<=at) continue
@@ -44,21 +46,35 @@ for (const {pr,goal} of verified.sort((a,b)=>a.goal.opened-b.goal.opened)) {
   const current=asOpen(pr,at)
   const peers=[current,...verified.filter(peer=>peer.goal.pull!==goal.pull && peer.goal.opened<=at && peer.goal.merged>at)
     .map(peer=>asOpen(peer.pr,at)),...open.filter(p=>Date.parse(p.createdAt)<=at && p.goalIssue?.nodes?.length===1).map(p=>asOpen(p,at))]
-  function estimate(model,older=[]) {
-    let output=model(name,base,current,recent,at,true,peers)
+  const older=merged.slice(goalHistoryLimit,goalHistoryLimit+100).flatMap(p=>completedGoal(p,name,base,at) ?? [])
+  let steps,usedMilestones=false
+  function estimate(model,key) {
+    const journal=journals[key]
+    const options=key==='current' && current.milestoneCommits ? {policy,live:false} : undefined
+    let enriched=0
+    const window=options ? recent.map(p=>{
+      if (!completedGoal(p,name,base,at) || ++enriched<=36) return p
+      const copy={...p}
+      delete copy.milestoneCommits
+      return copy
+    }) : recent
+    let output=model(name,base,current,window,at,true,peers,[],options)
     if (older.length && ['uncertain','history'].includes(output.goalForecastReason))
-      output=model(name,base,current,recent,at,true,peers,older)
-    const modelPoint=output.goalForecast ?? output.goalForecastRange
-    if (model!==pullGoalModel) return modelPoint
+      output=model(name,base,current,window,at,true,peers,older,options)
+    if (key==='current') steps=output.goalSteps
+    const observed=key==='current' && output.goalForecastReason!=='stale' && output.goalForecastRange?.cohort!=='ci-review' ?
+      observedStepForecast(journal,steps,goal.pull,goal.opened,at) : undefined
+    const modelPoint=observed ?? output.goalForecast ?? output.goalForecastRange
     const simple=output.repositoryMedian
     const useSimple=simple && modelPoint && preferRepositoryMedian(journal,'20-minute',at)
-    journal.push({pull:goal.pull,stage:'20-minute',at,modelEta:modelPoint?.eta,simpleEta:simple?.eta,closed:goal.closed})
+    journal.push({pull:goal.pull,opened:goal.opened,gateState:key==='current' ? gateState(steps) : undefined,stage:'20-minute',at,modelEta:modelPoint?.eta,simpleEta:simple?.eta,closed:goal.closed})
+    if (key==='current') usedMilestones=!useSimple && modelPoint?.cohort==='ci-review'
     return useSimple ? simple : modelPoint
   }
   const durations=prior.filter(p=>p.goal.merged-p.goal.opened>20*minute).map(p=>p.goal.closed-p.goal.opened)
   const simple=median(durations)
-  results.push({end:goal.closed,current:estimate(pullGoalModel,merged.slice(goalHistoryLimit,goalHistoryLimit+100).flatMap(p=>completedGoal(p,name,base,at) ?? [])),
-    previous:previous && estimate(previous),simple:simple===null ? undefined : {eta:goal.opened+simple}})
+  results.push({end:goal.closed,current:estimate(pullGoalModel,'current'),steps,usedMilestones,
+    previous:previous && estimate(previous,'previous'),simple:simple===null ? undefined : {eta:goal.opened+simple}})
 }
 function summarize(rows,key) {
   const forecasts=rows.filter(r=>r[key]), ranges=forecasts.filter(r=>Number.isFinite(r[key].etaLow))
@@ -71,6 +87,8 @@ function summarize(rows,key) {
 }
 const shared=results.filter(r=>r.previous && r.current)
 console.log(JSON.stringify({checkpointMinutes:20,verified:verified.length,current:summarize(results,'current'),
+  milestoneEvidence:results.filter(r=>[r.steps?.ci,r.steps?.review].some(state=>state && state!=='unknown')).length,
+  milestoneForecasts:summarize(results.filter(r=>r.usedMilestones),'current'),
   simple:summarize(results,'simple'),...(previous && {previous:summarize(results,'previous'),
   shared:{previous:summarize(shared,'previous'),current:summarize(shared,'current'),simple:summarize(shared,'simple')},
   newlyEstimated:summarize(results.filter(r=>!r.previous),'current')})},null,2))

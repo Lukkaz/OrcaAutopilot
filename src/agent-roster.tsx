@@ -104,7 +104,7 @@ function issueProgress(project:Project|undefined, issue:number|undefined, now:nu
     gated ? 'Issue estimate paused' : pr?.goalForecastReason ? reasons[pr.goalForecastReason] :
     pr?.goalEligible && (estimate || window) ? 'Estimate expired' :
     pr?.goalEligible && !checklist ? 'Issue timing unavailable' : undefined
-  return {issue,checklist,hasPull,window,timingHint,stage,prior:previous,
+  return {issue,checklist,hasPull,window,timingHint,stage,steps:pr?.goalSteps,prior:previous,
     interval:!gated ? forecast ?? window : undefined,forecastRemaining:forecast ? 100-forecast.percentComplete : undefined, samples:forecast?.samples,
     eta:gated ? undefined : forecast?.eta ?? (checklist && (!hasPull || pr?.goalEligible) ? row?.goalEta : undefined)}
 }

@@ -9,6 +9,7 @@ export type BranchGoal = {
   window?:GoalForecastRange
   mergeWindow?:PullMergeEstimate
   pull?:number
+  steps?:import('./pr-milestones').Steps
   stage?:string
   prior?:import('./pre-pr-estimate').PrePrDisplay
   interval?:{etaLow?:number;etaHigh?:number}
@@ -42,7 +43,8 @@ export function branchProgress({goal,state}:BranchEvidence={},now:number) {
   }
   const counts=goal?.checklist
   // Closing every child leaves parent acceptance outstanding until GitHub confirms completion.
-  let remaining=state ? undefined : goal?.forecastRemaining ?? modeledRemaining
+  let remaining=goal?.steps && state!=='last-known' ? goal.steps.remaining :
+    state ? undefined : goal?.forecastRemaining ?? modeledRemaining
   if (goal?.completedGoal) remaining=0
   else if (counts && !goal?.closed && counts.completed<counts.total) {
     const share=100*(counts.total-counts.completed)/counts.total
@@ -83,15 +85,26 @@ export function compactEffort(heading:string|undefined, detail:string, wrapDetai
   let label='#'+goal?.issue+' whole issue, '+remaining+'% remaining'
   if (prMerge) label='PR #'+goal?.pull+' time to merge, estimated '+remaining+'% remaining'
   else if (counts && !goal?.completedGoal) label+=', '+counts.completed+' of '+counts.total+' sub-issues closed'
+  else if (goal?.steps) label+=', PR milestones through issue closure'
   else if (samples) label+=', estimated calendar time from issue creation to closure, based on '+samples+' completed issues'
+  const steps=goal?.steps
+  const stepText={passed:'passed',waiting:'pending',rework:'needs rework',unknown:'unknown'}
+  const gates=steps && [steps.ci && ((steps.requiredCI ? 'Required CI ' : 'Observed CI ')+stepText[steps.ci]+(steps.requiredCI && steps.totalChecks ? ' ('+steps.passedChecks+'/'+steps.totalChecks+')' : '')),
+    steps.review && ((steps.requiredReview ? 'Required review ' : 'Observed review ')+stepText[steps.review])].filter(Boolean).join(' · ')
+  const milestoneBar=steps?.remaining!==undefined && !counts && !goal?.closed && state!=='last-known'
+  const completionBar=milestoneBar || !!goal?.completedGoal
+  const value=completionBar && remaining!==undefined ? 100-remaining : remaining
+  if (milestoneBar) label='#'+goal?.issue+' PR milestones, '+value+'% complete, '+(
+    steps.basis==='history' ? 'weighted by prior issue closure times' : 'based on completed required steps')
+  if (goal?.completedGoal) label='#'+goal.issue+' issue complete'
   return <Stack gap="xs">
     {(heading || remaining!==undefined) && <Row gap="xs" align="center" justify={heading ? 'between' : 'end'}>
       {heading && <Box grow minWidth={0}><Text size="sm" weight="medium" truncate>{heading}</Text></Box>}
-      {remaining!==undefined && <Box shrink={false}><Text size="xs" muted>{remaining+'%'}</Text></Box>}
+      {remaining!==undefined && <Box shrink={false}><Text size="xs" muted>{value+(completionBar ? '% complete' : '%')}</Text></Box>}
     </Row>}
-    {remaining!==undefined && <Progress label={label} labelHidden value={remaining}/>}
+    {remaining!==undefined && <Progress label={label} labelHidden value={value}/>}
     <Row gap="sm" align="start" justify="between">
-      <Box grow minWidth={0}><Stack gap="xs"><Text size="xs" muted truncate={!wrapDetail}>{detail}</Text>{!state && goal?.stage && <Text size="xs" muted>{goal.stage}</Text>}</Stack></Box>
+      <Box grow minWidth={0}><Stack gap="xs"><Text size="xs" muted truncate={!wrapDetail}>{detail}</Text>{(gates || !state && goal?.stage) && <Text size="xs" muted>{gates || goal?.stage}</Text>}</Stack></Box>
       <Box align="end" shrink={false} maxWidth="60%">
         {timingText(timingLabel)}
         {historical && timingText(historical)}

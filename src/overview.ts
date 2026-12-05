@@ -253,9 +253,9 @@ function fillTimeline(row:OverviewProject, tasks:DashboardTask[], activity:Repos
       for (const pr of activity.pulls) {
         if (pr.merged || !pr.headRefName || pr.headRepository!==row.repository) continue
         const {number,head,base,draft,merged,review,checks,issues,headRefName,headRepository,branchIssue,
-          goalEligible,goalForecastReason,goalForecast,goalForecastRange,goalChecklist,goalLinkMissing,prMergeForecast,baseStatus}=pr
+          goalEligible,goalSteps,goalForecastReason,goalForecast,goalForecastRange,goalChecklist,goalLinkMissing,prMergeForecast,baseStatus}=pr
         reserve(pr,{number,head,base,draft,merged,review,checks,issues,headRefName,headRepository,branchIssue,
-          goalEligible,goalForecastReason,goalForecast,goalForecastRange,goalChecklist,goalLinkMissing,prMergeForecast,baseStatus},compactPulls)
+          goalEligible,goalSteps,goalForecastReason,goalForecast,goalForecastRange,goalChecklist,goalLinkMissing,prMergeForecast,baseStatus},compactPulls)
       }
       for (const issue of activity.issues) {
         if (issue.subIssues || issue.goalEta) reserve(issue,{number:issue.number,subIssues:issue.subIssues,goalEta:issue.goalEta},compactIssues)

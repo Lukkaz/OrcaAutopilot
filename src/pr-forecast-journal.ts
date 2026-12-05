@@ -1,8 +1,12 @@
+import {createHash} from 'node:crypto'
+import {completionMedian} from './completion-median.ts'
+import type {Steps} from './pr-milestones.ts'
 import type {RepositoryActivity} from './repository-activity.ts'
 import type {GoalTimeline} from './pull-goal.ts'
 
 export type IssuedForecast={
   pull:number;issue:number;opened:number;at:number;stage:'opening'|'20-minute'|'later'
+  gateState?:string;head?:string;remaining?:number
   source?:'model'|'earlier'|'repository';modelEta?:number;simpleEta?:number;eta?:number;low?:number;high?:number;closed?:number
 }
 export type Accuracy={issued:number;observed:number;scored:number;inside:number;intervals:number;medianErrorMinutes?:number;medianWidthMinutes?:number}
@@ -12,6 +16,9 @@ export function readIssued(value:unknown):IssuedForecast[] {
   if (value==null) return []
   if (!Array.isArray(value) || value.length>256 || !value.every(r=>r && positive(r.pull) && positive(r.issue) &&
       positive(r.opened) && positive(r.at) && r.opened<=r.at && ['opening','20-minute','later'].includes(r.stage) &&
+      (r.gateState===undefined || typeof r.gateState==='string' && r.gateState.length<=512) &&
+      (r.head===undefined || typeof r.head==='string' && /^[a-f0-9]{40}$/i.test(r.head)) &&
+      (r.remaining===undefined || Number.isInteger(r.remaining) && r.remaining>=1 && r.remaining<=100) &&
       ([r.eta,r.simpleEta,r.modelEta].every(value=>value===undefined || positive(value) && value>r.at)) && (r.low===undefined && r.high===undefined ||
         positive(r.low) && positive(r.high) && r.low<=r.high) && (r.closed===undefined || positive(r.closed) && r.closed>=r.at)))
     throw new Error('Invalid PR forecast history.')
@@ -35,22 +42,53 @@ export function preferRepositoryMedian(records:readonly IssuedForecast[],stage:I
   }
   return error('simpleEta')<error('modelEta')
 }
+export function gateState(steps:Steps|undefined) {
+  if (steps?.policyKey && (steps.ci || steps.review) && steps.ci!=='unknown' && steps.review!=='unknown')
+    return createHash('sha256').update([steps.policyKey,steps.ci ?? '-',steps.review ?? '-',steps.checkPattern ?? '-'].join('/')).digest('hex')
+}
+export function observedStepForecast(saved:readonly IssuedForecast[],steps:Steps|undefined,pull:number,opened:number,at:number) {
+  const key=gateState(steps)
+  if (!key) return
+  const age=at-opened
+  const lastSeen=new Map<number,number>(), peers=new Map<number,IssuedForecast>()
+  for (const r of saved) {
+    if (r.pull===pull || r.at>at || at-r.at>180*86400_000) continue
+    lastSeen.set(r.pull,Math.max(lastSeen.get(r.pull) ?? 0,r.at))
+    const cutoff=r.opened+age
+    if (r.at>cutoff || cutoff>at || cutoff-r.at>5*minute || forecastStage(age)!==r.stage) continue
+    const prior=peers.get(r.pull)
+    if (!prior || r.at>prior.at) peers.set(r.pull,r)
+  }
+  const durations:number[]=[],censored:number[]=[]
+  for (const r of peers.values()) {
+    if (r.gateState!==key) continue
+    const cutoff=r.opened+age
+    if (r.closed && r.closed<=at) {
+      if (r.closed>cutoff) durations.push(r.closed-cutoff)
+    } else if (lastSeen.get(r.pull)!>=cutoff) censored.push(lastSeen.get(r.pull)!-cutoff)
+  }
+  const delay=completionMedian(durations,censored)
+  if (delay===undefined || delay<=0 || delay>7*86400_000 || censored.length>=durations.length) return
+  return {cohort:'ci-review' as const,issueStartedAt:opened,eta:at+delay,etaLow:at+Math.min(...durations),
+    etaHigh:at+Math.max(...durations),samples:durations.length,censored:censored.length}
+}
 export function recordForecasts(saved:IssuedForecast[],activity:RepositoryActivity,completed:GoalTimeline[]) {
   const records=saved.map(row=>{
     const goal=completed.find(g=>g.pull===row.pull && g.issue===row.issue && g.closed>=row.at)
     return goal && !row.closed ? {...row,closed:goal.closed} : row
   })
   for (const pr of activity.pulls) {
-    if (pr.merged || !pr.goalEligible || !pr.branchIssue || !pr.createdAt || activity.observedAt<pr.createdAt) continue
+    if (pr.merged || (!pr.goalEligible && !pr.goalSteps) || !pr.branchIssue || !pr.createdAt || activity.observedAt<pr.createdAt) continue
     const at=activity.observedAt, age=at-pr.createdAt
     const stage=forecastStage(age)
     const model=pr.goalForecast ?? pr.goalForecastRange
     const prior=!model && activity.prePrPredictions?.find(r=>r.branch===pr.headRefName && r.issue===pr.branchIssue && r.eta>at)
+    const key=gateState(pr.goalSteps)
     const point=model?.eta ?? (prior ? prior.eta : undefined)
     const last=records.find(r=>r.pull===pr.number && r.issue===pr.branchIssue && r.stage===stage)
-    if (last && (last.at>=at || last.eta===point && last.low===model?.etaLow && last.high===model?.etaHigh &&
+    if (last && (last.at>=at || last.gateState===key && (!key || last.head===pr.head) && last.eta===point && last.low===model?.etaLow && last.high===model?.etaHigh &&
       last.simpleEta===pr.repositoryMedian?.eta && last.modelEta===(pr.originalModelEta ?? model?.eta))) continue
-    records.push({pull:pr.number,issue:pr.branchIssue,opened:pr.createdAt,at,stage,
+    records.push({pull:pr.number,issue:pr.branchIssue,opened:pr.createdAt,at,stage,...(key && {gateState:key,head:pr.head,remaining:pr.goalSteps?.remaining}),
       ...(model ? {source:pr.usedRepositoryMedian ? 'repository' as const : 'model' as const,
         modelEta:pr.originalModelEta ?? model.eta,...(pr.repositoryMedian && {simpleEta:pr.repositoryMedian.eta}),eta:model.eta,low:model.etaLow,high:model.etaHigh} :
         prior ? {source:'earlier' as const,eta:prior.eta} : {})})

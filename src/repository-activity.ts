@@ -1,4 +1,6 @@
-import {forecastStage,preferRepositoryMedian,recordForecasts,type Accuracy} from './pr-forecast-journal.ts'
+import {gatePolicy,type Steps} from './pr-milestones.ts'
+import {enrichMilestones} from './milestone-observations.ts'
+import {gateState,observedStepForecast,forecastStage,preferRepositoryMedian,recordForecasts,type Accuracy} from './pr-forecast-journal.ts'
 import { completedGoal, type GoalTimeline, type ForecastReason, goalHistoryLimit, prePrIssueHistory, pullGoalFields, pullGoalModel, type GoalForecastRange, type GoalHistoryEvidence } from './pull-goal.ts'
 import { sourceTime } from './activity-time.ts'
 import { lastPrePrEstimate, forecastFields, scorePrePr, type PrePrRead, type PrePrAccuracy, type PrePrDisplay } from './pre-pr-estimate.ts'
@@ -15,7 +17,7 @@ export type MergedPageResult = {repository:string; pulls:RepositoryActivity['pul
 
 export type BranchPull = Pick<RepositoryActivity['pulls'][number],
   'number'|'head'|'base'|'draft'|'merged'|'review'|'checks'|'issues'|'headRefName'|'headRepository'|
-  'branchIssue'|'goalEligible'|'goalForecastReason'|'goalForecast'|'goalForecastRange'|'goalChecklist'|'goalLinkMissing'|'prMergeForecast'|'baseStatus'>
+  'branchIssue'|'goalSteps'|'goalEligible'|'goalForecastReason'|'goalForecast'|'goalForecastRange'|'goalChecklist'|'goalLinkMissing'|'prMergeForecast'|'baseStatus'>
 export type BranchIssue = Pick<RepositoryActivity['issues'][number], 'number'|'subIssues'|'goalEta'>
 export type RepositoryActivity = {
   checkpointAccuracy?:Accuracy
@@ -61,6 +63,7 @@ export type RepositoryActivity = {
     originalModelEta?:number
     usedRepositoryMedian?:true
     goalForecastReason?:ForecastReason
+    goalSteps?:Steps
     goalEligible?:true
     goalForecast?:{percentComplete:number;eta:number;samples:number;etaLow?:number;etaHigh?:number}
     goalForecastRange?:GoalForecastRange
@@ -87,7 +90,7 @@ const issueQuery = `query ProjectIssuePage($owner:String!, $name:String!, $after
     id nameWithOwner issues(first:${issueLimit}, after:$after, states:[OPEN], orderBy:{field:UPDATED_AT,direction:DESC}) { ${issueFields} }
   }
 }`
-const headChecks = `headRefOid commits(last:1) { nodes { commit { oid statusCheckRollup { state contexts(first:${checkLimit}) {
+const headChecks = `headRefOid commits(last:1) { totalCount nodes { commit { oid statusCheckRollup { state contexts(first:${checkLimit}) {
     totalCount pageInfo { hasNextPage } nodes {
       __typename ... on CheckRun { status conclusion completedAt } ... on StatusContext { state createdAt }
     }
@@ -282,6 +285,10 @@ export async function readRepositoryActivity(repository: string, gh: GhRunner = 
     forecastErrors.add(field)
     return false
   }) : undefined
+  if (!tracking || reply.data.repository.id===tracking.repositoryId && reply.data.viewer?.id===tracking.viewerId) {
+    const cache=tracking?.archive ? tracking.archive.milestones ??= new Map() : new Map()
+    await enrichMilestones(reply,doc=>queryRepository(repository,doc,gh),cache)
+  }
   let activity=projectActivity(repository,{...reply,errors})
   if (!tracking) {
     for (const pr of activity.pulls) delete pr.repositoryMedian
@@ -327,7 +334,21 @@ export async function readRepositoryActivity(repository: string, gh: GhRunner = 
     catch { return {...activity,prePrTrackingUnavailable:true} }
   }
   for (const pr of activity.pulls) {
-    if (!pr.goalEligible || !pr.branchIssue || !pr.headRefName || pr.goalForecast || pr.goalForecastRange ||
+    if (!pr.goalSteps || !pr.createdAt || !tracking.journal) continue
+    const key=gateState(pr.goalSteps)
+    const last=tracking.journal.records.find(r=>r.pull===pr.number && r.issue===pr.branchIssue && r.at<=activity.observedAt)
+    if (key && last?.gateState===key && last.head===pr.head && last.remaining!==undefined && pr.goalSteps.remaining!==undefined)
+      pr.goalSteps.remaining=last.remaining
+    if (pr.goalForecastRange?.cohort==='ci-review' || pr.goalForecastReason==='stale') continue
+    const learned=observedStepForecast(tracking.journal.records,pr.goalSteps,pr.number,pr.createdAt,activity.observedAt)
+    if (learned) {
+      delete pr.goalForecast
+      delete pr.goalForecastReason
+      pr.goalForecastRange=learned
+    }
+  }
+  for (const pr of activity.pulls) {
+    if (!pr.goalEligible || !pr.branchIssue || !pr.headRefName || pr.goalForecast || pr.goalForecastRange || pr.goalSteps?.ci==='rework' || pr.goalSteps?.review==='rework' ||
         !['history','uncertain'].includes(pr.goalForecastReason ?? '')) continue
     const saved=result.records.find(r=>r.issue===pr.branchIssue && r.branch===pr.headRefName && !r.closedAt &&
       r.startedAt<=(pr.createdAt ?? 0))
@@ -727,12 +748,17 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
         ['CLEAN','DRAFT','UNSTABLE'].includes(String(raw.mergeStateStatus)) &&
         ['NONE','APPROVED','COMMENTED'].includes(pr.review) && !pr.baseStatus && verifiedGoalChecks.has(raw)
       if (eligible) pr.goalEligible=true
+      const observed=positive(record(raw.commits).totalCount) || !!raw.milestoneCommits
+      const stageOnly=observed && !eligible && base===pr.base && raw.mergeable==='MERGEABLE' && pr.baseStatus!=='conflict' &&
+        pr.baseStatus!=='behind' && (pr.baseStatus!=='blocked' || pr.review==='REVIEW_REQUIRED' ||
+          pr.review==='CHANGES_REQUESTED' || pr.checks==='PENDING' || pr.checks==='FAILURE')
+      const milestones=observed ? {policy:gatePolicy(repo.milestoneBase),live:true,stageOnly} : undefined
       const goalNodes=record(raw.goalIssue).nodes
-      if (Array.isArray(mergedHistory) && eligible && Array.isArray(goalNodes) &&
+      if (Array.isArray(mergedHistory) && (eligible || stageOnly) && Array.isArray(goalNodes) &&
           goalNodes.length===1 && record(goalNodes[0]).number===pr.branchIssue) {
-        const first=pullGoalModel(repository,pr.base,raw,mergedHistory,result.observedAt,eligible,rawOpen)
+        const first=pullGoalModel(repository,pr.base,raw,mergedHistory,result.observedAt,true,rawOpen,[],milestones)
         const expand=older.length && (first.goalForecastReason==='history' || first.goalForecastReason==='uncertain')
-        Object.assign(pr,expand ? pullGoalModel(repository,pr.base,raw,mergedHistory,result.observedAt,eligible,rawOpen,older) : first)
+        Object.assign(pr,expand ? pullGoalModel(repository,pr.base,raw,mergedHistory,result.observedAt,true,rawOpen,older,milestones) : first)
       }
     }
   }
