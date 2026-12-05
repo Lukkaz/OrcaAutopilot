@@ -1,5 +1,29 @@
 # Implementation status
 
+## Branch issue ETA and the 20-minute replay
+
+The branch card shows the observed PR stage, issue completion ETA and the spread of prior finishes. When a verified branch opens its PR, a future history-based issue estimate can carry forward until the PR model has enough evidence. A pre-PR planning default is labeled and expires at handoff. Waiting agents and blocked work retain their own status.
+
+The normal read examines 60 merged PRs. An eligible PR with sparse evidence can trigger one additional page of up to 100 candidates, cached for 15 minutes per repository, viewer, base and cursor. The fallback uses verified same-repository issue closures up to 180 days old and comparable PRs that were still open at the current age. It incorporates unresolved peers and blends the narrower cohort when available. Historical min/max ranges have no guaranteed probability coverage.
+
+The workstation journal retains the most recent 256 PR observations or changed estimates across three age bands. It saves the displayed issue forecast and competing model and repository-median estimates. Once five distinct earlier PRs in a band have paired, scored outcomes, the repository median can supply the displayed estimate when it has lower median absolute error. The Activity tab reports the earliest retained eligible observation per PR between 20 and 40 minutes after opening. Pending PRs are checked by number even if they have left the recent feed.
+
+At `31e6f30`, `node --input-type=module` invoked the production `readRepositoryActivity` with one synthetic pending forecast in memory against OrcaAutopilot on GitHub. One read-only GraphQL request looked up the exact PR, preserved its initial ETA and reconciled its verified issue closure. This checks live integration. The synthetic forecast is excluded from the accuracy results. On this checkout, `npm ci` and `npm run verify` passed 590 plugin tests, 18 script tests, panel rendering and TypeScript checks.
+
+### Replay at exactly 20 minutes
+
+On Windows with Orca 1.4.287 and Node 26.12.1, the estimator at `31e6f30` ran `node scripts/replay-issue-eta.mjs <activity-snapshot.json> <baseline-dir>/pull-goal.ts`. The baseline directory held the unchanged `pull-goal.ts`, `completion-median.ts` and `activity-time.ts` from the comparison revision, `b1fa777`. The original saved snapshot supplied 30 verified issue/PR pairs. A separate read-only `gh api graphql` sample of microsoft/vscode supplied 160 merged and 30 open PRs in bounded pages after the full activity query exceeded GitHub's resource limit. The OrcaAutopilot read used the production repository query.
+
+| Sample | Still open | Previous estimates | Previous median absolute error | New estimates | New median absolute error | Finishes within new range | Median range width |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original replay | 23 | 17 | 90 min | 18 | 63 min | 16/18 | 699 min |
+| microsoft/vscode | 25 | 8 | 283 min | 12 | 338 min | 10/12 | 2,565 min |
+| OrcaAutopilot | 1 | 0 | n/a | 0 | n/a | n/a | n/a |
+
+On the same 17 PRs in the original replay, median absolute error fell from 90 to 61 minutes. Of the 18 new estimates, five were within 30 minutes of issue closure and seven were within one hour. The largest miss remained 1,736 minutes. On the eight shared VS Code cases it rose from 283 to 338 minutes. All twelve new estimates missed by more than an hour. A simple median of earlier successful PRs still open at the target age yielded 57 minutes on 22 original cases and 165 minutes on 19 VS Code cases. That benchmark accepts a single past outcome and omits unresolved peers.
+
+The replay reconstructs open states, treats eligible linked PRs as observable and uses completion outcomes available by each checkpoint. Archived links and final-head CI history cannot reconstruct every earlier review, head change, canceled effort or missing peer. Repository-median selection uses only previously resolved comparisons. The model was developed using these retrospective results. Live journal observations provide a separate prospective check.
+
 ## Per-agent branch estimates and workstation sharing
 
 On Windows with Orca 1.4.287 and Node 26.12.1, `orca plugin test <fixture>` passed all 47 presence wire and worker tests on the withdrawal changes based on `988e7b7` (presence source blob `4f020e0`). Two mounted workers sharing a simulated GitHub repository verified removal on the next refresh and expiry 30 minutes after an offline publisher’s last heartbeat. The GitHub adapter tests exercised same-name workstations, legacy records and a competing update. A read-only `gh api graphql` schema query confirmed that GitHub accepts additions and path deletions in the same file change.

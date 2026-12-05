@@ -74,11 +74,11 @@ export function compactEffort(heading:string|undefined, detail:string, wrapDetai
   const carried=timing==='ETA unavailable' && prior && (!goal?.hasPull || prior.eta>now)
   const priorLabel=goal?.hasPull ? 'Earlier issue estimate' : prior?.revised ? 'Updated issue estimate' :
     prior?.basis==='initial' ? 'Planning default' : 'Issue estimate'
-  const timingLabel=carried ? priorLabel+' · '+roughDuration(prior.eta-now)+(prior.eta>now ? ' left' : ' overdue') : timing
+  const timingLabel=carried ? priorLabel+' Â· '+roughDuration(prior.eta-now)+(prior.eta>now ? ' left' : ' overdue') : timing
   const interval=goal?.interval
   const historical=!state && (modeledEta || directEta!=='ETA unavailable') && interval?.etaLow && interval.etaHigh &&
     interval.etaLow>now && interval.etaHigh>=interval.etaLow ?
-    'Prior finishes: '+roughDuration(interval.etaLow-now)+'–'+roughDuration(interval.etaHigh-now)+' left' : undefined
+    'Prior finishes: '+roughDuration(interval.etaLow-now)+'â€“'+roughDuration(interval.etaHigh-now)+' left' : undefined
   const samples=goal?.samples ?? goal?.window?.samples
   let label='#'+goal?.issue+' whole issue, '+remaining+'% remaining'
   if (prMerge) label='PR #'+goal?.pull+' time to merge, estimated '+remaining+'% remaining'

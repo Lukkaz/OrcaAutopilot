@@ -64,6 +64,7 @@ function summarize(rows,key) {
   const forecasts=rows.filter(r=>r[key]), ranges=forecasts.filter(r=>Number.isFinite(r[key].etaLow))
   const errors=forecasts.map(r=>Math.abs(r[key].eta-r.end))
   return {eligible:rows.length,estimated:forecasts.length,medianAbsoluteErrorMin:minutes(median(errors)),
+    within30Min:errors.filter(error=>error<=30*minute).length,within60Min:errors.filter(error=>error<=60*minute).length,
     worstAbsoluteErrorMin:errors.length ? minutes(Math.max(...errors)) : null,
     ranges:ranges.length,inRange:ranges.filter(r=>r.end>=r[key].etaLow && r.end<=r[key].etaHigh).length,
     medianWidthMin:minutes(median(ranges.map(r=>r[key].etaHigh-r[key].etaLow)))}

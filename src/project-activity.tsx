@@ -112,10 +112,10 @@ export function projectActivity(repository:string | undefined, activity:Reposito
     {github?.pulls.some(pr=>pr.goalForecast) && <Text muted size="sm">A modeled branch percentage estimates the share of time remaining from issue creation to closure. The ETA uses comparable issues closed by merged PRs in this repository.</Text>}
     {notice && <Text muted size="sm">{notice}</Text>}
     {github?.prePrTrackingUnavailable && <Text size="xs" muted>Pre-PR prediction history is unavailable on this workstation.</Text>}
-    {checkpoint && <Stack gap="xs"><Text size="sm" weight="semibold">Issue ETA at 20–40 minutes after PR opening</Text>
-      <Text size="xs" muted>{checkpoint.issued+' estimates across '+checkpoint.observed+' observed PRs · '+checkpoint.scored+' scored'+
-        (checkpoint.medianErrorMinutes===undefined ? '' : ' · median absolute error '+checkpoint.medianErrorMinutes+' min')+
-        (checkpoint.intervals ? ' · '+checkpoint.inside+'/'+checkpoint.intervals+' within historical range (median width '+checkpoint.medianWidthMinutes+' min)' : '')}</Text>
+    {checkpoint && <Stack gap="xs"><Text size="sm" weight="semibold">Issue ETA at 20â€“40 minutes after PR opening</Text>
+      <Text size="xs" muted>{checkpoint.issued+' estimates across '+checkpoint.observed+' observed PRs Â· '+checkpoint.scored+' scored'+
+        (checkpoint.medianErrorMinutes===undefined ? '' : ' Â· median absolute error '+checkpoint.medianErrorMinutes+' min')+
+        (checkpoint.intervals ? ' Â· '+checkpoint.inside+'/'+checkpoint.intervals+' within historical range (median width '+checkpoint.medianWidthMinutes+' min)' : '')}</Text>
     </Stack>}
     {accuracy && <Stack gap="xs"><Text size="sm" weight="semibold">Pre-PR estimate accuracy</Text>
       <Text size="xs" muted>{accuracy.pending+' pending Â· '+accuracy.completed+' scored'+
