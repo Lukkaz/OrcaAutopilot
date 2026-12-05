@@ -12,7 +12,7 @@ Install the public plugin from Orca’s built-in community catalog on each compu
 orca plugin install lukkaz.autopilot --catalog community
 ```
 
-Review the publisher, repository and requested access. Autopilot runs code under your host account and can launch agents, create worktrees and send terminal commands. For the first installation, run the exact approval command Orca prints, then run `orca plugin list`. Look for `lukkaz.autopilot` and its version. Use the same version across the team.
+Review the publisher, repository and requested access. Autopilot runs code under your host account and can launch agents, create worktrees and send terminal commands. For the first installation, run the exact approval command Orca prints, then run `orca plugin list`. Look for `lukkaz.autopilot` and its version. Earlier installations that support workstation sharing can participate. Update both publisher and viewer to see individual agents on a shared branch.
 
 For an existing direct Git install, compare your installed version to the release shown in Orca’s community catalog. Run the catalog install command above when a newer version is listed. The plugin keeps its key and storage. On Orca 1.4.287, an install with identical content can report success and retain the direct Git source. After switching, run `orca plugin list --json` and check that the installed Autopilot entry names Orca Community Plugins as its source. A folder install can have a different plugin key and separate storage.
 
@@ -47,7 +47,9 @@ One repository scan reads up to 30 open PRs, 40 recently updated open issues and
 
 Merged-branch cleanup runs on each installed machine using its own Git checkout and GitHub account. It enrolls eligible repositories automatically. [Cleanup rules](BRANCH-CLEANUP.md)
 
-The dedicated `autopilot/presence` branch contains the workstation name, installation ID, heartbeat, agent count, and shared branch names and agent types. Select **Manage sharing → Stop sharing presence** to stop future reports. An existing report expires in 30 minutes. Prior commits remain in Git history.
+The dedicated `autopilot/presence` branch contains the workstation name, installation ID, heartbeat, and each reported agent’s opaque identifier, branch, type and activity state.
+
+Select **Manage sharing → Stop sharing** to stop publishing and remove the workstation’s current report. Teammates lose its badge on their next successful refresh. If GitHub is unreachable, the badge expires 30 minutes after the last heartbeat. Prior commits remain in Git history.
 
 ## Run one supervised assignment
 

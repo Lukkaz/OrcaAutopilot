@@ -22,9 +22,10 @@ function session(projectId:string,workspaceId:string,overrides:Partial<NativeSes
   return {projectId,workspaceId,workspaceName:'Worktree',title:'Native task',provider:'Codex',state:'working',
     local:true,terminalId:'term',dispatchedTask:true,...overrides}
 }
-function compact(projects:OverviewProject[],sessions:NativeSession[]=[],stations=[station],pausedProject?:string) {
+function compact(projects:OverviewProject[],sessions:NativeSession[]=[],stations=[station],pausedProject?:string,
+    localStation?:ProjectInventory['localStation']) {
   const inventory:ProjectInventory={partial:false,projects:[{id:'atlas',name:'Atlas',kind:'git',local:true,hidden:false,
-    workspaces:2,working:2,waiting:0,partial:false}],nativeSessions:sessions}
+    workspaces:2,working:2,waiting:0,partial:false}],nativeSessions:sessions,localStation}
   return mount(()=><Stack>{compactTeamRoster(stations,projects,inventory,pausedProject)}</Stack>)
 }
 
@@ -34,14 +35,15 @@ function activity(issueIds:number[], completed=3,total=4) {
   }))}
 }
 
-test('All groups simultaneous native agents on one branch and hides sessions outside the visible project scope',async()=>{
+test('All shows separate ETA rows for native agents on one branch and hides sessions outside the visible project scope',async()=>{
   const work=session('atlas','w',{branch:'fix/search',provider:'codex'})
   const v=await compact([], [work,{...work,workspaceId:'w2',terminalId:'other'},
     {...work,projectId:'absent',branch:'hidden-private-branch'}])
-  assert.equal(v.findAll({type:'Text',text:'fix/search'}).length,1)
-  assert.ok(v.find({text:'Atlas · Codex ×2'}))
+  assert.equal(v.findAll({type:'Text',text:'fix/search'}).length,2)
+  assert.ok(v.find({text:'Atlas · Codex 1'}))
+  assert.ok(v.find({text:'Atlas · Codex 2'}))
   assert.equal(v.find({text:'hidden-private-branch'}),null)
-  assert.equal(v.findAll({text:'ETA unavailable'}).length,1)
+  assert.equal(v.findAll({text:'ETA unavailable'}).length,2)
   await v.unmount()
 })
 
@@ -128,14 +130,154 @@ test('All labels owner-reported execution branches, requires current matching ro
 
 function selectedBranches(projects:OverviewProject[], sessions:NativeSession[], options:{
   projectId?:string; stations?:RosterStation[]; partial?:boolean; paused?:string
+  localStation?:ProjectInventory['localStation']
 }={}) {
   const inventory:ProjectInventory={partial:!!options.partial,nativeSessions:sessions,nativeSessionsPartial:!!options.partial,
+    localStation:options.localStation,
     projects:['atlas','tools'].map(id=>({id,name:id==='atlas'?'Atlas':'Tools',kind:'git',local:true,hidden:false,workspaces:2,
       working:sessions.filter(s=>s.projectId===id && s.state==='working').length,waiting:0,partial:!!options.partial}))}
   return mount(()=><Stack>{projectActiveBranches(options.stations ?? [station],projects,inventory,options.projectId ?? 'atlas',options.paused)}</Stack>)
 }
 
-test('selected project pairs a reviewer with the exact native worktree, groups shared work on the same branch and isolates parallel projects',async()=>{
+test('both rosters keep keyed agents distinct, reconcile managed duplicates and page a shared branch',async()=>{
+  const now=Date.now()
+  const branch='feature/search'
+  const atlas=project('atlas',[task(8,'Local',{journal:true,nativeSession:{workspace:'w',terminal:'term',branch}}),task(9,'Peer')],
+    [claim(8,'mine',{branch}),claim(9,'peer',{branch,heartbeatAt:now-1000})],{repositoryActivity:activity([8,9])})
+  const local=session('atlas','w',{branch,agentKey:'private-agent-local',dispatchedTask:undefined})
+  const other={...local,workspaceId:'other',terminalId:'other',agentKey:'private-agent-other'}
+  const reports=[
+    {projectId:'atlas',branch,provider:'codex',agentKey:'private-agent-peer',issue:9},
+    {projectId:'atlas',branch,provider:'codex',agentKey:'private-agent-extra'},
+    {projectId:'atlas',branch,provider:'codex',issue:9}
+  ]
+  const stations:RosterStation[]=[
+    {...station,key:'peer',title:'Build-PC',observedAt:now,assigned:1,branchReports:[...reports,reports[0],
+      {...reports[0],branch:'outdated',at:now-60_000}]},
+    {...station,key:'other-peer',title:'Review-PC',observedAt:now,branchReports:[reports[1]]}
+  ]
+  const localStation={name:'Local laptop',at:now}
+  for (const selected of [false,true]) {
+    const sessions=[local,other,{...local}]
+    const v=selected ? await selectedBranches([atlas],sessions,{stations,localStation}) :
+      await compact([atlas],sessions,stations,undefined,localStation)
+    try {
+      const pages:string[]=[]
+      const bars:string[]=[]
+      for (const page of [1,2]) {
+        assert.ok(v.find({text:page+' / 2'}))
+        assert.equal(v.findAll({type:'Text',text:branch}).length,page===1 ? 3 : 2)
+        assert.equal(v.find({type:'Text',text:/private-agent-|outdated/}),null)
+        pages.push(...v.findAll({type:'Text',text:/Codex/}).map(n=>n.text))
+        bars.push(...v.findAll({type:'Progress'}).map(n=>String(n.props.label)))
+        if (page===1) await v.press({text:'Next items'})
+      }
+      assert.equal(pages.length,5)
+      assert.equal(pages.filter(label=>label.includes('Codex 1')).length,2)
+      assert.equal(pages.filter(label=>label.includes('Codex 2')).length,2)
+      assert.equal(bars.length,2)
+      assert.ok(bars.some(label=>label.startsWith('#8 whole issue')))
+      assert.ok(bars.some(label=>label.startsWith('#9 whole issue')))
+      assert.deepEqual(v.errors,[])
+    } finally { await v.unmount(); resetBranchPage() }
+  }
+})
+
+test('selected keeps unlinked waiting and blocked agents while All shows only the working rows',async()=>{
+  const now=Date.now(), localStation={name:'Local laptop',at:now}
+  const p=project('atlas',[],[])
+  const waiting=session('atlas','w',{branch:'waiting-local',state:'waiting',agentKey:'private-local',dispatchedTask:undefined})
+  const working=session('atlas','other',{branch:'working-local',agentKey:'private-working',dispatchedTask:undefined})
+  const peer:RosterStation={...station,key:'peer',title:'Build-PC',observedAt:now,branchReports:[
+    {projectId:'atlas',branch:'blocked-peer',provider:'codex',agentKey:'private-peer',state:'blocked'}]}
+  const selected=await selectedBranches([p],[waiting,working],{stations:[peer],localStation})
+  try {
+    assert.ok(selected.find({text:'Codex · Local laptop'}))
+    assert.ok(selected.find({text:'Codex · Build-PC'}))
+    assert.ok(selected.find({text:'Waiting · ETA paused'}))
+    assert.ok(selected.find({text:'Blocked · ETA paused'}))
+    assert.equal(selected.findAll({text:'ETA unavailable'}).length,1)
+  } finally { await selected.unmount() }
+  const all=await compact([p],[waiting,working],[peer],undefined,localStation)
+  try {
+    assert.ok(all.find({text:'Local laptop'}))
+    assert.ok(all.find({text:'working-local'}))
+    assert.equal(all.find({text:/waiting-local|blocked-peer/}),null)
+  } finally { await all.unmount() }
+})
+
+test('a newer claim heartbeat does not duplicate or reactivate an agent with fresh keyed presence',async()=>{
+  const now=Date.now()
+  for (const issue of [8,undefined]) {
+    const p=project('atlas',[task(8,'Peer')],[claim(8,'peer',{branch:'feature',heartbeatAt:now})])
+    const peer:RosterStation={...station,key:'peer',title:'Build-PC',observedAt:now-30_000,assigned:1,branchReports:[
+      {projectId:'atlas',branch:'feature',provider:'codex',agentKey:'private-peer',state:'waiting',issue}]}
+    const all=await compact([p],[],[peer])
+    try { assert.equal(all.find({text:'feature'}),null) } finally { await all.unmount() }
+    const selected=await selectedBranches([p],[],{stations:[peer]})
+    try {
+      assert.equal(selected.findAll({text:'Waiting · ETA paused'}).length,1)
+      assert.equal(selected.findAll({text:'ETA unavailable'}).length,0)
+    } finally { await selected.unmount() }
+  }
+})
+
+test('ambiguous peer issue links retain both observed states without assigning a claim role',async()=>{
+  const now=Date.now()
+  const p=project('atlas',[task(8,'Peer',{effortState:'paused'})],[claim(8,'peer',{branch:'feature',heartbeatAt:now})],
+    {repositoryActivity:activity([8])})
+  const presence={projectId:'atlas',branch:'feature',provider:'codex',issue:8}
+  const peer:RosterStation={...station,key:'peer',title:'Build-PC',observedAt:now,assigned:1,branchReports:[
+    {...presence,agentKey:'private-working'}, {...presence,agentKey:'private-waiting',state:'waiting'}]}
+  const all=await compact([p],[],[peer])
+  const selected=await selectedBranches([p],[],{stations:[peer]})
+  try {
+    for (const [view,expected] of [[all,1],[selected,2]] as const) {
+      assert.equal(view.findAll({type:'Text',text:'feature'}).length,expected)
+      assert.equal(view.findAll({type:'Progress',label:/#8 whole issue/}).length,expected)
+      assert.equal(view.findAll({text:'Waiting · ETA paused'}).length,expected-1)
+      assert.equal(view.find({type:'Text',text:/Implementation|^Paused · ETA paused$/}),null)
+    }
+  } finally { await all.unmount(); await selected.unmount() }
+})
+
+test('a journal receipt on a repeated terminal leaves each native agent in its observed state',async()=>{
+  const branch='feature', linkedIssue={repository:'studio/atlas',number:8}
+  const owned=task(8,'Local',{journal:true,state:'Paused / IMPLEMENTING',nativeSession:{workspace:'same',terminal:'term',branch}})
+  const p=project('atlas',[owned],[claim(8,'mine',{branch})],{repositoryActivity:activity([8])})
+  const working=session('atlas','same',{branch,linkedIssue,agentKey:'private-working'})
+  const waiting={...working,agentKey:'private-waiting',state:'waiting' as const}
+  for (const [view,expected] of [[await compact([p],[waiting,working]),1],
+    [await selectedBranches([p],[waiting,working]),2]] as const) {
+    try {
+      assert.equal(view.findAll({type:'Text',text:branch}).length,expected)
+      assert.equal(view.findAll({type:'Progress',label:/#8 whole issue/}).length,expected)
+      assert.equal(view.findAll({text:'Waiting · ETA paused'}).length,expected-1)
+      assert.equal(view.find({type:'Text',text:/Implementation|^Paused · ETA paused$/}),null)
+    } finally { await view.unmount() }
+  }
+})
+
+test('selected accepts keyed presence and issue closure evidence from the same repository on another checkout',async()=>{
+  const now=Date.now()
+  const atlas=project('atlas',[],[],{repositoryActivityStatus:'unavailable'})
+  const repositoryActivity=activity([9])
+  repositoryActivity.issues[0]=Object.assign(repositoryActivity.issues[0],{goalEta:now+9*60_000})
+  const clone=project('clone',[],[],{repository:atlas.repository,repositoryActivity})
+  const peer:RosterStation={...station,key:'peer',title:'Build-PC',observedAt:now,branchReports:[
+    {projectId:'clone',branch:'feature',provider:'codex',agentKey:'private-peer',issue:9},
+    {projectId:'atlas',branch:'old-feature',provider:'codex',agentKey:'private-peer',issue:9,at:now-1000}]}
+  const v=await selectedBranches([atlas,clone],[],{stations:[peer]})
+  try {
+    assert.ok(v.find({text:'feature'}))
+    assert.ok(v.find({text:'#9 · Codex · Build-PC'}))
+    assert.ok(v.find({text:'ETA 9 min left'}))
+    assert.equal(v.find({text:'old-feature'}),null)
+    assert.equal(v.findAll({type:'Progress'}).length,1)
+  } finally { await v.unmount() }
+})
+
+test('selected project pairs a reviewer with the exact native worktree, shows each agent on a shared branch and isolates parallel projects',async()=>{
   const review=task(8,'Review parser',{journal:true,state:'REVIEWING',stage:'review',role:'reviewer',agent:'Claude',workspace:'author-tree',
     nativeSession:{workspace:'review-tree',terminal:'owned',branch:'feature/review'},effort:{completedUnits:10,remainingUnits:0,percentRemaining:0,observedAt:Date.now()}})
   const atlas=project('atlas',[review,task(12,'Publish docs')],[claim(8,'mine',{branch:'story/issue-8'}),claim(12,'peer',{branch:'feature/docs'})],{repositoryActivity:activity([8,12])})
@@ -147,7 +289,7 @@ test('selected project pairs a reviewer with the exact native worktree, groups s
     session('tools','other',{branch:'tools/private'})])
   assert.ok(v.find({type:'Heading',text:'Branch progress'}))
   assert.equal(v.findAll({type:'Text',text:'feature/review'}).length,1)
-  assert.equal(v.findAll({type:'Text',text:'feature/docs'}).length,1)
+  assert.equal(v.findAll({type:'Text',text:'feature/docs'}).length,2)
   assert.ok(v.find({text:'#8 · Claude Code · Review · Studio-Mac'}))
   assert.ok(v.find({text:'#12 · Codex · Implementation'}))
   assert.ok(v.find({text:'Codex · Studio-Mac'}))
@@ -556,7 +698,7 @@ test('an exact PR without a closing issue has its own merge clock and never supp
   } finally {await linked.unmount()}
 })
 
-test('PR branches precede issue-only work and unassigned worktrees stay hidden',async()=>{
+test('PR branches precede issue-only work and agents without an assignment or PR',async()=>{
   const data=activity([9])
   const p=project('atlas',[],[],{repositoryActivity:{...data,openPullTotal:1,pulls:[{
     number:81,title:'Release',url:'',author:'pat',head:'a'.repeat(40),headRefName:'z-release',headRepository:data.repository,
@@ -567,7 +709,8 @@ test('PR branches precede issue-only work and unassigned worktrees stay hidden',
     ...(branch==='a-issue' && {linkedIssue:{repository:data.repository,number:9}})}))
   for (const v of [await compact([p],runs),await selectedBranches([p],runs)]) {
     try {
-      assert.deepEqual(v.findAll({type:'Text',text:/^(a-issue|scratch|z-release)$/}).map(n=>n.text),['z-release','a-issue'])
+      assert.deepEqual(v.findAll({type:'Text',text:/^(a-issue|scratch|z-release)$/}).map(n=>n.text),['z-release','a-issue','scratch'])
+      assert.equal(v.findAll({text:'ETA unavailable'}).length,2)
       assert.ok(v.find({text:'PR merge ETA 2 hr 8 minutes left'}))
       assert.ok(v.find({type:'Text',text:/#9/}))
       assert.ok(v.find({type:'Progress',label:/#9 whole issue/}))

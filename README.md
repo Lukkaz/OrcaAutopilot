@@ -26,7 +26,9 @@ Installing or updating also starts periodic cleanup for eligible merged branches
 
 Choose **All** for active branches or select a project to include waiting work. Working branches with measurable progress appear first. A linked issue shows the percentage of its sub-issues still open, or the estimated percentage of calendar time left until closure. A completed issue shows **0%**. **ETA** refers to issue completion. **PR merge ETA** refers to a pull request with no linked closing issue. Each bar shows one percentage. Historical estimates use comparable work in this repository that was still open at the same age or CI milestone. Waiting work pauses its estimate.
 
-Open the same repository on both computers. Autopilot automatically shares the workstation name and active branches in writable private and internal repositories registered in Orca. For a public repository, each developer chooses whether to share. **Manage sharing** lets you stop future reports for a repository. [Team setup](docs/TEAM-SETUP.md)
+Register the same GitHub repository in Orca on each developer’s machine. **Branch progress** shows one row per reported agent, including agents on the same branch. Machines send changed activity every two minutes and a heartbeat every five minutes. A branch with no usable forecast shows **ETA unavailable**.
+
+Sharing defaults on for writable private and internal repositories. On a public repository, choose **Share activity** or **Keep private**. A workstation appears under **Connected development team** once its named report arrives. [Team setup](docs/TEAM-SETUP.md)
 
 The pipeline below combines issues and PRs from visible local GitHub projects, newest update first. Expand a row to open its linked local agent, view it on GitHub or find it in Orca Tasks. On Windows with Orca 1.4.287, the Tasks button can open the exact issue or PR. Select a project for its active branches, contributors, checks and reviews.
 

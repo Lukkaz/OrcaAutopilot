@@ -64,10 +64,11 @@ export interface DashboardTask {
 }
 
 export type TurnForecast = {percentRemaining:number; finishAt:number; observedAt:number; samples:number}
-export type StationBranch = {branch:string; provider:string; dispatchedTask?:true; forecast?:TurnForecast; issue?:number; state?:'waiting'|'blocked';
+export type StationBranch = {branch:string; provider:string; agentKey?:string; dispatchedTask?:true; forecast?:TurnForecast; issue?:number; state?:'waiting'|'blocked';
   unavailable?:'insufficient-history'|'insufficient-tail'}
 export type Station = { id: string; at: number; assigned: number; workingAgents?:number; name?: string; branches?: StationBranch[]; branchesPartial?: true }
 export type SourceStatus = 'current' | 'partial' | 'unavailable'
+export type StationMembership = {observedAt:number; complete:boolean}
 export interface OverviewProject {
   workTasksComplete?:boolean
   waitingIssues?:number
@@ -78,15 +79,18 @@ export interface OverviewProject {
   repositoryActivityStatus?: SourceStatus
   policy?: {branchProtection:'enabled'|'disabled'|'unknown'; mode:AutomationMode; base:string}
   localInstallation?: string
+  localNameShared?: true
   projectId: string
   repository: string
   tasks: DashboardTask[]
   claims: Ownership[]
   stations: Station[]
+  stationMembership?: StationMembership
   sources: Record<'tasks' | 'claims' | 'stations', SourceStatus>
 }
 export interface Overview { observedAt: number; partial: boolean; projects: OverviewProject[] }
 export type NativeSession = {
+  agentKey?: string
   projectId: string
   workspaceId: string
   workspaceName: string
@@ -128,7 +132,7 @@ export interface DashboardSnapshot {
   waitingIssues?:number
   observedRepository?: string
   discoveryAt?: number
-  presence?: { target: TaskRepository; enabled: boolean; shareName?: boolean; shareBranches?: boolean; publicDecision?:{account:string;pending:boolean}; status: 'waiting' | 'reported' | 'unavailable'; rows: Station[] }
+  presence?: { target: TaskRepository; enabled: boolean; shareName?: boolean; shareBranches?: boolean; publicDecision?:{account:string;pending:boolean}; status: 'waiting' | 'reported' | 'unavailable'; rows: Station[]; membership?: StationMembership }
   ledger?: { status: 'current' | 'stale' | 'unknown' | 'partial'; observedAt?: number; claims: Ownership[] }
   resources?: { memoryPercent?: number; cliAgents?: string[]; assigned: number; preferredAgent?: string; roleAgents?: Partial<Record<'implementation' | 'review' | 'remediation', 'codex' | 'claude'>> }
   localInstallation?: string

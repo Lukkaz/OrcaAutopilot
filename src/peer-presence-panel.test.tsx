@@ -6,7 +6,7 @@ const target:TaskRepository={projectId:'studio',fullName:'example/studio',nodeId
 const project={id:target.projectId,name:'Studio',kind:'git' as const,local:true,hidden:false,workspaces:1,working:1,waiting:0,partial:false}
 const picker={type:'Select' as const,label:'Orca project'}
 const share={type:'Button' as const,text:'Share workstation'}
-const confirm={type:'Button' as const,text:'Confirm workstation sharing'}
+const confirm={type:'Button' as const,text:'Share activity'}
 const machines=[
   {id:'station-a',name:'Linux Studio',branch:'linux/audio',provider:'codex'},
   {id:'station-b',name:'Windows Studio',branch:'windows/video',provider:'claude'}
@@ -21,7 +21,7 @@ function freshSnapshot():DashboardSnapshot {
 
 function fixture(localIndex:number, action?:(input:DashboardAction)=>DashboardSnapshot, snapshot=freshSnapshot) {
   const local=machines[localIndex],remote=machines[1-localIndex]
-  const now=Date.now()
+  const now=Date.now()-1000
   // The passive overview, not the coordinator snapshot, supplies the identities and remote work.
   const shared:OverviewProject={projectId:project.id,repository:target.fullName,observationOnly:true,localInstallation:local.id,
     sources:{tasks:'current',claims:'current',stations:'current'},
@@ -54,7 +54,7 @@ test('both workstations see each other’s native branches and verified peer est
       for (const selected of [false,true]) {
         if (selected) await view.select(picker,'project:'+project.id)
         for (const machine of [local,remote]) {
-          assert.ok(view.find({type:'Text',text:machine.name}))
+          assert.equal(!!view.find({type:'Box',text:'Connected '+machine.name}),machine===remote)
           assert.equal(view.findAll({type:'Text',text:machine.branch}).length,1)
           const provider=machine.provider==='claude'?'Claude Code':'Codex'
           assert.ok(view.find({type:'Text',text:selected ? provider+' · '+machine.name : project.name+' · '+provider}))
@@ -82,7 +82,7 @@ test('inline confirmation and stop address only the selected presence repository
   try {
     await view.select(picker,'project:'+project.id)
     await view.press(share)
-    assert.ok(view.find({type:'Text',text:/Orca workstation name \(Linux Studio\).*native branch names and agent types.*heartbeat.*Git history of example\/studio/}))
+    assert.ok(view.find({type:'Text',text:'Sharing records workstation, branch and agent activity in example/studio’s Git history.'}))
     assert.deepEqual(actions,[])
     await view.select(picker,'all')
     await view.select(picker,'project:'+project.id)
@@ -90,15 +90,34 @@ test('inline confirmation and stop address only the selected presence repository
     await view.press(share)
     await view.press(confirm)
     assert.deepEqual(actions,[{type:'setPresence',repository:target,enabled:true,shareName:local.name,shareBranches:true}])
-    assert.ok(view.find({text:'Waiting for the first workstation heartbeat.'}))
+    assert.ok(view.find({text:'Waiting for the first report.'}))
+    assert.equal(view.find({type:'Box',text:'Connected '+local.name}),null)
     await view.post('dashboard.changed',{...data,revision:++data.revision,presence:{target,enabled:true,shareName:true,shareBranches:true,
       status:'unavailable',rows:[]}})
-    assert.ok(view.find({text:'Workstation publishing failed. Retrying.'}))
+    assert.ok(view.find({text:'Sharing unavailable. Retrying.'}))
+    const reported={id:local.id,name:local.name,at:Date.now(),assigned:1}
+    await view.post('dashboard.changed',{...data,revision:++data.revision,presence:{target,enabled:true,shareName:true,shareBranches:true,
+      status:'reported',rows:[reported]}})
+    assert.ok(view.find({type:'Box',text:'Connected '+local.name}))
     await view.press({text:'Manage sharing'})
-    await view.press({text:'Stop sharing presence'})
+    await view.press({text:'Stop sharing'})
     assert.deepEqual(actions.at(-1),{type:'setPresence',repository:target,enabled:false})
     assert.ok(view.find(share))
+    assert.equal(view.find({type:'Box',text:'Connected '+local.name}),null)
     assert.deepEqual(view.errors,[])
+  } finally {await view.unmount()}
+})
+
+test('an incomplete empty agent report keeps a peer’s verified assignment visible',async()=>{
+  const {host,shared,remote}=fixture(0)
+  const row=shared.stations.find(station=>station.id===remote.id)!
+  Object.assign(row,{branches:[],branchesPartial:true,at:Date.now()})
+  const view=await mount(panel,{host})
+  try {
+    assert.ok(view.find({type:'Text',text:'work/playback'}))
+    await view.select(picker,'project:'+project.id)
+    assert.ok(view.find({type:'Text',text:'work/playback'}))
+    assert.equal(view.find({text:'Last reported · ETA paused'}),null)
   } finally {await view.unmount()}
 })
 
@@ -133,7 +152,8 @@ test('a public workstation decision is explicit, stays private after decline and
   try {
     await view.select(picker,'project:'+project.id)
     const decline={type:'Button' as const,text:'Keep private'}
-    assert.ok(view.find({text:/example\/studio is public/}))
+    assert.ok(view.find({text:/example\/studio’s public Git history/}))
+    assert.equal(view.find({type:'Box',text:'Connected '+machines[0].name}),null)
     assert.deepEqual(actions,[])
     await view.press(decline)
     assert.deepEqual(actions[0],{type:'setPresence',repository:target,enabled:false,publicAccount:account})
@@ -145,7 +165,7 @@ test('a public workstation decision is explicit, stays private after decline and
     assert.deepEqual(actions[1],{type:'setPresence',repository:target,enabled:true,shareName:machines[0].name,
       shareBranches:true,publicAccount:account})
     await view.press({text:'Manage sharing'})
-    await view.press({text:'Stop sharing presence'})
+    await view.press({text:'Stop sharing'})
     assert.deepEqual(actions[2],{type:'setPresence',repository:target,enabled:false})
     assert.deepEqual(view.errors,[])
   } finally {await view.unmount()}

@@ -63,9 +63,10 @@ export function compactEffort(heading:string|undefined, detail:string, wrapDetai
   const counts=goal?.checklist
   const prMerge=!!goal?.pull && !goal.issue
   const paused={blocked:'Blocked',waiting:'Waiting',paused:'Paused','last-known':'Last reported'}
+  const directEta=relativeEta(goal?.eta,now)
   const timing=goal?.completedGoal ? 'Complete' : goal?.closed ? 'Closed' :
-    state ? paused[state]+' · ETA paused' : goal?.eta ? relativeEta(goal.eta,now) :
-    modeledEta ? (prMerge ? 'PR merge ' : '')+relativeEta(modeledEta,now) : goal?.timingHint ?? 'ETA unavailable'
+    state ? paused[state]+' · ETA paused' : directEta!=='ETA unavailable' ? directEta :
+    modeledEta ? (prMerge ? 'PR merge ' : '')+relativeEta(modeledEta,now) : 'ETA unavailable'
   const samples=goal?.samples ?? goal?.window?.samples
   let label='#'+goal?.issue+' whole issue, '+remaining+'% remaining'
   if (prMerge) label='PR #'+goal?.pull+' time to merge, estimated '+remaining+'% remaining'
@@ -81,6 +82,7 @@ export function compactEffort(heading:string|undefined, detail:string, wrapDetai
       <Box grow minWidth={0}><Text size="xs" muted truncate={!wrapDetail}>{detail}</Text></Box>
       <Box align="end" shrink={false} maxWidth="60%">
         {timingText(timing)}
+        {timing==='ETA unavailable' && goal?.timingHint && timingText(goal.timingHint)}
         {modeledEta && goal?.window?.cohort==='green-head' && <Text size="xs" muted>If this commit merges</Text>}
       </Box>
     </Row>
