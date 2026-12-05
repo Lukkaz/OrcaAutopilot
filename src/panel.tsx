@@ -947,6 +947,18 @@ function connectedWorkstations(inventory:ProjectInventory|null, projects:TeamPro
   return rows.sort((a,b)=>Number(b.key==='local')-Number(a.key==='local') || a.title.localeCompare(b.title) || a.key.localeCompare(b.key))
 }
 
+function workstationGrid(rows:RosterStation[]) {
+  if (!rows.length) return <Text size="sm" muted>No connected workstations reported.</Text>
+  return <Grid columns={2} gap="sm">{rows.map(station=>
+    <Box key={station.key} border radius="md" padding="sm" gap="xs" minWidth={0}>
+      <Row gap="xs" align="start" justify="between">
+        {glyph('assets/workstation.png',16)}
+        <Badge tone="success">Connected</Badge>
+      </Row>
+      <Text weight="semibold" size="sm">{station.title}</Text>
+    </Box>)}</Grid>
+}
+
 function teamSection(projects:TeamProject[], work:RepositoryWork, inventory:ProjectInventory|null, selected:string|null, pausedProject?:string) {
   const rows=connectedWorkstations(inventory,projects)
   const people=contributors(work.sources.map(source=>source.activity))
@@ -955,17 +967,10 @@ function teamSection(projects:TeamProject[], work:RepositoryWork, inventory:Proj
     <Row gap="xs" align="center" justify="between" wrap><Heading level={2}>Connected development team</Heading>
       {presenceButton()}</Row>
     {presenceDisclosure()}
-    {rows.map(station=><Row key={station.key} gap="sm" align="center">
-      {glyph('assets/workstation.png',16)}
-      <Box grow minWidth={0}><Text weight="semibold" size="sm" truncate>{station.title}</Text></Box>
-      <Badge tone="success">Connected</Badge>
-    </Row>)}
-    {!rows.length && <Text size="sm" muted>No connected workstations reported.</Text>}
-    {source==='current' && rows.length===1 && rows[0].key==='local' &&
-      <Text size="xs" muted>No other workstations are reporting.</Text>}
+    {workstationGrid(rows)}
     {(source==='partial' || source==='unavailable' || read(overviewError)) &&
       <Text size="xs" muted>{source==='partial' ? 'Some workstation reports could not be read.' : 'Peer workstation reports unavailable.'}</Text>}
-    {selected && projectActiveBranches(rows,projects,inventory,selected,pausedProject)}
+    {selected && <><Separator/>{projectActiveBranches(rows,projects,inventory,selected,pausedProject)}</>}
     {people && <Collapsible key="contributors" title="GitHub contributors">{people}</Collapsible>}
   </Stack>
 }
@@ -1041,10 +1046,11 @@ function presenceDisclosure() {
       if (version===panelVersion) { set(busy,false); void alignSelectedProfile() }
     }
   }
-  if (!expanded && !presence.enabled) return null
+  const status=presence.enabled && (presence.status==='unavailable' ? 'Workstation publishing failed. Retrying.' :
+    presence.status==='waiting' ? 'Waiting for the first workstation heartbeat.' : undefined)
+  if (!expanded && !status) return null
   return <Stack gap="xs">
-    {presence.enabled && <Text size="xs" muted>{presence.status==='unavailable' ? 'Workstation publishing failed. Retrying.' :
-      presence.status==='waiting' ? 'Waiting for the first workstation heartbeat.' : 'Publishing workstation presence.'}</Text>}
+    {status && <Text size="xs" muted>{status}</Text>}
     {expanded && <Stack gap="xs">
       {decision && <Text size="sm">{presence.target.fullName+' is public. Anyone can read shared workstation activity.'}</Text>}
       <Text size="sm">{'Sharing records your Orca workstation name'+(name ? ' ('+name+')' : '')+
@@ -1405,6 +1411,7 @@ function aggregateDashboard(all:ProjectInventory|null,coordinator:DashboardSnaps
   }
   if (!selected) {
     const feed=timelineRows(projects)
+    const stations=connectedWorkstations(all,teamProjects)
     const names=new Map(all?.projects.map(p=>[p.id,p.name]))
     const pageSize=8
     const pages=Math.max(1,Math.ceil(feed.length/pageSize))
@@ -1415,8 +1422,11 @@ function aggregateDashboard(all:ProjectInventory|null,coordinator:DashboardSnaps
       p.repositoryActivityStatus==='partial' || p.repositoryActivityStatus==='unavailable')
     return <Stack gap="md">
       <Stack gap="sm"><Heading level={2}>Connected development team</Heading>
-        {!all && read(inventoryLoading) && !projects.length ? <Spinner label="Reading active branches"/> :
-          compactTeamRoster(connectedWorkstations(all,teamProjects),teamProjects,all,coordinator?.status==='Paused'?coordinator.repositoryId ?? undefined:undefined)}
+        {!all && read(inventoryLoading) && !projects.length ? <Spinner label="Reading active branches"/> : <>
+          {workstationGrid(stations)}
+          <Separator/><Heading level={2}>Branch progress</Heading>
+          {compactTeamRoster(stations,teamProjects,all,coordinator?.status==='Paused'?coordinator.repositoryId ?? undefined:undefined)}
+        </>}
         {(failed || teamProjects.some(p=>p.repository && p.sources.stations!=='current')) &&
           <Text size="xs" muted>Some project workstation reports are unavailable.</Text>}
       </Stack>

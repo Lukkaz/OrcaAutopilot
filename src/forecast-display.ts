@@ -18,5 +18,11 @@ export function freshForecast(value:unknown,now:number) {
 
 export function relativeEta(at:number|undefined,now:number) {
   if (at===undefined || !Number.isSafeInteger(at) || at<=now || at-now>7*86400_000) return 'ETA unavailable'
-  return 'ETA '+Math.ceil((at-now)/60_000)+' min left'
+  return 'ETA '+durationMinutes(Math.ceil((at-now)/60_000))+' left'
+}
+
+function durationMinutes(minutes:number) {
+  if (minutes<60) return minutes+' min'
+  const remainder=minutes%60
+  return Math.floor(minutes/60)+' hr'+(remainder ? ' '+remainder+(remainder===1?' minute':' minutes') : '')
 }

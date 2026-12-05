@@ -186,7 +186,7 @@ test('two readers see scoped estimates and a paused issue while old readers see 
   const remote=presenceRepo(), now=Date.now()
   const at=now-62_000
   const forecast={observedAt:at,finishAt:now+90_000,percentRemaining:36,samples:7}
-  const own={id,at,assigned:1,name:'Studio',branches:[{...branches[0],issue:8,forecast}]}
+  const own={id,at,assigned:1,name:'Studio',branches:[{...branches[0],issue:8,forecast,dispatchedTask:true as const}]}
   await syncPresence(remote.gh,repo.id,own)
   assert.deepEqual((await syncPresence(remote.gh,repo.id))[0].branches,own.branches)
   const path='.orca-autopilot-branches-v1/'+id+'.json'

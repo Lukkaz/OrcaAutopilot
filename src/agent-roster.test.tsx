@@ -20,7 +20,7 @@ function claim(issue:number,installation:string,overrides:Partial<Ownership>={})
 }
 function session(projectId:string,workspaceId:string,overrides:Partial<NativeSession>={}):NativeSession {
   return {projectId,workspaceId,workspaceName:'Worktree',title:'Native task',provider:'Codex',state:'working',
-    local:true,terminalId:'term',...overrides}
+    local:true,terminalId:'term',dispatchedTask:true,...overrides}
 }
 function compact(projects:OverviewProject[],sessions:NativeSession[]=[],stations=[station],pausedProject?:string) {
   const inventory:ProjectInventory={partial:false,projects:[{id:'atlas',name:'Atlas',kind:'git',local:true,hidden:false,
@@ -64,7 +64,7 @@ test('All shows the whole issue checklist when the review assignment reports com
   const peer=session('atlas','author-tree',{terminalId:'owned',branch:'user/author-8',provider:'codex'})
   const v=await compact([p],[native,peer])
   assert.equal(v.findAll({text:'user/review-8'}).length,1)
-  assert.ok(v.find({text:'Atlas · Claude Code'}))
+  assert.ok(v.find({text:'Atlas · Claude Code · #8'}))
   assert.ok(v.find({text:'user/author-8'}))
   assert.equal(v.findAll({type:'Progress'}).length,1)
   assert.equal(v.find({type:'Progress'})?.props.value,89)
@@ -258,7 +258,7 @@ test('All requires a named connected workstation for each branch while selected 
 })
 
 test('external branch reports are project and station scoped and never duplicate a managed assignment or a local session',async()=>{
-  const report={projectId:'atlas',branch:'feature/peer',provider:'codex'}
+  const report={projectId:'atlas',branch:'feature/peer',provider:'codex',dispatchedTask:true as const}
   const peer:RosterStation={...station,key:'peer',title:'Build-PC',observedAt:Date.now(),assigned:0,
     branchReports:[report,report,{...report,projectId:'tools',branch:'tools/private'}]}
   const atlas=project('atlas',[],[])
@@ -386,7 +386,7 @@ test('branch pages clamp after shrink and reset on view, project or repository c
   } finally { await v.unmount() }
 })
 
-test('only an explicitly completed parent can report zero remaining on a local or shared branch',async()=>{
+test('confirmed closed issues leave branch progress on local and shared workstations',async()=>{
   const now=Date.now()
   const data=activity([8],4,4)
   const row=data.issues[0]
@@ -394,16 +394,16 @@ test('only an explicitly completed parent can report zero remaining on a local o
   const work=session('atlas','w',{branch:'local',linkedIssue:{repository:'studio/atlas',number:8}})
   const cases:[NonNullable<OverviewProject['repositoryActivity']>,boolean][]=[
     [data,false],
-    [{...data,issues:[],closedIssues:[row]},false],
+    [{...data,issues:[],closedIssues:[row]},true],
     [{...data,issues:[],closedIssues:[{...row,completedGoal:true as const}]},true],
     [{...data,issues:[],closedIssues:[{...row,completedGoal:true as const}],observedAt:now-12*60_000},false]
   ]
-  for (const [observed,zero] of cases) {
+  for (const [observed,closed] of cases) {
     const p=project('atlas',[],[],{repositoryActivity:observed})
     const v=await compact([p],[work],[station,shared])
     try {
-      assert.equal(v.findAll({text:'0%'}).length,zero?2:0)
-      assert.equal(v.findAll({type:'Progress',label:'#8 whole issue, 0% remaining'}).length,zero?2:0)
+      assert.equal(!!v.find({text:'local'}),!closed)
+      assert.equal(!!v.find({text:'shared'}),!closed)
     } finally { await v.unmount() }
   }
 })
@@ -487,6 +487,25 @@ test('an exact PR without a closing issue has its own merge clock and never supp
     assert.ok(linked.find({text:'75%'}))
     assert.equal(linked.find({text:/PR merge ETA/}),null)
   } finally {await linked.unmount()}
+})
+
+test('PR branches precede issue-only work and unassigned worktrees stay hidden',async()=>{
+  const data=activity([9])
+  const p=project('atlas',[],[],{repositoryActivity:{...data,openPullTotal:1,pulls:[{
+    number:81,title:'Release',url:'',author:'pat',head:'a'.repeat(40),headRefName:'z-release',headRepository:data.repository,
+    base:'main',draft:false,merged:false,checks:'SUCCESS',review:'APPROVED',issues:[],reviewers:[],overlaps:[],
+    goalLinkMissing:true,prMergeForecast:{prOpenedAt:Date.now()-60_000,eta:Date.now()+128*60_000,samples:5}
+  }]}})
+  const runs=['a-issue','scratch','z-release'].map(branch=>session('atlas',branch,{branch,dispatchedTask:undefined,
+    ...(branch==='a-issue' && {linkedIssue:{repository:data.repository,number:9}})}))
+  for (const v of [await compact([p],runs),await selectedBranches([p],runs)]) {
+    try {
+      assert.deepEqual(v.findAll({type:'Text',text:/^(a-issue|scratch|z-release)$/}).map(n=>n.text),['z-release','a-issue'])
+      assert.ok(v.find({text:'PR merge ETA 2 hr 8 minutes left'}))
+      assert.ok(v.find({type:'Text',text:/#9/}))
+      assert.ok(v.find({type:'Progress',label:/#9 whole issue/}))
+    } finally {await v.unmount()}
+  }
 })
 
 test('both views identify exact draft PR stages for unlinked native and shared branches',async()=>{

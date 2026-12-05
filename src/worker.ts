@@ -462,7 +462,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     return { observedAt, info, readyLabel, guardedQueue, requiredChecks, preferredAgent, roleAgents, tasks, nodeId:identity.nodeId, ledger, cliAgents, progress }
   }
   type Discovery = {
-    key: string; scope:Binding['scope']; retryAt: number; failures: number; checkedAt?: number; error?: string
+    key: string; revision:string; scope:Binding['scope']; retryAt: number; failures: number; checkedAt?: number; error?: string
     pending?: Promise<void>; result?: Awaited<ReturnType<typeof discover>>
   }
   let cache: Discovery | undefined
@@ -515,7 +515,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         const entry=presenceEntry(s.project,repo)
         const localConsent=await presenceConsent(s,repo)
         if (binding && (entry.stationHead!==binding.identity.stations || entry.scope!==binding.scope.id || fresh)) {
-          entry.rows=[]
+          if (entry.scope!==binding.scope.id) entry.rows=[]
           entry.readAt=0
         }
         if (binding && scan && !entry.pending && Date.now()>=entry.readAt) {
@@ -577,10 +577,14 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       }
       view.tasks.push(...tracked.map(t => ({...t, id:taskKey(s.project,repo,t.id)})))
       view.activity = tracked.flatMap(t => t.activity.slice(0,3).map(entry => t.issue + ' · ' + entry)).slice(0, 50)
-      const key = JSON.stringify([s.project, repo, view.onboarded,binding.identity.base,binding.identity.updated,binding.identity.coordination])
-      if (cache?.key !== key || cache.scope!==binding.scope) cache = { key, scope:binding.scope, retryAt: 0, failures: 0 }
+      const key = JSON.stringify([s.project,repo,view.onboarded])
+      const revision=JSON.stringify([binding.identity.base,binding.identity.updated,binding.identity.coordination])
+      const revisionChanged=cache?.key===key && cache.scope===binding.scope && cache.revision!==revision
+      if (cache?.key!==key || cache.scope!==binding.scope || revisionChanged) {
+        cache={key,revision,scope:binding.scope,retryAt:0,failures:0,result:revisionChanged ? cache?.result : undefined}
+      }
       const entry = cache
-      if (scan && !entry.pending && (fresh || Date.now() >= entry.retryAt)) {
+      if ((scan || revisionChanged && entry.result) && !entry.pending && (fresh || Date.now() >= entry.retryAt)) {
         entry.pending = discover(repo, view.onboarded,binding).then(result => {
           entry.checkedAt = Date.now()
           entry.result = result
@@ -600,7 +604,8 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
           }
         })
       }
-      if (fresh) await entry.pending
+      // Once the panel has data, publish the replacement after discovery settles.
+      if (entry.pending && (fresh || entry.result)) await entry.pending
       const result = entry.result
       view.discoveryAt = result?.observedAt
       if (entry.error) check('Discovery', false, entry.error + ' · Next retry after ' + new Date(entry.retryAt).toLocaleTimeString())
@@ -1168,6 +1173,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         }
         const forecast=session.state==='working' ? freshForecast(session.forecast,Date.now()) : undefined
         const row={branch:session.branch,provider:session.provider,...(issue ? {issue} : {}),
+          ...(session.state==='working' && session.dispatchedTask && {dispatchedTask:true as const}),
           ...(forecast ? {forecast} : session.state==='working' && session.forecastUnavailable ? {unavailable:session.forecastUnavailable} : {}),
           ...(session.state!=='working' ? {state:session.state} : {})}
         if (!validPresenceBranch(row) || session.provider==='Unknown') {
@@ -1179,6 +1185,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
           // A branch/provider pair shared by multiple agents cannot identify an individual forecast.
           delete prior.forecast
           delete prior.unavailable
+          if (row.dispatchedTask) prior.dispatchedTask=true
           if (prior.issue!==row.issue) delete prior.issue
           if (!prior.state || !row.state) delete prior.state
           if (prior.state && !prior.issue) {

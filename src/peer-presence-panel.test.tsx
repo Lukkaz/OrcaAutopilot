@@ -26,7 +26,7 @@ function fixture(localIndex:number, action?:(input:DashboardAction)=>DashboardSn
   const shared:OverviewProject={projectId:project.id,repository:target.fullName,observationOnly:true,localInstallation:local.id,
     sources:{tasks:'current',claims:'current',stations:'current'},
     stations:machines.map(m=>({id:m.id,name:m.id===local.id?'Previous local name':m.name,at:now,assigned:1,
-      branches:[{branch:m.branch,provider:m.provider}]})),
+      branches:[{branch:m.branch,provider:m.provider,dispatchedTask:true}]})),
     tasks:[{id:'task-8',issue:'#8',title:'Tune playback',stage:'active',state:'IMPLEMENTING',role:'author',
       agent:'codex',execution:'run-8',effort:{completedUnits:6,remainingUnits:4,percentRemaining:40,observedAt:now},
       validation:'',actions:[],dependencies:[],activity:[],retries:0}],
@@ -35,7 +35,7 @@ function fixture(localIndex:number, action?:(input:DashboardAction)=>DashboardSn
     issues:[{number:8,title:'Tune playback',url:'',assignees:[],labels:[],subIssues:{completed:1,total:9}}]}
   const inventory:ProjectInventory={partial:false,projects:[project],localStation:{name:local.name,at:now},
     nativeSessions:[{projectId:project.id,workspaceId:'native',workspaceName:'Native',branch:local.branch,
-      title:null,local:true,provider:local.provider,state:'working',terminalId:'terminal'}]}
+      title:null,local:true,provider:local.provider,state:'working',terminalId:'terminal',dispatchedTask:true}]}
   const actions:DashboardAction[]=[]
   const host=mockHost({requests:{
     'operator.selection':()=>null,'dashboard.inventory':()=>inventory,'dashboard.get':snapshot,

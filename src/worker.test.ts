@@ -36,6 +36,7 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
   let completed = false
   let inspections = 0
   let activityReads = 0
+  let issueRevision=0
   let redirectDuringRead = false
   let unavailable = false
   let checks = ['tests']
@@ -50,7 +51,7 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
         if (redirectDuringRead) origin='wrong/checkout'
         return {repository:repo,base:'main',observedAt:Date.now(),partial:false,issues:[],pulls:[]}
       },
-      presenceIdentity:async repo=>({account:'viewer-node',nodeId:'node-'+repo,visibility:'PRIVATE',writable:true}),
+      presenceIdentity:async repo=>({account:'viewer-node',nodeId:'node-'+repo,visibility:'PRIVATE',writable:true,updated:String(issueRevision)}),
       mergedPage:async input=>{
         if (redirectDuringRead) origin='wrong/checkout'
         return {repository:input.repository,mergedPage:{total:39,after:null,viewerId:'viewer-node',repositoryId:'node-'+input.repository},pulls:[]}
@@ -92,7 +93,7 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
           if (unavailable) throw new Error('ready issue source unavailable')
           calls.push('issues')
           assert.equal(label, 'team:ready')
-          return mode === 'observe' ? [] : [{ number: 1, title: 'Example issue', body: '', url: '', labels: [] }]
+          return mode === 'observe' ? [] : [{ number: 1, title: issueRevision?'Updated issue':'Example issue', body: '', url: '', labels: [] }]
         }
       }),
       verify: async () => { calls.push('verify') },
@@ -172,6 +173,13 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
     assert.equal((await worker.request('operator.confirm',{intent:setupIntent},panel)).onboarded,true)
     await runtime.discoverySettled()
     const onboarded = await worker.request('dashboard.get')
+    if (mode==='automatic') {
+      assert.ok(onboarded.tasks.some(t=>t.title==='Example issue'))
+      issueRevision++
+      const updated=await worker.request('dashboard.get')
+      assert.ok(updated.tasks.some(t=>t.title==='Updated issue'))
+      assert.deepEqual(updated.issueRepository,onboarded.issueRepository)
+    }
     if (mode === 'observe') {
       assert.equal(samples.filter(sample=>sample!==undefined).length,0)
       const inventory=await worker.request('dashboard.inventory')
@@ -302,7 +310,7 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
       await worker.request('dashboard.action', { ...approve, expectedHead: 'b'.repeat(40) })
       assert.ok(calls.includes('approve1'))
     }
-    assert.equal(calls.filter(entry => entry === 'issues').length, 4)
+    assert.equal(calls.filter(entry => entry === 'issues').length, 4+issueRevision)
     const storedBeforeOverview = JSON.stringify(host.data().storage)
     const overview = await worker.request('dashboard.overview')
     assert.equal(JSON.stringify(host.data().storage),storedBeforeOverview)
