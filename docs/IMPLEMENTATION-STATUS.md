@@ -1,5 +1,27 @@
 # Implementation status
 
+## CI and review progress through issue closure
+
+At `b6f4d72`, a verified issue-linked PR on the default base can earn progress when named required checks pass and when GitHub reports that required review has passed. The read checks the PR number, head SHA and repository identity across requests. It checks app identity for app-bound CI. A failed check or a request for changes leaves work outstanding. Waiting alone earns no credit. The last step is the linked issue's verified completed closure.
+
+The bar uses elapsed-time shares from prior confirmed gate completions when at least three complete traces exist. Simultaneous completions share the corresponding time. With less history it counts the individually required checks, the required review and issue closure equally. Incomplete rule evidence can still describe observed activity. The ETA compares PRs of the same age with matching CI and review state, using at least three completed peers and treating open observations as lower bounds. If both states cannot be matched, a single comparable state can supply the estimate provided it accounts for known rework. The existing repository timing model and the workstation journal provide additional estimates where applicable.
+
+### Accuracy at PR age 20 minutes
+
+On Windows with Node 26.12.1 and Orca 1.4.287, `node scripts/replay-issue-eta.mjs <snapshot.json> <baseline-dir>/pull-goal.ts` compared the model to `74829d0`. The baseline directory contained that revision's `pull-goal.ts`, `activity-time.ts` and `completion-median.ts`. Both versions used the same historical windows and separate journals. Error is the absolute difference between the predicted completion time and actual closure of the linked issue. The denominator includes verified PRs still open at the checkpoint.
+
+| Sample | Previous forecasts | New forecasts | Previous median error | New median error | New forecasts within 1 hour |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original repository | 18/23 | 18/23 | 63 min | 63 min | 7/18 |
+| microsoft/vscode | 12/25 | 13/25 | 338 min | 221 min | 2/13 |
+| OrcaAutopilot | 0/1 | 0/1 | — | — | — |
+
+On the same 12 VS Code PRs, median error fell from 338 to 240 minutes. The one newly forecast PR missed by 19 minutes. Four forecasts directly used milestone timing, with a 54-minute median error and a 1,068-minute largest miss. The simple repository median had 133 minutes of error on the 12 shared cases. It accepts a single prior completion and omits unresolved peers. In the original sample two checkpoints had usable stage evidence and none had sufficient milestone peers. Fourteen VS Code checkpoints had usable stage evidence. The median width of the new historical range was 699 minutes on the original sample and 2,431 minutes on VS Code.
+
+This retrospective sample selects PRs with a verified completed issue. The replay assumes the link and PR eligibility at the checkpoint, orders past candidates by merge time, and uses the available branch rules and reviewer permissions. Historical branch-policy changes, dismissal times and complete open feeds are unavailable. Historical gates require a single unrewritten commit or a review establishing the final SHA by the checkpoint. The workstation journal can score forecasts actually displayed as new issues close.
+
+A live read using `node <temp>/issue-eta-milestone-live-smoke.mjs` and GitHub CLI 2.103.3 exercised the production primary and supplemental queries on one active linked PR. In two read-only requests the repository, viewer, SHA, commit count and review decision matched. The result attached two CI contexts, the review and force-push pages and a complete branch-rule page. The smoke test was separate from the historical accuracy sample. After npm ci, npm run verify passed 595 plugin tests, 18 script tests, five panel renders and TypeScript checks.
+
 ## Branch issue ETA and the 20-minute replay
 
 The branch card shows the observed PR stage, issue completion ETA and the spread of prior finishes. When a verified branch opens its PR, a future history-based issue estimate can carry forward until the PR model has enough evidence. A pre-PR planning default is labeled and expires at handoff. Waiting agents and blocked work retain their own status.
