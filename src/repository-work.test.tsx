@@ -167,6 +167,37 @@ function activity(repository:string):RepositoryActivity {
     issues:[{number:9,title:'Windows cache layout',url:'',labels:['working','infrastructure'],assignees:['mira','jules']}]}
 }
 
+test('pipeline tabs keep the same height across full, sparse and empty results',async()=>{
+  const {app,draw}=projectIssues(6)
+  app.pulls=app.pulls.filter(pr=>!pr.merged)
+  app.mergedPullTotal=0
+  const view=await mount(draw)
+  function frame() {
+    const root=view.tree()
+    assert.ok(root && typeof root!=='string')
+    const node=root.children?.find(child=>typeof child!=='string' && child.type==='Box')
+    assert.ok(node && typeof node!=='string' && Number(node.props?.height)>0)
+    return node
+  }
+  await view.select(filter,'issues')
+  const height=frame().props?.height
+  assert.equal(view.findAll({type:'ListItem'}).length,5)
+  assert.ok(JSON.stringify(frame()).includes('Next items'))
+  await view.press({text:'Next items'})
+  assert.equal(view.findAll({type:'ListItem'}).length,1)
+  assert.equal(frame().props?.height,height)
+  await view.select(filter,'open')
+  await view.press({type:'ListItem',text:/^#14 /})
+  assert.equal(frame().props?.height,height)
+  const viewport=frame().children?.find(child=>typeof child!=='string' && child.props?.scroll==='y')
+  assert.ok(JSON.stringify(viewport)?.includes('View on GitHub'))
+  await view.select(filter,'merged')
+  assert.equal(frame().props?.height,height)
+  assert.ok(JSON.stringify(frame()).includes('No merged pull requests to show.'))
+  assert.equal(view.find({text:'Next items'}),null)
+  await view.unmount()
+})
+
 test('a merges-only project keeps three selectable tabs and preserves an empty selection on refresh',async()=>{
   const app=activity('team/app')
   app.issues=[]

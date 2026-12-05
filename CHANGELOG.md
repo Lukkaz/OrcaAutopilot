@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.23
+
+- The Live task pipeline keeps the same height when switching between Open PRs, Issues, and Merged, including tabs with fewer than five items. Expanded rows scroll inside the results area.
+
 ## 0.1.22
 
 - Pressing Refresh shows a muted rotating indicator until the dashboard fields and the visible page have finished refreshing. The control becomes available again after success or failure.
