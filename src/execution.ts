@@ -3,10 +3,11 @@ import { issueBranch, worktreeName, type PipelineExecution, type PipelineTask, t
 import { checkPaths, requiredTool } from './policy'
 import { provider, metadata } from './metadata'
 import { execFile } from 'node:child_process'
-import { lstat, open, readFile, writeFile } from 'node:fs/promises'
+import { lstat, open, readFile, readdir, writeFile } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import { parseEffortReport } from './effort'
 import { env } from 'node:process'
+import { verifyRetirement } from './owned-retirement'
 import { orcaExecutable } from './local-orca'
 import { basename, join, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -84,7 +85,7 @@ async function head(path: string, branch: string | undefined) {
     throw new Error('Workspace branch differs from the claimed branch')
   const oid = await run('git', ['rev-parse', '--verify', 'HEAD'], path)
   if (!/^[0-9a-f]{40}$/.test(oid)) throw new Error('Expected a full GitHub commit SHA')
-  if (await run('git', ['status', '--porcelain', '--untracked-files=all'], path))
+  if (await run('git', ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'], path))
     throw new Error('Workspace contains uncommitted changes')
   return oid
 }
@@ -166,7 +167,7 @@ export function verifySetupPane(pane: Pick<NativePane,'handle'|'incarnationId'|'
   throw new Error('Preserve or close unverified pane' + handle + ' before retrying cleanup (' + reason + ')')
 }
 
-export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwned, push = pushCommit, checkStop:()=>void = () => {}, launchAgent = nativeLaunch): PipelineExecution {
+export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwned, push = pushCommit, checkStop:()=>void = () => {}, launchAgent = nativeLaunch, inspectRetirement = verifyRetirement): PipelineExecution {
   const host = orca.host
   async function nativePanes(id:string): Promise<NativePane[]> {
     if (!id.includes('::') && !id.startsWith('identity:')) return []
@@ -490,7 +491,7 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
           resolve(field.slice(9)) === resolve(entry.path))) throw new Error('Worktree removal is unconfirmed')
         return true
       }
-      async function verify(target: typeof owned[number]) {
+      async function verify(target: typeof owned[number], inspectNative=false) {
         const entry = journal[target.workspace]
         if (entry && (entry.head !== target.head || entry.branch !== target.branch)) throw new Error('Cleanup journal identity changed')
         if (await absent(target.workspace)) return
@@ -502,10 +503,15 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
         const common = await run('git',['rev-parse','--path-format=absolute','--git-common-dir'],w.path)
         if (gitDirectory === common)
           throw new Error('Refusing to remove the primary checkout')
+        const operations=['rebase-merge','rebase-apply','sequencer','BISECT_START','MERGE_HEAD','CHERRY_PICK_HEAD','REVERT_HEAD']
+        if ((await readdir(gitDirectory)).some(name=>operations.includes(name)))
+          throw new Error('Worktree has an unfinished Git operation')
         await verifyOrigin(w.path,c.repository)
         if (await head(w.path,target.branch) !== target.head) throw new Error('Local branch advanced after review')
         if (await run('git', ['ls-files', '--others', '--ignored', '--exclude-standard'], w.path))
           throw new Error('Worktree contains ignored files; inspect before removal')
+        if ((await run('git',['ls-files','-v','-z'],w.path)).split('\0').some(row=>row && !row.startsWith('H ')))
+          throw new Error('Worktree has hidden index entries')
         const review = reviews.find(r => r.workspace === w.id)
         const allowed = review ? [review.terminal] : t.terminals.filter(id => !reviews.some(r => r.terminal === id))
         for (const pane of await nativePanes(w.id)) {
@@ -524,19 +530,33 @@ export function createExecution(orca: OrcaWorkerApi, removeWorkspace = removeOwn
           throw new Error('Worktree contains unrelated terminals')
         if (entry && (entry.path !== w.path || entry.common !== common)) throw new Error('Cleanup worktree moved')
         if (!entry) journal[w.id] = {path:w.path,common,branch:target.branch!,head:target.head,confirmed:false}
+        if (inspectNative) {
+          const completedPanes=(t.nativeLaunches ?? []).flatMap(launch=>{
+            if (launch.workspace!==target.workspace || launch.closed || !t.terminals.includes(launch.terminal)) return []
+            const agent=agents.find(a=>a.terminalId===launch.terminal)
+            return agent ? [{paneKey:launch.paneKey,state:agent.state}] : []
+          })
+          const receipt=journal[w.id]
+          const instance=await inspectRetirement({id:w.id, projectId:c.projectId, path:w.path,
+            branch:receipt.branch, head:receipt.head, completedPanes},
+            async ()=>(await host.call('workspace.readContext'))?.workspaceId)
+          if (receipt.instance && instance!==receipt.instance) throw new Error('Worktree instance changed during cleanup')
+          receipt.instance=instance
+        }
       }
-      for (const target of owned) await verify(target)
+      for (const target of owned) await verify(target,true)
       await checkpoint()
       for (const target of owned) {
         await verify(target)
         if (!await absent(target.workspace)) {
           await beforeRemove?.()
-          await verify(target)
+          await verify(target,true)
           const entry=journal[target.workspace]
           const created=t.createdBranches?.[target.workspace]
           const removed=created && await recordCleanBranch(created,entry.path,c.repository,entry.branch,entry.head)
+          if (!entry.instance) throw new Error('Missing verified worktree instance')
           checkStop()
-          await removeWorkspace(target.workspace)
+          await removeWorkspace(entry.instance)
           if (!await absent(target.workspace)) throw new Error('Orca still lists removed worktree')
           if (removed) entry.removedBranch=removed
         }

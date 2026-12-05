@@ -63,7 +63,7 @@ export interface PipelineTask extends PipelineIssue {
   reviewIntent?: {id:string;head:string;workspace?:string;launching?:boolean}
   initialPanes?: Record<string,{id:string; incarnation:string; outputAt:number}[]>
   createdBranches?: Record<string,CreatedBranchProof>
-  cleanupJournal?: Record<string,{path:string;common:string;branch:string;head:string;confirmed:boolean;removedBranch?:RemovedBranchProof}>
+  cleanupJournal?: Record<string,{path:string;common:string;branch:string;head:string;confirmed:boolean;instance?:string;removedBranch?:RemovedBranchProof}>
   reviewWorkspaces?: {workspace: string; branch: string; head: string; terminal?: string}[]
   assignment?: {id: string; startHead: string; startedAt?: number; deadline: number; workspace: string; role: 'author' | 'reviewer'}
   nativeLaunches?: {workspace:string;assignment:string;terminal:string;paneKey:string;operation:string;closed?:boolean}[]
