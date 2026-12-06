@@ -78,7 +78,7 @@ export function estimatePullMerge(rawOpenPr:unknown, rawMergedNodes:unknown, raw
   const repo=repositoryName(typeof repository==='string' ? {nameWithOwner:repository} : repository), pr=row(rawOpenPr)
   if (!repo || !validRef(pr.baseRefName) ||
       !Number.isSafeInteger(observedAt) || !Array.isArray(rawMergedNodes) || rawMergedNodes.length>goalHistoryLimit ||
-      !Array.isArray(rawOpenNodes) || rawOpenNodes.length>30) return
+      !Array.isArray(rawOpenNodes)) return
   function comparable(pull:Row) {
     return repositoryName(pull.repository)===repo && pull.isCrossRepository===false &&
       pull.baseRefName===pr.baseRefName && unlinked(pull)

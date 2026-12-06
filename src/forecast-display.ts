@@ -26,3 +26,9 @@ function durationMinutes(minutes:number) {
   const remainder=minutes%60
   return Math.floor(minutes/60)+' hr'+(remainder ? ' '+remainder+(remainder===1?' minute':' minutes') : '')
 }
+
+export function roughDuration(ms:number) {
+  const minutes=Math.round(Math.abs(ms)/60_000)
+  if (!minutes) return 'under 1 min'
+  return durationMinutes(minutes)
+}

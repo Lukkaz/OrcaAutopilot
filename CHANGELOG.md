@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.29
+
+- Branch progress tracks required CI checks and review approvals on the current PR head. A failed check or a request for changes can stall progress while the work is repaired.
+- At 20 minutes, linked-issue ETAs use comparable PR merge times, author and repository activity, and the observed delay from merge to issue closure. The [accuracy report](docs/IMPLEMENTATION-STATUS.md#author-gate-and-repository-timing-at-minute-20) compares these forecasts with the repository median on historical and live PRs.
+- Branch lookup follows every page of open PRs, so a tracked branch can show its PR and forecast in repositories with more than 30 open PRs.
+
 ## 0.1.28
 
 - Branch progress lists each active agent, including agents working on the same branch. Each row shows the ETA for the linked issue or PR, or **ETA unavailable** when a forecast is missing.

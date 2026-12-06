@@ -14,7 +14,7 @@ export type StationRead = {rows:Station[];observedAt:number}
 type Readers = {
   validRepository?:(repo:string)=>Promise<boolean>
   currentDirectory?: ()=>Promise<Directory>
-  activity?: (repo:string)=>Promise<RepositoryActivity>
+  activity?: (repo:string,projectIds:string[])=>Promise<RepositoryActivity>
   installation(project:string,repo:string): Promise<string|undefined>
   sharesLocalName?(project:string,repo:string,installation:string):Promise<boolean>
   progress?: (repo:string)=>Promise<TeamProgress>
@@ -232,6 +232,13 @@ function fillTimeline(row:OverviewProject, tasks:DashboardTask[], activity:Repos
     if (size(result)+32<=budget) {
       row.repositoryActivity=result
       budget-=size(result)+32
+      for (const prediction of activity.prePrPredictions ?? []) {
+        const bytes=size(prediction)+24
+        if (bytes>budget/2) {result.partial=true; break}
+        result.prePrPredictions ??= []
+        result.prePrPredictions.push(prediction)
+        budget-=bytes
+      }
       // Reserve compact evidence first. A full timeline row replaces its reservation.
       // This keeps an older active branch visible without adding it to recent activity.
       let evidenceBudget=Math.floor(budget/3)-48
@@ -246,9 +253,9 @@ function fillTimeline(row:OverviewProject, tasks:DashboardTask[], activity:Repos
       for (const pr of activity.pulls) {
         if (pr.merged || !pr.headRefName || pr.headRepository!==row.repository) continue
         const {number,head,base,draft,merged,review,checks,issues,headRefName,headRepository,branchIssue,
-          goalEligible,goalForecast,goalForecastRange,goalChecklist,goalLinkMissing,prMergeForecast,baseStatus}=pr
+          goalEligible,goalSteps,goalForecastReason,goalForecast,goalForecastRange,goalChecklist,goalLinkMissing,prMergeForecast,baseStatus}=pr
         reserve(pr,{number,head,base,draft,merged,review,checks,issues,headRefName,headRepository,branchIssue,
-          goalEligible,goalForecast,goalForecastRange,goalChecklist,goalLinkMissing,prMergeForecast,baseStatus},compactPulls)
+          goalEligible,goalSteps,goalForecastReason,goalForecast,goalForecastRange,goalChecklist,goalLinkMissing,prMergeForecast,baseStatus},compactPulls)
       }
       for (const issue of activity.issues) {
         if (issue.subIssues || issue.goalEta) reserve(issue,{number:issue.number,subIssues:issue.subIssues,goalEta:issue.goalEta},compactIssues)
@@ -329,7 +336,7 @@ export async function readOverview(profiles:Profile[],directory:Directory,read:R
   await each([...groups],async ([repo,group])=>{
     const hasProfile=group.some(binding=>binding.profile)
     const [activity,shared,peers]=await Promise.all([
-      read.activity?.(repo).catch(()=>undefined),
+      read.activity?.(repo,group.map(b=>b.row.projectId)).catch(()=>undefined),
       hasProfile ? sharedSources(repo,read) : undefined,
       hasProfile ? undefined : readPeers(repo,read)
     ])

@@ -60,8 +60,9 @@ function agentIdentity(station:string, repository:string, agentKey:string) {
 function issueProgress(project:Project|undefined, issue:number|undefined, now:number, branch?:string):BranchGoal|undefined {
   const activity=project?.repositoryActivity
   if (!project || !activity || activity.repository.toLowerCase()!==project.repository.toLowerCase() ||
-      project.repositoryActivityStatus==='unavailable' || !Number.isSafeInteger(activity.observedAt) ||
-      activity.observedAt>now || now-activity.observedAt>=branchFreshFor) return
+      project.repositoryActivityStatus==='unavailable' || !Number.isSafeInteger(activity.observedAt)) return
+  if (activity.observedAt>now || now-activity.observedAt>=branchFreshFor)
+    return {issue,timingHint:'Repository observation is stale'}
   const pulls=activity.branchEvidence ? [...activity.pulls,...activity.branchEvidence.pulls] : activity.pulls
   const repository=project.repository.toLowerCase()
   const matches=branch ? pulls.filter(p=>!p.merged && p.headRepository===repository && p.headRefName===branch) : []
@@ -84,7 +85,7 @@ function issueProgress(project:Project|undefined, issue:number|undefined, now:nu
   const counts=row?.subIssues ?? pr?.goalChecklist
   const checklist=counts && Number.isSafeInteger(counts.total) && Number.isSafeInteger(counts.completed) &&
     counts.total>0 && counts.completed>=0 && counts.completed<=counts.total ? counts : undefined
-  if (!hasPull && !checklist) return row ? {issue,timingHint:'Issue #'+issue+' has no measured completion estimate.'} : undefined
+  const prior=activity.prePrPredictions?.find(p=>p.branch===branch && p.issue===issue && (!hasPull || p.eta>now))
   const task=project.tasks.find(t=>t.issue==='#'+issue)
   const gated=(checklist && checklist.completed===checklist.total) || task && (project.policy?.mode!=='automatic' ||
     !assignmentRoles.has(task.state) || task.effortState || task.dependencies.length>0)
@@ -93,13 +94,18 @@ function issueProgress(project:Project|undefined, issue:number|undefined, now:nu
     estimate.percentComplete>=0 && estimate.percentComplete<100 && Number.isSafeInteger(estimate.samples) && estimate.samples>=3 &&
     Number.isSafeInteger(estimate.eta) && estimate.eta>now && estimate.eta-now<=7*86400_000 ? estimate : undefined
   const window=!gated && !forecast ? pr?.goalForecastRange : undefined
+  const stage=pr ? pr.baseStatus==='conflict' ? 'Merge conflict' : pr.checks==='FAILURE' ? 'Checks failed' :
+    pr.review==='CHANGES_REQUESTED' ? 'Changes requested' : pr.checks==='PENDING' ? 'Waiting for CI' :
+    pr.draft ? 'Draft PR' : pr.review==='APPROVED' ? 'Approved' : pr.review==='REVIEW_REQUIRED' ? 'Awaiting review' : 'PR open' : undefined
+  const reasons={history:'Limited completion history',uncertain:'Timing varies across similar PRs',
+    stale:'Last PR activity is too old',unverified:'Issue closure link unverified'}
+  const previous=!gated && (!hasPull || pr?.goalEligible && (pr.goalForecastReason==='history' || pr.goalForecastReason==='uncertain')) ? prior : undefined
   const timingHint=pr && pr.base!==activity.base ? 'ETA depends on the base branch merging.' :
-    pr?.baseStatus==='conflict' ? 'Resolve the merge conflict for an ETA.' :
-    pr?.checks==='FAILURE' ? 'Completion timing depends on the failing checks.' :
-    pr?.checks==='PENDING' ? 'Completion timing depends on pending checks.' :
-    pr?.review==='CHANGES_REQUESTED' ? 'Completion timing depends on review changes.' :
-    pr?.goalEligible && !checklist ? 'Too few comparable issue completions for an ETA.' : undefined
-  return {issue,checklist,hasPull,window,timingHint,forecastRemaining:forecast ? 100-forecast.percentComplete : undefined, samples:forecast?.samples,
+    gated ? 'Issue estimate paused' : pr?.goalForecastReason ? reasons[pr.goalForecastReason] :
+    pr?.goalEligible && (estimate || window) ? 'Estimate expired' :
+    pr?.goalEligible && !checklist ? 'Issue timing unavailable' : undefined
+  return {issue,checklist,hasPull,window,timingHint,stage,steps:pr?.goalSteps,prior:previous,
+    interval:!gated ? forecast ?? window : undefined,forecastRemaining:forecast ? 100-forecast.percentComplete : undefined, samples:forecast?.samples,
     eta:gated ? undefined : forecast?.eta ?? (checklist && (!hasPull || pr?.goalEligible) ? row?.goalEta : undefined)}
 }
 

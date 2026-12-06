@@ -63,7 +63,7 @@ test('uses one host-pinned read with independent PR feeds and literal observatio
     assert.ok(args[5].includes('issueDependenciesSummary { blockedBy }'))
     assert.ok(args[5].includes('states:[OPEN]') && args[5].includes('states:[MERGED]'))
     assert.match(args[5],/merged:pullRequests\(first:20,[^)]*\)\s*\{\s*totalCount edges \{ cursor \} nodes \{ \.\.\.activityPull \}/)
-    assert.match(args[5],/goalHistory:pullRequests\(first:60,[^)]*\)\s*\{\s*nodes \{ number baseRefName mergedAt/)
+    assert.match(args[5],/goalHistory:pullRequests\(first:60,[^)]*\)\s*\{\s*pageInfo \{ hasNextPage endCursor \} nodes \{ number baseRefName mergedAt/)
     assert.ok(args[5].includes('headRefName headRepository { nameWithOwner }'))
     assert.ok(!/mutation|labels:\s*\[/i.test(args[5]))
     return JSON.stringify({data: {repository: {...repo,
@@ -82,7 +82,7 @@ test('uses one host-pinned read with independent PR feeds and literal observatio
   assert.equal(activity.pulls[1].base, 'release')
 })
 
-test('clean successful checks with skips can use history beyond the rendered PR window',async()=>{
+function linkedPullFixture() {
   const now=Date.now(), at=(minutesAgo:number)=>new Date(now-minutesAgo*60_000).toISOString()
   const source={nameWithOwner:'team/repo'}, one=(node:unknown)=>({nodes:[node],totalCount:1})
   const sample=(number:number,merged:boolean)=>{
@@ -100,6 +100,147 @@ test('clean successful checks with skips can use history beyond the rendered PR 
     reviewDecision:null,commits:commit(head,[successful,skipped])}
   const history=[...Array(20).fill(null),...Array.from({length:3},(_,i)=>sample(i+20,true))]
   const run=(overrides:Record<string,unknown>,rows:unknown[]=history)=>read({open:page([{...current,...overrides}]),goalHistory:{nodes:rows}})
+  return {now,at,sample,one,current,run,history,skipped}
+}
+
+test('falls back to a smaller rich read on a resource failure and retains the historical commit identity',async()=>{
+  const {current,history}=linkedPullFixture()
+  let calls=0
+  const a=await readRepositoryActivity('team/repo',async args=>{
+    calls++
+    if (calls===1) throw Error('gh operation failed (connectivity or timeout).')
+    assert.ok(args[5].includes('open:pullRequests(first:6,'))
+    assert.match(args[5],/checkpointDraft:[\s\S]*headRefOid\s*}/)
+    return JSON.stringify({data:{repository:{...repo,open:page([current]),goalHistory:{nodes:history}}}})
+  })
+  assert.equal(calls,2)
+  assert.equal(a.pulls[0].branchIssue,112)
+})
+
+test('a full raw branch index remains valid when reviewer data fills the display budget',async()=>{
+  const {current,history}=linkedPullFixture()
+  const approvals=page(Array.from({length:20},(_,i)=>({state:'APPROVED',author:{__typename:'User',login:'a'.repeat(70)+i},commit:{oid:head}})))
+  const noise=Array.from({length:29},(_,i)=>({...current,number:200+i,headRefName:'other-'+i,title:'t'.repeat(256),
+    reviewDecision:'APPROVED',latestReviews:approvals,goalIssue:{totalCount:0,nodes:[]},closingIssuesReferences:page([])}))
+  const tracking={branchNames:['feature'],branches:[],records:[],repositoryId:'R',viewerId:'V',save:async()=>{}}
+  const a=await readRepositoryActivity('team/repo',async()=>JSON.stringify({data:{viewer:{id:'V'},repository:{
+    ...repo,id:'R',open:{...page([...noise,current]),totalCount:30},goalHistory:{nodes:history}
+  }}}),tracking)
+  assert.ok(a.pulls.length<30)
+  assert.equal(a.queueCoverage,'partial')
+  assert.equal(a.pulls.find(p=>p.headRefName==='feature')?.branchIssue,112)
+})
+
+test('recovers an off-page worktree and includes unresolved peers beyond the rich activity feed',async()=>{
+  const {current,at,sample,history,one}=linkedPullFixture()
+  const target={...current,createdAt:at(25)}
+  const headOnly={...current,goalIssue:{nodes:[],totalCount:0},closingIssuesReferences:page([])}
+  const first=Array.from({length:30},(_,i)=>({...headOnly,number:200+i,headRefName:'other-'+i}))
+  const samplePeer=sample(18,false)
+  const unresolved={...headOnly,...samplePeer,headRefName:'older-work',createdAt:at(120),
+    goalIssue:one({...samplePeer.goalIssue.nodes[0] as object,createdAt:at(200)})}
+  const tracking={branches:[],branchNames:['feature'],records:[],repositoryId:'R',viewerId:'V',save:async()=>{}}
+  let mode='fork',continued=0,details=0
+  const read=()=>readRepositoryActivity('team/repo',async args=>{
+    const query=args[5]
+    const shared={id:'R',nameWithOwner:'team/repo'}
+    const collision={...headOnly,number:61,headRefName:'feature',baseRefName:'release',
+      isCrossRepository:mode!=='ambiguous',headRepository:{nameWithOwner:mode==='ambiguous' ? 'team/repo' : 'fork/repo'}}
+    let fields
+    if (query.includes('query OpenForecastPeers')) {
+      continued++
+      assert.ok(args.includes('after=cursor30'))
+      fields={...shared,open:{...page([mode==='duplicate' ? first[0] : target,unresolved,collision]),totalCount:33}}
+    } else if (query.includes('query OpenBranchDetails')) {
+      details++
+      fields={...shared,p12:{...target,headRefOid:mode==='moved' ? 'b'.repeat(40) : head},p61:collision}
+    } else fields={...repo,...shared,open:{totalCount:33,nodes:first,pageInfo:{hasNextPage:true,endCursor:'cursor30'}},
+      goalHistory:{nodes:history}}
+    return JSON.stringify({data:{viewer:{id:'V'},repository:fields}})
+  },tracking)
+  const result=await read(),observed=result.pulls.find(p=>p.number===12)
+  assert.equal(result.openPullTotal,33)
+  assert.equal(result.queueCoverage,'partial')
+  assert.equal(observed?.branchIssue,112)
+  assert.equal(observed?.goalForecastRange?.cohort,'checkpoint')
+  assert.equal(observed?.goalForecastRange?.censored,1)
+  assert.equal(observed?.pathsPartial,true)
+  assert.equal(continued,1)
+  assert.equal(details,1)
+  mode='ambiguous'
+  assert.equal((await read()).pulls.find(p=>p.number===12)?.branchIssue,undefined)
+  mode='moved'
+  assert.equal((await read()).pulls.some(p=>p.number===12),false)
+  mode='duplicate'
+  assert.equal((await read()).pulls.some(p=>p.number===12),false)
+})
+
+test('reads current-head milestones for a blocked review and rejects mismatched supplemental heads',async()=>{
+  const {current,at}=linkedPullFixture()
+  let sideHead=head
+  const fetch=async(args:string[])=>{
+    const detail=args[5].includes('query MilestoneDetails')
+    const fields=detail ? {
+      milestoneBase:{name:'main',branchProtectionRule:null,refUpdateRule:null,rules:{...page([
+        {type:'REQUIRED_STATUS_CHECKS',parameters:{requiredStatusChecks:[{context:'unit'}]}},
+        {type:'PULL_REQUEST',parameters:{requiredApprovingReviewCount:1}}
+      ])}},p12:{number:12,headRefOid:sideHead,reviewDecision:'REVIEW_REQUIRED',author:{login:'writer'},
+        milestoneCommits:{totalCount:1,...commit(head,[{...successful,name:'unit',startedAt:at(12),completedAt:at(8)}])},
+        milestoneReviews:{...page([]),totalCount:0},milestoneHeadEvents:page([])}
+    } : {...repo,open:page([{...current,commits:{...current.commits,totalCount:1},mergeStateStatus:'BLOCKED',reviewDecision:'REVIEW_REQUIRED'}]),
+      goalHistory:{nodes:[]}}
+    return JSON.stringify({data:{viewer:{id:'V1'},repository:{...fields,id:'R1',nameWithOwner:'team/repo'}}})
+  }
+  const readSteps=async()=>(await readRepositoryActivity('team/repo',fetch)).pulls[0]
+  const waiting=await readSteps()
+  assert.equal(waiting.goalEligible,undefined)
+  assert.equal(waiting.goalSteps?.ci,'passed')
+  assert.equal(waiting.goalSteps?.review,'waiting')
+  assert.equal(waiting.goalSteps?.remaining,67)
+  sideHead='c'.repeat(40)
+  assert.equal((await readSteps()).goalSteps?.remaining,undefined)
+})
+
+test('carries an earlier estimate, caches verified older timelines and scores closure after the PR leaves the feed',async()=>{
+  const {now,at,sample,current,history}=linkedPullFixture()
+  const archive:NonNullable<import('./pre-pr-estimate').PrePrRead['archive']>={}
+  const journal:import('./pr-forecast-journal').IssuedForecast[]=[]
+  const initial={branch:'feature',issue:112,startedAt:now-40*60_000,eta:now+40*60_000,basis:'issues' as const,samples:3}
+  const tracking={branches:[],records:[initial],repositoryId:'repo',viewerId:'viewer',archive,save:async()=>{},
+    journal:{records:journal,save:async(rows:typeof journal)=>{journal.splice(0,journal.length,...rows)}}}
+  let archiveCalls=0
+  const tracked=async (secondPage:boolean,completion?:ReturnType<typeof sample>)=>{
+    const item={...current,createdAt:at(25)}
+    return readRepositoryActivity('team/repo',async args=>{
+      const older=args[5].includes('query OlderGoalHistory')
+      if (older) archiveCalls++
+      const goalHistory=older ? (archiveCalls===1 ? {nodes:history,pageInfo:{hasNextPage:true,endCursor:'last'}} :
+        {nodes:[sample(25,true)],pageInfo:{hasNextPage:false}}) : {nodes:[],pageInfo:{hasNextPage:secondPage,endCursor:'next'}}
+      return JSON.stringify({data:{viewer:{id:'viewer'},repository:{...repo,id:'repo',open:page(completion ? [] : [item]),
+        goalHistory,...(completion && {forecastPull12:completion})}}})
+    },tracking)
+  }
+  const carried=await tracked(false)
+  assert.equal(carried.prePrPredictions?.[0].eta,initial.eta)
+  assert.equal(carried.checkpointAccuracy?.issued,1)
+  assert.equal(journal[0].source,'earlier')
+  const extended=await tracked(true)
+  assert.equal(extended.pulls[0].goalForecastRange?.cohort,'checkpoint')
+  assert.equal(extended.pulls[0].goalForecastRange?.samples,4)
+  assert.equal(journal[0].checkpointModel,3)
+  assert.equal(extended.prePrPredictions,undefined)
+  await tracked(true)
+  assert.equal(archiveCalls,2)
+  const completed=sample(12,true)
+  completed.createdAt=at(25)
+  completed.mergedAt=new Date().toISOString()
+  Object.assign(completed.goalIssue.nodes[0] as object,{closedAt:completed.mergedAt})
+  const scored=await tracked(false,completed)
+  assert.equal(scored.checkpointAccuracy?.scored,1)
+})
+
+test('clean successful checks with skips can use history beyond the rendered PR window',async()=>{
+  const {run,at,one,current,sample,history,skipped}=linkedPullFixture()
   const result=await run({})
   assert.equal(result.pulls.length,1)
   assert.equal(result.pulls[0].goalForecast?.samples,3)

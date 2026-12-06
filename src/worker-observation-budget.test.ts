@@ -12,7 +12,7 @@ import type { JsonValue } from 'orca/worker'
 const sha='a'.repeat(40)
 const projects=Array.from({length:8},(_,i)=>({id:'p'+i,path:'team/p'+i,name:'P'+i,kind:'git',hostId:'local'}))
 const empty={nodes:[],pageInfo:{hasNextPage:false}}
-async function desktop(viewer:string) {
+async function desktop(viewer:string, linkedBranch=false) {
   const requests:string[]=[]
   let account=viewer,denied=false,limited=false
   let stationHead:string|null=null,mergedPull=false,openPull=false,checkState='PENDING'
@@ -47,6 +47,10 @@ async function desktop(viewer:string) {
           files:empty,closingIssuesReferences:empty,commits:{nodes:[{commit:{oid:sha,statusCheckRollup:{state:checkState,
             contexts:{...empty,totalCount:1,nodes:[{__typename:'StatusContext',state:checkState}]}}}}]}}
         return JSON.stringify({data:{viewer:{id:viewerId},repository:{...repository,
+          ...(linkedBranch && query.includes('forecastIssue101:') && {forecastIssue101:{number:101,
+            createdAt:'2026-11-01T00:00:00Z',state:mergedPull?'CLOSED':'OPEN',stateReason:mergedPull?'COMPLETED':null,
+            closedAt:mergedPull?new Date().toISOString():null,closedByPullRequestsReferences:{totalCount:0},
+            issueDependenciesSummary:{blockedBy:0}},forecastHead0:{totalCount:Number(openPull)}}),
           issues:{...empty,totalCount:0,edges:[]},closedIssues:empty,closedPulls:empty,open:{...empty,totalCount:Number(openPull),nodes:openPull ? [pull] : []},
           merged:{...empty,totalCount:Number(mergedPull),edges:mergedPull?[{cursor:'m12'}]:[],nodes:mergedPull?[{...pull,mergedAt:'2026-12-01T00:00:00Z'}]:[]}}}})
       }
@@ -63,7 +67,9 @@ async function desktop(viewer:string) {
     if (api.endsWith('/contents/') || api.includes('/rules/')) return '[]'
     throw new Error('Unexpected mock request '+api)
   }
-  const host=mockHost({capabilities:['storage:own','workspace:read'],results:{'project.list':{projects,truncated:false}},
+  const host=mockHost({capabilities:['storage:own','workspace:read',...(linkedBranch ? ['agent:read' as const] : [])],results:{'project.list':{projects,truncated:false},
+    ...(linkedBranch && {'workspace.list':{workspaces:[{id:'w',name:'Work',path:'local',kind:'worktree',projectId:'p0',hostId:'local',branch:'refs/heads/feature'}],truncated:false},
+      'agents.list':{agents:[{state:'working',agent:'codex',terminalId:'term',title:null,stateStartedAt:1}]}})},
     storage:{'dashboard.v1':{schemaVersion:3,revision:1,selected:'p0',profiles:projects.map(p=>({
       project:p.id,consent:p.path,status:'Idle',mode:'assisted',audit:[]
     }))} as JsonValue}})
@@ -71,7 +77,8 @@ async function desktop(viewer:string) {
   let runtime!:ReturnType<typeof workerModule.register>
   const worker=await mountWorker({default(orca){runtime=workerModule.register(orca,{
     origin:async path=>path,observationIdentity:repo=>workerModule.readObservationIdentity(repo,gh),
-    repositoryActivity:repo=>readRepositoryActivity(repo,gh),
+    ...(linkedBranch && {readLinks:async()=>()=>({repository:'team/p0',number:101})}),
+    repositoryActivity:(repo,tracking)=>readRepositoryActivity(repo,gh,tracking),
     github:repo=>new GitHub(repo,gh),
     async policy(repo,base) {
       const read=async <T>(r:string,path:string):Promise<T>=>JSON.parse(await gh(['api','--hostname','github.com','repos/'+r+'/'+path]))
@@ -95,11 +102,32 @@ async function desktop(viewer:string) {
     merge:()=>{openPull=false;mergedPull=true},limit:(value:boolean)=>{limited=value},hold:(value:Promise<void>,onStart:()=>void)=>{hold=value;started=onStart}}
 }
 
+test('worker binds a pre-PR estimate to the active project and reconciles it after merge',async()=>{
+  const desktopView=await desktop('viewer',true)
+  const {worker}=desktopView
+  try {
+    const first=await worker.request('dashboard.repositoryActivity',{projectId:'p0'})
+    assert.equal(first.prePrPredictions?.[0].branch,'feature')
+    assert.equal(first.prePrAccuracy?.pending,1)
+    const all=await worker.request('dashboard.overview')
+    assert.deepEqual(all.projects.find(p=>p.projectId==='p0')?.repositoryActivity?.prePrPredictions,first.prePrPredictions)
+    assert.equal(all.projects.find(p=>p.projectId==='p1')?.repositoryActivity?.prePrPredictions,undefined)
+    desktopView.activity('SUCCESS')
+    const pr=await worker.request('dashboard.repositoryActivity',{projectId:'p0',refresh:true})
+    assert.equal(pr.prePrPredictions,undefined)
+    assert.equal(pr.prePrAccuracy?.pending,1)
+    desktopView.merge()
+    const final=await worker.request('dashboard.repositoryActivity',{projectId:'p0',refresh:true})
+    assert.equal(final.prePrAccuracy?.latest?.eta,first.prePrPredictions?.[0].eta)
+    assert.equal(final.prePrAccuracy?.completed,1)
+  } finally {await worker.deactivate()}
+})
+
 test('eight managed projects share passive source reads within each developer worker',async()=>{
   const clock=Date.now
   let now=clock()
   Date.now=()=>now
-  const machines=await Promise.all(['developerA','developerB'].map(desktop))
+  const machines=await Promise.all(['developerA','developerB'].map(viewer=>desktop(viewer)))
   try {
     for (const {worker,runtime,requests} of machines) {
       const activity=()=>worker.request('dashboard.repositoryActivity',{projectId:'p0'})

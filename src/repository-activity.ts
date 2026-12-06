@@ -1,5 +1,11 @@
-import { goalHistoryLimit, pullGoalFields, pullGoalModel, type GoalForecastRange, type GoalHistoryEvidence } from './pull-goal.ts'
+import {checkpointAge,checkpointHistoryPages,checkpointFields,checkpointReviews,mergeTime,type CheckpointHistory} from './checkpoint-eta.ts'
+import {readOpenInventory,type OpenInventory} from './open-pr-inventory.ts'
+import {gatePolicy,type Steps} from './pr-milestones.ts'
+import {enrichMilestones} from './milestone-observations.ts'
+import {checkpointGeneration,type CheckpointGeneration,gateState,observedStepForecast,forecastStage,preferRepositoryMedian,recordForecasts,type Accuracy} from './pr-forecast-journal.ts'
+import { completedGoal, type GoalTimeline, type ForecastReason, goalHistoryLimit, prePrIssueHistory, pullGoalFields, pullGoalModel, type GoalForecastRange, type GoalHistoryEvidence } from './pull-goal.ts'
 import { sourceTime } from './activity-time.ts'
+import { lastPrePrEstimate, forecastFields, scorePrePr, type PrePrRead, type PrePrAccuracy, type PrePrDisplay } from './pre-pr-estimate.ts'
 import { estimatePullMerge, type PullMergeEstimate } from './pr-merge-forecast.ts'
 import { Buffer } from 'node:buffer'
 import type { GhRunner } from './github'
@@ -13,9 +19,13 @@ export type MergedPageResult = {repository:string; pulls:RepositoryActivity['pul
 
 export type BranchPull = Pick<RepositoryActivity['pulls'][number],
   'number'|'head'|'base'|'draft'|'merged'|'review'|'checks'|'issues'|'headRefName'|'headRepository'|
-  'branchIssue'|'goalEligible'|'goalForecast'|'goalForecastRange'|'goalChecklist'|'goalLinkMissing'|'prMergeForecast'|'baseStatus'>
+  'branchIssue'|'goalSteps'|'goalEligible'|'goalForecastReason'|'goalForecast'|'goalForecastRange'|'goalChecklist'|'goalLinkMissing'|'prMergeForecast'|'baseStatus'>
 export type BranchIssue = Pick<RepositoryActivity['issues'][number], 'number'|'subIssues'|'goalEta'>
 export type RepositoryActivity = {
+  checkpointAccuracy?:Accuracy
+  prePrPredictions?: PrePrDisplay[]
+  prePrAccuracy?: PrePrAccuracy
+  prePrTrackingUnavailable?:true
   /** Roster evidence for rows outside the overview's recent activity window. */
   branchEvidence?: {pulls:BranchPull[]; issues:BranchIssue[]}
   repository: string
@@ -51,6 +61,12 @@ export type RepositoryActivity = {
     goalChecklist?:{completed:number; total:number}
     goalLinkMissing?:true
     prMergeForecast?:PullMergeEstimate
+    repositoryMedian?:GoalForecastRange
+    checkpointModel?:CheckpointGeneration
+    originalModelEta?:number
+    usedRepositoryMedian?:true
+    goalForecastReason?:ForecastReason
+    goalSteps?:Steps
     goalEligible?:true
     goalForecast?:{percentComplete:number;eta:number;samples:number;etaLow?:number;etaHigh?:number}
     goalForecastRange?:GoalForecastRange
@@ -77,7 +93,7 @@ const issueQuery = `query ProjectIssuePage($owner:String!, $name:String!, $after
     id nameWithOwner issues(first:${issueLimit}, after:$after, states:[OPEN], orderBy:{field:UPDATED_AT,direction:DESC}) { ${issueFields} }
   }
 }`
-const headChecks = `headRefOid commits(last:1) { nodes { commit { oid statusCheckRollup { state contexts(first:${checkLimit}) {
+const headChecks = `headRefOid commits(last:1) { totalCount nodes { commit { oid statusCheckRollup { state contexts(first:${checkLimit}) {
     totalCount pageInfo { hasNextPage } nodes {
       __typename ... on CheckRun { status conclusion completedAt } ... on StatusContext { state createdAt }
     }
@@ -95,8 +111,21 @@ const mergedPageQuery = `query ProjectMergedPage($owner:String!, $name:String!, 
   }
 }
 ${pullFragment}`
-const query = `query RepositoryActivity($owner:String!, $name:String!) {
+const openFragments=`fragment openActivityPull on PullRequest {
+        ...activityPull
+        ${pullGoalFields}
+        ${checkpointReviews}
+        createdAt headRefName headRepository { nameWithOwner }
+        mergeable mergeStateStatus
+        latestReviews(first:${reviewLimit}) { nodes { ...submittedReview } pageInfo { hasNextPage } }
+        latestOpinionatedReviews(first:${reviewLimit}) { nodes { ...submittedReview } pageInfo { hasNextPage } }
+        files(first:${fileLimit}) { nodes { path } pageInfo { hasNextPage } }
+}
+fragment submittedReview on PullRequestReview { author { __typename login } state commit { oid } }
+${pullFragment}`
+const repositoryQuery = (fields:string,compact=false) => `query RepositoryActivity($owner:String!, $name:String!) {
   viewer { id } repository(owner:$owner, name:$name) {
+    ${fields}
     id nameWithOwner defaultBranchRef { name }
     mergeQueue { entries(first:30) { totalCount nodes { position pullRequest { number title } } } }
     issues(first:${issueLimit}, states:[OPEN], orderBy:{field:UPDATED_AT,direction:DESC}) { ${issueFields} }
@@ -107,30 +136,21 @@ const query = `query RepositoryActivity($owner:String!, $name:String!) {
         assignees(first:${detailLimit}) { nodes { login } pageInfo { hasNextPage } }
       } pageInfo { hasNextPage }
     }
-    closedPulls:pullRequests(first:${closedLimit}, states:[CLOSED], orderBy:{field:UPDATED_AT,direction:DESC}) {
+    closedPulls:pullRequests(first:${compact ? 4 : closedLimit}, states:[CLOSED], orderBy:{field:UPDATED_AT,direction:DESC}) {
       nodes { ...activityPull } pageInfo { hasNextPage }
     }
-    open:pullRequests(first:${openLimit}, states:[OPEN], orderBy:{field:UPDATED_AT,direction:DESC}) {
-      totalCount nodes {
-        ...activityPull
-        ${pullGoalFields}
-        createdAt headRefName headRepository { nameWithOwner }
-        mergeable mergeStateStatus
-        latestReviews(first:${reviewLimit}) { nodes { ...submittedReview } pageInfo { hasNextPage } }
-        latestOpinionatedReviews(first:${reviewLimit}) { nodes { ...submittedReview } pageInfo { hasNextPage } }
-        files(first:${fileLimit}) { nodes { path } pageInfo { hasNextPage } }
-      } pageInfo { hasNextPage }
+    open:pullRequests(first:${compact ? 6 : openLimit}, states:[OPEN], orderBy:{field:UPDATED_AT,direction:DESC}) {
+      totalCount nodes { ...openActivityPull } pageInfo { hasNextPage endCursor }
     }
-    merged:pullRequests(first:${mergedLimit}, states:[MERGED], orderBy:{field:UPDATED_AT,direction:DESC}) {
+    merged:pullRequests(first:${compact ? 6 : mergedLimit}, states:[MERGED], orderBy:{field:UPDATED_AT,direction:DESC}) {
       totalCount edges { cursor } nodes { ...activityPull } pageInfo { hasNextPage }
     }
     goalHistory:pullRequests(first:${goalHistoryLimit}, states:[MERGED], orderBy:{field:UPDATED_AT,direction:DESC}) {
-      nodes { number baseRefName mergedAt ${pullGoalFields} ${headChecks} }
+      pageInfo { hasNextPage endCursor } nodes { number baseRefName mergedAt ${pullGoalFields} ${checkpointFields} ${compact ? 'headRefOid' : headChecks} }
     }
   }
 }
-fragment submittedReview on PullRequestReview { author { __typename login } state commit { oid } }
-${pullFragment}`
+${openFragments}`
 
 type Node = Record<string, unknown>
 function record(value: unknown): Node {
@@ -251,9 +271,153 @@ async function queryRepository(repository:string, document:string, gh:GhRunner, 
 }
 
 /** Observational only. A label or closing reference carries no dispatch authority. */
-export async function readRepositoryActivity(repository: string, gh: GhRunner = activityQuery): Promise<RepositoryActivity> {
+export async function readRepositoryActivity(repository: string, gh: GhRunner = activityQuery, tracking?:PrePrRead): Promise<RepositoryActivity> {
   repository=canonicalRepository(repository)
-  return projectActivity(repository,await queryRepository(repository,query,gh))
+  const pending=[...new Set(tracking?.journal?.records.filter(r=>!r.closed).map(r=>r.pull))]
+  const offset=pending.length ? (Math.floor(Date.now()/60_000)%pending.length) : 0
+  const follow=[...pending.slice(offset),...pending.slice(0,offset)].slice(0,8)
+  const lookups=follow.map(n=>{
+    if (!positive(n)) throw new Error('Invalid forecast PR.')
+    return 'forecastPull'+n+':pullRequest(number:'+n+'){number baseRefName mergedAt '+pullGoalFields+'}'
+  })
+  const fields=[tracking ? forecastFields(tracking) : '',...lookups].join(' ')
+  let reply
+  try { reply=await queryRepository(repository,repositoryQuery(fields),gh) }
+  catch (error) {
+    if (!(error instanceof Error) || !/timeout|connectivity|exceeds read limit|HTTP 50[234]|resource limit/i.test(error.message)) throw error
+    reply=await queryRepository(repository,repositoryQuery(fields,true),gh)
+  }
+  // A deleted tracked issue can have a NOT_FOUND error. Its alias is independent
+  // of the issue and PR feeds that were successfully returned in the same read.
+  const forecastErrors=new Set<string>()
+  const errors=Array.isArray(reply.errors) ? reply.errors.filter((e:{path?:unknown[]})=>{
+    const field=e?.path?.[1]
+    if (e?.path?.[0]!=='repository' || typeof field!=='string' || !/^forecast(?:Issue|Head|Pull)\d+$/.test(field)) return true
+    forecastErrors.add(field)
+    return false
+  }) : undefined
+  const names=new Set([...(tracking?.branchNames ?? []),...(tracking?.branches ?? []).map(b=>b.branch),
+    ...(tracking?.records ?? []).filter(r=>!r.closedAt).map(r=>r.branch)])
+  let inventory:OpenInventory|undefined
+  if (!tracking || reply.data.repository.id===tracking.repositoryId && reply.data.viewer?.id===tracking.viewerId) {
+    inventory=await readOpenInventory(reply,names,openFragments,(doc,after)=>queryRepository(repository,doc,gh,after))
+    const cache=tracking?.archive ? tracking.archive.milestones ??= new Map() : new Map()
+    await enrichMilestones(reply,doc=>queryRepository(repository,doc,gh),cache,inventory?.details)
+  }
+  let activity=projectActivity(repository,{...reply,errors},undefined,[],undefined,inventory,names)
+  if (!tracking) {
+    for (const pr of activity.pulls) delete pr.repositoryMedian
+    return activity
+  }
+  const repo=reply.data.repository
+  if (repo.id!==tracking.repositoryId || reply.data.viewer?.id!==tracking.viewerId) throw new Error('Forecast repository or account changed.')
+  const page=repo.goalHistory?.pageInfo, archive=tracking.archive
+  const archiveKey=JSON.stringify([activity.base,page?.endCursor])
+  const atCheckpoint=activity.pulls.some(pr=>(pr.goalEligible || pr.goalForecastRange?.cohort==='ci-review' ||
+    pr.goalForecastRange?.cohort==='checkpoint') && pr.createdAt && checkpointAge(activity.observedAt-pr.createdAt))
+  const needsHistory=atCheckpoint || activity.pulls.some(pr=>pr.goalForecastReason==='history' || pr.goalForecastReason==='uncertain')
+  if (archive && needsHistory && page?.hasNextPage && cursor(page.endCursor)) {
+    if (archive.cursor!==archiveKey || atCheckpoint && !archive.checkpoint || !archive.at || activity.observedAt-archive.at>=15*60_000) {
+      const document=`query OlderGoalHistory($owner:String!,$name:String!,$after:String!) {
+        viewer { id } repository(owner:$owner,name:$name) { id nameWithOwner
+          goalHistory:pullRequests(first:100,after:$after,states:[MERGED],orderBy:{field:UPDATED_AT,direction:DESC}) {
+            pageInfo { hasNextPage endCursor } nodes { number baseRefName mergedAt ${pullGoalFields} ${atCheckpoint ? checkpointFields : ''} }
+          }
+        }
+      }`
+      const checkpoint:CheckpointHistory={rows:[],merges:[]}
+      archive.rows=[]
+      let after=page.endCursor
+      const visited=new Set<string>()
+      for (let i=0;i<(atCheckpoint ? checkpointHistoryPages : 1) && cursor(after) && !visited.has(after);i++) {
+        visited.add(after)
+        try {
+          const extra=await queryRepository(repository,document,gh,after)
+          const history=extra.data.repository.goalHistory
+          if (extra.data.viewer?.id!==tracking.viewerId || extra.data.repository.id!==tracking.repositoryId ||
+              extra.errors?.length || !Array.isArray(history?.nodes)) break
+          const rows=history.nodes.slice(0,100)
+          const goals=rows.flatMap((raw:unknown)=>completedGoal(raw,repository,activity.base,activity.observedAt) ?? [])
+          if (i===0) archive.rows=goals
+          checkpoint.rows.push(...goals)
+          checkpoint.merges.push(...rows.flatMap((raw:unknown)=>mergeTime(raw,repository,activity.base,activity.observedAt) ?? []))
+          after=history.pageInfo?.hasNextPage ? history.pageInfo.endCursor : undefined
+        } catch { break }
+      }
+      archive.checkpoint=atCheckpoint ? checkpoint : undefined
+      archive.cursor=archiveKey
+      archive.at=activity.observedAt
+    }
+    if (archive.rows?.length || archive.checkpoint?.rows.length) activity=projectActivity(repository,{...reply,errors},undefined,archive.rows,archive.checkpoint,inventory,names)
+  }
+  const observations=new Map()
+  for (const {issue} of [...tracking.branches,...tracking.records]) {
+    const row=repo['forecastIssue'+issue]
+    if (row?.number===issue && !forecastErrors.has('forecastIssue'+issue)) observations.set(issue,row)
+  }
+  const heads=new Set(tracking.branches.filter((_,i)=>!forecastErrors.has('forecastHead'+i) && repo['forecastHead'+i]?.totalCount===0).map(r=>r.branch))
+  const samples=prePrIssueHistory(repo.goalHistory?.nodes,repository,activity.base,activity.observedAt)
+  const result=scorePrePr(tracking,observations,heads,samples,activity.observedAt,activity.base)
+  if (JSON.stringify(result.records)!==JSON.stringify(tracking.records)) {
+    try { await tracking.save(result.records) }
+    catch { return {...activity,prePrTrackingUnavailable:true} }
+  }
+  for (const pr of activity.pulls) {
+    if (!pr.goalSteps || !pr.createdAt || !tracking.journal) continue
+    const key=gateState(pr.goalSteps)
+    const last=tracking.journal.records.find(r=>r.pull===pr.number && r.issue===pr.branchIssue && r.at<=activity.observedAt)
+    if (key && last?.gateState===key && last.head===pr.head && last.remaining!==undefined && pr.goalSteps.remaining!==undefined)
+      pr.goalSteps.remaining=last.remaining
+    if (pr.goalForecastRange?.cohort==='ci-review' || pr.goalForecastRange?.cohort==='checkpoint' || pr.goalForecastReason==='stale') continue
+    const learned=observedStepForecast(tracking.journal.records,pr.goalSteps,pr.number,pr.createdAt,activity.observedAt)
+    if (learned) {
+      delete pr.goalForecast
+      delete pr.goalForecastReason
+      pr.goalForecastRange=learned
+    }
+  }
+  for (const pr of activity.pulls) {
+    if (!pr.goalEligible || !pr.branchIssue || !pr.headRefName || pr.goalForecast || pr.goalForecastRange || pr.goalSteps?.ci==='rework' || pr.goalSteps?.review==='rework' ||
+        !['history','uncertain'].includes(pr.goalForecastReason ?? '')) continue
+    const saved=result.records.find(r=>r.issue===pr.branchIssue && r.branch===pr.headRefName && !r.closedAt &&
+      r.startedAt<=(pr.createdAt ?? 0))
+    const prior=saved && lastPrePrEstimate(saved)
+    if (prior && prior.basis!=='initial' && prior.eta>activity.observedAt) result.predictions.push(prior)
+  }
+  if (result.predictions.length) activity.prePrPredictions=result.predictions
+  if (tracking.journal) {
+    for (const pr of activity.pulls) {
+      if (pr.goalForecastRange?.cohort==='checkpoint') pr.checkpointModel=checkpointGeneration
+      const modeled=pr.goalForecast ?? pr.goalForecastRange
+      if (modeled && pr.repositoryMedian && pr.createdAt && preferRepositoryMedian(tracking.journal.records,
+          forecastStage(activity.observedAt-pr.createdAt),activity.observedAt,pr.checkpointModel)) {
+        pr.originalModelEta=modeled.eta
+        pr.usedRepositoryMedian=true
+        delete pr.goalForecast
+        pr.goalForecastRange=pr.repositoryMedian
+      }
+    }
+    const history=(Array.isArray(repo.goalHistory?.nodes) ? repo.goalHistory.nodes : []).flatMap((node:unknown)=>
+      completedGoal(node,repository,activity.base,activity.observedAt) ?? [])
+    for (const n of follow) {
+      const raw=repo['forecastPull'+n]
+      const timeline=!forecastErrors.has('forecastPull'+n) && completedGoal(raw,repository,activity.base,activity.observedAt)
+      if (timeline && timeline.pull===n) history.push(timeline)
+    }
+    const journal=recordForecasts(tracking.journal.records,activity,history)
+    try {
+      if (JSON.stringify(journal.records)!==JSON.stringify(tracking.journal.records)) await tracking.journal.save(journal.records)
+      if (journal.accuracy.observed) activity.checkpointAccuracy=journal.accuracy
+    } catch { activity.prePrTrackingUnavailable=true }
+  }
+  for (const pr of activity.pulls) {
+    delete pr.repositoryMedian
+    delete pr.checkpointModel
+    delete pr.originalModelEta
+    delete pr.usedRepositoryMedian
+  }
+  if (result.records.length) activity.prePrAccuracy=result.accuracy
+  return activity
 }
 
 export async function readRepositoryIssuePage(input:IssuePageRequest, gh:GhRunner=activityQuery):Promise<IssuePageResult> {
@@ -278,7 +442,7 @@ export async function readRepositoryMergedPage(input:IssuePageRequest, gh:GhRunn
   return {repository,pulls,mergedPage}
 }
 
-function projectActivity(repository:string, reply:Awaited<ReturnType<typeof queryRepository>>, window?:'issues'|'merged'):RepositoryActivity {
+function projectActivity(repository:string, reply:Awaited<ReturnType<typeof queryRepository>>, window?:'issues'|'merged',older:GoalTimeline[]=[],checkpoint?:CheckpointHistory,inventory?:OpenInventory,tracked:ReadonlySet<string>=new Set()):RepositoryActivity {
   const repo=reply.data.repository
   const errors:{path?:unknown}[]=Array.isArray(reply.errors) ? reply.errors : []
   const queueError=(error:{path?:unknown})=>Array.isArray(error?.path) &&
@@ -536,7 +700,7 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
   }
   const paths = new Map<number, Set<string>>()
   const incompleteBases = new Set<string>()
-  collect(result.pulls, repo.open, openLimit, 32 * 1024, node => {
+  function openRow(node:Node) {
     const row = pull(node, false)
     if (!row) return
     const files = record(node.files)
@@ -553,13 +717,19 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
     }
     paths.set(row.number, names)
     return row
-  })
+  }
+  const open=record(repo.open)
   const openTotal=exactPullCount('open')
   if (openTotal!==undefined) result.openPullTotal=openTotal
-  const open = record(repo.open)
-  const openPartial = record(open.pageInfo).hasNextPage !== false || !Array.isArray(open.nodes) ||
-    open.nodes.length !== result.pulls.length
-  const rawOpen = Array.isArray(open.nodes) ? open.nodes.slice(0,openLimit).map(record) : []
+  const rawOpen=Array.isArray(open.nodes) ? open.nodes.slice(0,openLimit).map(record) : []
+  const completeIndex=record(open.pageInfo).hasNextPage===false && Array.isArray(open.nodes) &&
+    rawOpen.length===open.nodes.length && (open.totalCount===undefined || openTotal===rawOpen.length) &&
+    new Set(rawOpen.map(p=>p.number)).size===rawOpen.length && rawOpen.every(p=>positive(p.number) &&
+      branch(p.baseRefName) && typeof p.isDraft==='boolean' && typeof p.headRefOid==='string' && /^[a-f0-9]{40}$/.test(p.headRefOid))
+  const candidates=[...(inventory?.details ?? []),...rawOpen]
+  if (tracked.size) candidates.sort((a,b)=>Number(tracked.has(b.headRefName as string))-Number(tracked.has(a.headRefName as string)))
+  collect(result.pulls,{...open,nodes:Array.isArray(open.nodes) ? candidates : undefined},candidates.length,32*1024,openRow)
+  const openPartial=!completeIndex || result.pulls.length!==rawOpen.length
   const completeLinks=rawOpen.every(row=>completePage(row.closingIssuesReferences,detailLimit) &&
     (record(row.closingIssuesReferences).nodes as Node[]).every(link=>positive(record(link).number) && typeof record(record(link).repository).nameWithOwner==='string'))
   const completeIssues=completePage(connection,issueLimit) && connection.totalCount===result.issues.length &&
@@ -571,12 +741,15 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
   // Certify the branch binding here, before the overview truncates its PR window.
   // A fork may use the same branch name. Two PRs can also share one head across different bases.
   const heads = new Map<string,Node[]>()
-  let completeHeads = !responsePartial && !openPartial
-  for (const pr of rawOpen) {
+  const allOpen=inventory?.peers ?? rawOpen
+  const byNumber=new Map(result.pulls.map(pr=>[pr.number,pr]))
+  let completeHeads = !responsePartial && (completeIndex || !!inventory)
+  for (const pr of allOpen) {
+    if (pr.isCrossRepository===true && !record(pr.headRepository).nameWithOwner) continue
     const source = record(pr.headRepository).nameWithOwner
     if (typeof source !== 'string' || !branch(pr.headRefName)) { completeHeads=false; continue }
     if (source.toLowerCase() !== repository) {
-      const fork=result.pulls.find(row=>row.number===pr.number)
+      const fork=byNumber.get(pr.number as number)
       if (fork && /^[\w.-]+\/[\w.-]+$/.test(source)) {fork.headRepository=source.toLowerCase(); fork.headRefName=pr.headRefName}
       continue
     }
@@ -587,7 +760,7 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
   const mergedHistory=record(repo.goalHistory).nodes
   for (const [name,matches] of heads) {
     for (const raw of matches) {
-      const pr=result.pulls.find(p=>p.number===raw.number)
+      const pr=byNumber.get(raw.number as number)
       if (!pr) continue
       pr.headRepository=repository
       pr.headRefName=name
@@ -595,7 +768,7 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
       if (completeHeads && matches.length===1 && completePage(references,detailLimit) && (references.nodes as Node[]).length===0) {
         pr.goalLinkMissing=true
         if (!pr.baseStatus && pr.review!=='CHANGES_REQUESTED' && verifiedGoalChecks.has(raw) && Array.isArray(mergedHistory)) {
-          const estimate=estimatePullMerge(raw,mergedHistory,rawOpen,repository,result.observedAt)
+          const estimate=estimatePullMerge(raw,mergedHistory,allOpen,repository,result.observedAt)
           if (estimate) pr.prMergeForecast=estimate
         }
       }
@@ -615,10 +788,19 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
         ['CLEAN','DRAFT','UNSTABLE'].includes(String(raw.mergeStateStatus)) &&
         ['NONE','APPROVED','COMMENTED'].includes(pr.review) && !pr.baseStatus && verifiedGoalChecks.has(raw)
       if (eligible) pr.goalEligible=true
+      const observed=positive(record(raw.commits).totalCount) || !!raw.milestoneCommits
+      const stageOnly=observed && !eligible && base===pr.base && raw.mergeable==='MERGEABLE' && pr.baseStatus!=='conflict' &&
+        pr.baseStatus!=='behind' && (pr.baseStatus!=='blocked' || pr.review==='REVIEW_REQUIRED' ||
+          pr.review==='CHANGES_REQUESTED' || pr.checks==='PENDING' || pr.checks==='FAILURE')
+      const milestones=observed ? {policy:gatePolicy(repo.milestoneBase),live:true,stageOnly} : undefined
       const goalNodes=record(raw.goalIssue).nodes
-      if (Array.isArray(mergedHistory) && eligible && Array.isArray(goalNodes) &&
+      if (Array.isArray(mergedHistory) && (eligible || stageOnly) && Array.isArray(goalNodes) &&
           goalNodes.length===1 && record(goalNodes[0]).number===pr.branchIssue) {
-        Object.assign(pr,pullGoalModel(repository,pr.base,raw,mergedHistory,result.observedAt,eligible,rawOpen))
+        const first=pullGoalModel(repository,pr.base,raw,mergedHistory,result.observedAt,true,allOpen,[],milestones)
+        const extra=(eligible || first.goalForecastRange) && pr.createdAt && checkpointAge(result.observedAt-pr.createdAt) ? checkpoint : undefined
+        const expand=extra || older.length && (first.goalForecastReason==='history' || first.goalForecastReason==='uncertain')
+        Object.assign(pr,expand ? pullGoalModel(repository,pr.base,raw,mergedHistory,result.observedAt,true,allOpen,
+          extra?.rows ?? older,milestones,extra?.merges) : first)
       }
     }
   }

@@ -51,7 +51,7 @@ function samePayload(previous:unknown, next:unknown):boolean {
 }
 function eligibleRepository(p:Project | undefined) { return !!p && p.local && !p.hidden && p.kind==='git' }
 function hasGoalEvidence(activity:RepositoryActivity) {
-  return !!activity.closedIssues?.length || activity.issues.some(issue=>issue.subIssues || issue.goalEta) ||
+  return !!activity.prePrPredictions?.length || !!activity.closedIssues?.length || activity.issues.some(issue=>issue.subIssues || issue.goalEta) ||
     !!activity.branchEvidence?.issues.length || !!activity.branchEvidence?.pulls.length ||
     activity.pulls.some(p=>!p.merged && (p.branchIssue || p.headRefName))
 }
@@ -224,6 +224,8 @@ function freshnessChanged(from:number, now:number) {
     const minuteChanged=(finish:number|undefined)=>finish!==undefined && finish>from &&
       Math.ceil((finish-from)/60_000)!==Math.ceil((finish-now)/60_000)
     const repository=activity.repository.toLowerCase()
+    for (const prediction of activity.prePrPredictions ?? [])
+      if (expiry || Math.round((prediction.eta-from)/60_000)!==Math.round((prediction.eta-now)/60_000)) changed.add(prediction.issue)
     if (expiry) for (const issue of activity.closedIssues ?? []) changed.add(issue.number)
     for (const issue of [...activity.issues,...(activity.branchEvidence?.issues ?? [])]) {
       if (expiry && (issue.subIssues || issue.goalEta) || issue.subIssues?.eta && crossed(issue.subIssues.eta) ||

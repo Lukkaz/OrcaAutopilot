@@ -621,6 +621,23 @@ test('All uses the canonical origin activity window for a session on a second ch
   try { assert.equal(v.find({type:'Progress'})?.props.value,25) } finally { await v.unmount() }
 })
 
+test('both branch views render earned CI and review progress independently of the ETA',async()=>{
+  const now=Date.now()
+  const pr={number:50,head:'a'.repeat(40),headRefName:'delivery',headRepository:'studio/atlas',branchIssue:9,base:'main',
+    draft:false,merged:false,review:'REVIEW_REQUIRED',checks:'SUCCESS',issues:[9],
+    goalSteps:{ci:'passed' as const,review:'waiting' as const,requiredCI:true,requiredReview:true,basis:'steps' as const,
+      passedChecks:2,totalChecks:2,remaining:50}}
+  const p=project('atlas',[],[],{repositoryActivity:{...activity([]),observedAt:now,branchEvidence:{issues:[],pulls:[pr]}}})
+  const run=session('atlas','w',{branch:'delivery'})
+  for (const view of [await compact([p],[run]),await selectedBranches([p],[run])]) {
+    try {
+      assert.equal(view.find({type:'Progress',label:/PR milestones/})?.props.value,50)
+      assert.ok(view.find({text:'50% complete'}))
+      assert.ok(view.find({text:/Required CI passed.*Required review pending/}))
+    } finally {await view.unmount()}
+  }
+})
+
 test('both rosters show one whole-issue median until it expires or the agent waits',async()=>{
   const now=Date.now(), minute=60_000
   const pr={number:50,head:'a'.repeat(40),headRefName:'delivery',headRepository:'studio/atlas',branchIssue:9,base:'main',
@@ -636,7 +653,9 @@ test('both rosters show one whole-issue median until it expires or the agent wai
       const labels=['40%',detail,eta]
       const order=v.findAll({}).filter(node=>node.type==='Progress' || node.type==='Text' && labels.includes(node.text))
       assert.deepEqual(order.map(node=>node.type==='Progress' ? 'bar' : node.text),['40%','bar',detail,eta])
-      assert.equal(v.find({type:'Row',text:detail+' '+eta+' If this commit merges'})?.props.justify,'between')
+      assert.ok(v.find({text:'Approved'}))
+      assert.ok(v.find({text:/Prior finishes/}))
+      assert.ok(v.find({text:'If this commit merges'}))
     } finally {await v.unmount()}
   }
   const stale=await selectedBranches([{...p,repositoryActivity:{...p.repositoryActivity!,observedAt:now-13*minute}}],[run])
@@ -718,7 +737,7 @@ test('PR branches precede issue-only work and agents without an assignment or PR
   }
 })
 
-test('both views use draft PRs to identify branch issues and omit PR status from progress rows',async()=>{
+test('both views use draft PRs to identify branch issues and show pending CI separately from timing',async()=>{
   const now=Date.now()
   const prs=[212,206,205].map((number,i)=>({
     number,title:'Feature',url:'',author:'dev',head:'a'.repeat(40),headRefName:'feat/'+i,headRepository:'studio/atlas',
@@ -737,7 +756,7 @@ test('both views use draft PRs to identify branch issues and omit PR status from
         assert.ok(view.find({text:selected ? issue+' · Codex · '+station.title : 'Atlas · Codex · '+issue}))
       }
       assert.equal(view.find({type:'Text',text:/PR #|Draft|CI running/}),null)
-      assert.equal(view.findAll({text:'Completion timing depends on pending checks.'}).length,3)
+      assert.equal(view.findAll({text:'Waiting for CI'}).length,3)
       assert.equal(view.find({type:'Progress'}),null)
     } finally { await view.unmount() }
   }
