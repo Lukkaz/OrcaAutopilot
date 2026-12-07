@@ -1,5 +1,11 @@
 # Implementation status
 
+## Project picker across Orca servers
+
+At `0730409`, Windows with Orca 1.4.287 and Node 26.12.1 returned nine visible native registrations and four paired registrations from one live paired server. Two project names appeared on both machines. A mounted `orca plugin test <fixture>` read the real inventory and selected a local and a paired checkout sharing one Git remote. Each retained its selection through a simulated disconnect and reconnect. Only the local selection requested repository activity. A separate live Atlas fixture showed one entry for a local directory registered twice and distinct folder labels for two different directories.
+
+Two additional mounted tests replayed routing arrangements using replies from that same paired server. The first exposed the four paired registrations through two saved routes and produced four project choices. The second exposed one of those checkouts through the native runtime inventory and the paired reader, alongside separate local and SSH registrations. It produced three choices and retained the selected registration. Tests with controlled inventories cover two servers with the same display name, replacement pairings, partial listings and reuse of a project ID. Ambiguous native registrations are inspect-only. The worker remembers native registration conflicts for its lifetime.
+
 ## Project picker folder labels
 
 At `d0ab418`, the dropdown and project search show one option for registrations of the same folder on the same host and of the same project kind. Separate checkouts with matching project names show the shortest distinguishing folder suffix. A focused workspace keeps its exact registration for repository reads and actions. Entries without enough folder information stay individually selectable.

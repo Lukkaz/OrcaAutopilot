@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.32
+
+- The project picker recognizes two verified connections to the same Orca server and a native workspace route to the same paired checkout. Separate clones keep their server and folder labels, even when two servers have the same display name.
+- A disconnected or replaced registration keeps its selection separate from other checkouts. Ambiguous native IDs produce inspect-only choices. Browsing them leaves the local repository and its controls scoped to the local coordinator.
+- Users with a paired checkout selected in 0.1.31 should select it again after updating. Project search recognizes the display names of verified alternate routes. Server restarts, re-pairing, and a switch between server-local and SSH registrations are covered by regression tests.
+
 ## 0.1.31
 
 - The project picker shows one entry when multiple registrations point to the same folder on the same host. Separate checkouts with the same name get readable folder labels. Searching by a visible registration's alternate name finds the same entry. Slow filesystem lookups have a 250 ms budget per refresh.

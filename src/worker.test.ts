@@ -3,6 +3,85 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { OperatorIntent, OperatorKind, Station, TaskRepository } from './protocol'
 import * as workerModule from './worker'
 import { githubOrigin, register } from './worker'
+import { createSharedProjectReader } from './shared-project-directory'
+
+test('the worker groups proven native runtime and paired checkouts and preserves both route IDs',async()=>{
+  const path='/private/studio/atlas'
+  const runtimeId='abcd1234-0000-4000-8000-000000000000'
+  const repo={displayName:'Atlas',kind:'git',path}
+  const shared=createSharedProjectReader(async args=>({ok:true,_meta:{runtimeId},result:args[0]==='environment' ?
+    {environments:[{id:'north',name:'North',runtimeId}]} : args[0]==='status' ?
+    {target:{kind:'environment',environment:'north'},runtime:{runtimeId,reachable:true}} : {repos:[
+      {...repo,id:'repo'}, {...repo,id:'copy',displayName:'Copy'}, {...repo,id:'different',displayName:'Other',path:'/other/studio/atlas'},
+      {...repo,id:'nested',displayName:'Nested',executionHostId:'ssh:north'}, {...repo,id:'folder',displayName:'Folder',kind:'folder'},
+      {...repo,id:'visible',displayName:'Visible',path:'/private/hidden'}
+    ]}}))
+  const paired=new Map((await shared()).projects.map(p=>[p.name,p.id]))
+  const base={name:'Atlas',kind:'git' as const,path}
+  const native=[
+    {...base,id:'native',hostId:'runtime:north'}, {...base,id:'native-alias',hostId:'runtime:north'},
+    {...base,id:'ssh',hostId:'ssh:north'}, {...base,id:'another',hostId:'runtime:south'},
+    {...base,id:'duplicate',name:'Repeated',hostId:'local',path:'/first/local'}, {...base,id:'duplicate',name:'Repeated',hostId:'runtime:north',path:'/distinct'},
+    {...base,id:paired.get('Atlas')!,hostId:'local'}, {...base,id:'hidden',hidden:true,hostId:'runtime:north',path:'/private/hidden'}
+  ]
+  const host=mockHost({capabilities:['workspace:read','storage:own'],results:{
+    'project.list':{projects:native,truncated:false}, 'workspace.list':{workspaces:[
+      {id:'focused',name:'Atlas',kind:'worktree',hostId:'runtime:north',projectId:'native-alias',path,branch:null},
+      {id:'ambiguous',name:'Atlas',kind:'worktree',hostId:'local',projectId:'duplicate',path,branch:null}
+    ],truncated:false},'agents.list':{agents:[]}
+  }})
+  let missingPrimary=false
+  let runtime:ReturnType<typeof register>
+  const worker=await mountWorker({default(orca){
+    runtime=register(orca,{sharedProjectReader:()=>async fresh=>{
+      const directory=await shared(fresh)
+      if (!missingPrimary) return directory
+      return {projects:[{...directory.projects[0],pickerAliasOf:'absent'}],partial:true}
+    }} as Parameters<typeof register>[1])
+  },deactivate:()=>runtime.close()},{host})
+  try {
+    const view=await worker.request('dashboard.inventory')
+    const groups=new Map(view.projects.map(p=>[p.id,p.pickerAliasOf ?? p.id]))
+    assert.equal(view.directoryPartial,true)
+    assert.equal(groups.has('duplicate'),false)
+    const repeated=view.projects.filter(p=>p.name==='Repeated')
+    assert.equal(repeated.length,2)
+    assert.equal(new Set(repeated.map(p=>p.id)).size,2)
+    assert.ok(repeated.every(p=>p.readOnly && p.working===null && !p.pickerAliasOf))
+    assert.equal(groups.get('native-alias'),'native')
+    assert.equal(groups.get(paired.get('Atlas')!),'native')
+    assert.equal(groups.get(paired.get('Copy')!),'native')
+    assert.equal(groups.get('hidden'),paired.get('Visible'))
+    for (const id of ['ssh','another',...['Other','Nested','Folder'].map(name=>paired.get(name)!)]) assert.equal(groups.get(id),id)
+    assert.equal(await worker.request('dashboard.workspaceProject',{workspaceId:'focused'}),'native-alias')
+    assert.equal(await worker.request('dashboard.workspaceProject',{workspaceId:'ambiguous'}),null)
+    for (const id of ['duplicate',paired.get('Atlas')!,'native',...view.projects.filter(p=>p.readOnly).map(p=>p.id)]) {
+      await assert.rejects(worker.request('dashboard.action',{type:'selectRepository',repositoryId:id}),/Unknown local Git repository/)
+    }
+    assert.ok(!JSON.stringify(view).includes('/private'))
+    const cached=await shared()
+    assert.ok(cached.projects.every(p=>p.pickerAliasOf!=='native'))
+
+    const remoteFirst={...base,id:'reused',hostId:'ssh:first'}
+    const laterLocal={...remoteFirst,hostId:'local'}
+    host.respond('project.list',{projects:[remoteFirst,remoteFirst],truncated:false})
+    host.respond('workspace.list',{workspaces:[],truncated:false})
+    const first=await worker.request('dashboard.inventory')
+    assert.deepEqual(first.projects.filter(p=>!p.sharedServer).map(p=>p.id),['reused'])
+    host.respond('project.list',{projects:[remoteFirst,laterLocal],truncated:false})
+    const conflict=await worker.request('dashboard.inventory')
+    const localId=conflict.projects.find(p=>p.local)!.id
+    assert.notEqual(localId,'reused')
+    host.respond('project.list',{projects:[laterLocal],truncated:false})
+    const survivor=(await worker.request('dashboard.inventory')).projects.find(p=>p.local)!
+    assert.equal(survivor.id,localId)
+    assert.equal(survivor.readOnly,true)
+    await assert.rejects(worker.request('dashboard.action',{type:'selectRepository',repositoryId:'reused'}),/Unknown local Git repository/)
+    missingPrimary=true
+    const partial=await worker.request('dashboard.inventory')
+    assert.equal(partial.projects.find(p=>p.sharedServer)?.pickerAliasOf,undefined)
+  } finally { await worker.deactivate() }
+})
 
 test('accepts GitHub remote forms and rejects ambiguous origins', () => {
   for (const url of ['https://github.com/Example/Repo.git', 'git@github.com:Example/Repo', 'ssh://git@github.com/Example/Repo.git']) {
@@ -302,6 +381,10 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
     assert.equal(active.status, 'Running')
     assert.deepEqual(await worker.request('dashboard.openWorkspace', { repository: active.issueRepository!, taskId: active.tasks[0].id }), { opened: true })
     await assert.rejects(worker.request('dashboard.openWorkspace', { repository: active.issueRepository!, taskId: 'unknown' }))
+    host.respond('workspace.list',{workspaces:['local','runtime:north'].map(hostId=>({
+      id:'ws',kind:'worktree',name:'Task',path:'fake',branch:'branch',hostId,projectId:'p'
+    })),truncated:false})
+    await assert.rejects(worker.request('dashboard.openWorkspace',{repository:active.issueRepository!,taskId:active.tasks[0].id}),/unambiguously/)
     host.respond('workspace.list', { workspaces: [{ id: 'ws', kind: 'worktree', name: 'Task', path: 'fake', branch: 'branch', hostId: 'local', projectId: 'different' }], truncated: false })
     await assert.rejects(worker.request('dashboard.openWorkspace', { repository: active.issueRepository!, taskId: active.tasks[0].id }))
     assert.equal(host.callsOf('workspace.open').length, 1)

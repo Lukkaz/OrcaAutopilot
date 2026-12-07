@@ -115,6 +115,7 @@ export type ProjectInventory = {
     sharedServer?: string
     folderLabel?: string
     pickerAliasOf?: string
+    readOnly?: true
     local: boolean
     hidden: boolean
     workspaces: number | null

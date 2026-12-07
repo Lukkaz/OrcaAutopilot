@@ -7,7 +7,7 @@ import { display } from './worker-observability'
 type Project = ProjectInventory['projects'][number]
 type Registration = {project:Project; path:unknown; host:string|null; onThisMachine?:boolean}
 
-function folder(path:unknown, local:boolean) {
+function folder(path:unknown, local:boolean, shared:boolean) {
   if (typeof path!=='string' || !path || path.includes('\0')) return
   const drive=/^[a-z]:[\\/]/i.test(path)
   const unc=path.startsWith('\\\\') || (local && process.platform==='win32' && path.startsWith('//'))
@@ -25,7 +25,8 @@ function folder(path:unknown, local:boolean) {
   const rootLabel=unc ? volume.slice(volume.lastIndexOf('/')+1) : volume
   // A remote // prefix could be POSIX or UNC. Only exact spellings prove identity.
   const key=ambiguous ? JSON.stringify(['literal',path]) : JSON.stringify([volume,parts])
-  return {key,parts,rootLabel}
+  // For paired rows, a UNC authority/share (including a possible // spelling) is private.
+  return {key,parts:shared && ambiguous ? parts.slice(2) : parts,rootLabel:shared ? '' : rootLabel}
 }
 
 const nameKey=(value:string)=>value.normalize('NFD').replace(/\p{M}/gu,'').toLowerCase()
@@ -129,7 +130,7 @@ function labelFolders(siblings:Row[]) {
     const depth=Math.max(foldedDepths.get(key)!,caseDepths.get(JSON.stringify(parts)) ?? 0)
     let suffix=parts.slice(-depth).join('/')
     if (suffix && volumes.get(key)!.size>1) suffix+=' ('+rootLabel+')'
-    project.folderLabel=display(suffix || rootLabel,120)
+    if (suffix || rootLabel) project.folderLabel=display(suffix || rootLabel,120)
   }
 }
 
@@ -137,11 +138,11 @@ function labelFolders(siblings:Row[]) {
 export async function addPickerFolders(registrations:Registration[], lookup:Lookup=directoryIdentity) {
   const byName=new Map<string,Row[]>()
   const paths=new Map<string,string>()
-  const rows=registrations.map(r=>({...r,folder:folder(r.path,r.onThisMachine===true)}))
+  const rows=registrations.map(r=>({...r,folder:folder(r.path,r.onThisMachine===true,!!r.project.sharedServer)}))
   for (const row of rows) {
     delete row.project.pickerAliasOf
     delete row.project.folderLabel
-    const key=nameKey(row.project.name)
+    const key=JSON.stringify([nameKey(row.project.name),nameKey(row.project.sharedServer ?? '')])
     const siblings=byName.get(key)
     if (siblings) siblings.push(row)
     else byName.set(key,[row])

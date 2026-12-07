@@ -49,7 +49,8 @@ function samePayload(previous:unknown, next:unknown):boolean {
   const keys=Object.keys(left)
   return keys.length===Object.keys(right).length && keys.every(key=>Object.hasOwn(right,key) && samePayload(left[key],right[key]))
 }
-function eligibleRepository(p:Project | undefined) { return !!p && p.local && !p.hidden && p.kind==='git' }
+function eligibleRepository(p:Project | undefined) { return !!p && p.local && !p.hidden && !p.readOnly && !p.sharedServer && p.kind==='git' }
+function inspectionEntry(p:Project|undefined) {return p?.readOnly || p?.sharedServer ? p : undefined}
 function hasGoalEvidence(activity:RepositoryActivity) {
   return !!activity.prePrPredictions?.length || !!activity.closedIssues?.length || activity.issues.some(issue=>issue.subIssues || issue.goalEta) ||
     !!activity.branchEvidence?.issues.length || !!activity.branchEvidence?.pulls.length ||
@@ -122,7 +123,7 @@ const inventoryStore=observations<ProjectInventory>()
 const inventory=inventoryStore.value
 const inventoryError = atom('')
 const inventoryLoading = atom(false)
-const projectSelection = atom<{id:string; shared?:Project} | null>(null)
+const projectSelection = atom<{id:string; inspectOnly?:Project; offlineSiblings?:Set<string>} | null>(null)
 const selectedProject = derived(()=>read(projectSelection)?.id ?? null)
 const focusedProject = atom<string|null>(null)
 const projectMenu = atom<{query:string; page:number} | null>(null)
@@ -169,7 +170,7 @@ function overviewContent(report:Overview) {
 }
 async function refreshOverview(fresh=false) {
   const selected=read(selectedProject)
-  if (read(projectSelection)?.shared) return
+  if (read(projectSelection)?.inspectOnly) return
   if (!panelVisible() || readingOverview && overviewScope===selected && !fresh) return
   const version=++overviewVersion
   overviewScope=selected
@@ -178,7 +179,7 @@ async function refreshOverview(fresh=false) {
   if (initial) set(overviewLoading,true)
   try {
     const result = await plugin.request('dashboard.overview',{...(selected && {projectId:selected}),...(fresh && {refresh:true})})
-    if (version!==overviewVersion || selected!==read(selectedProject)) return
+    if (version!==overviewVersion || selected!==read(selectedProject) || read(projectSelection)?.inspectOnly) return
     loadedOverviewScope=selected
     const previous=read(overview)
     const before=previous?.projects.find(p=>p.projectId===selected)
@@ -278,11 +279,17 @@ function inventoryUpdate(value: ProjectInventory) {
   const previous=read(inventory)
   const before=previous?.projects.find(p=>p.id===selected)
   const after=value.projects.find(p=>p.id===selected)
-  // Retain the shared registration through a missing or partial inventory. A new
-  // observation can update its name or server without changing the selection.
+  // Keep inspect-only registrations scoped through outages. A live observation
+  // can update a name or server without changing the selected ID.
   if (after) {
-    const shared=after.sharedServer ? after : undefined
-    if (!samePayload(read(projectSelection)?.shared,shared)) set(projectSelection,{id:after.id,shared})
+    const inspectOnly=inspectionEntry(after)
+    const selection=read(projectSelection)
+    if (selection?.offlineSiblings || !samePayload(selection?.inspectOnly,inspectOnly)) set(projectSelection,{id:after.id,inspectOnly})
+  } else if (before && inspectionEntry(before) && previous) {
+    // A surviving alias may be promoted when the old primary goes offline.
+    const group=before.pickerAliasOf ?? before.id
+    const siblings=previous.projects.filter(p=>p.id!==before.id && (p.pickerAliasOf ?? p.id)===group)
+    if (siblings.length) set(projectSelection,{id:before.id,inspectOnly:before,offlineSiblings:new Set(siblings.map(p=>p.id))})
   }
   const now=Date.now()
   const stationVisible=(sample:ProjectInventory|null,at:number)=>!!sample?.localStation &&
@@ -331,9 +338,8 @@ function refreshManually() {
   const projectId=read(selectedProject)
   const active=read(manualRefresh)
   if (active?.projectId===projectId) return active.done
-  const shared=read(projectSelection)?.shared
   const reads=[refreshInventory(false,true)]
-  if (!shared) reads.push(refreshOverview(true),refreshRepository(projectId,false,true),request(undefined,undefined,true))
+  if (!read(projectSelection)?.inspectOnly) reads.push(refreshOverview(true),refreshRepository(projectId,false,true),request(undefined,undefined,true))
   const done=Promise.allSettled(reads).then(()=>{
     if (read(manualRefresh)?.done===done) set(manualRefresh,null)
   })
@@ -584,12 +590,19 @@ function repositoryOrigin(data:DashboardSnapshot) {
   return (repositoryOf(data) ?? data.readiness.find(item=>item.label==='GitHub origin' && item.ready)?.detail)?.toLowerCase()
 }
 
+function canStopProject(id:string) {
+  const project=read(inventory)?.projects.find(p=>p.id===id)
+  const inspection=read(projectSelection)?.inspectOnly
+  if (inspection?.readOnly) return eligibleRepository(project) && project?.id!==inspection.id
+  return !inspectionEntry(project) && id!==inspection?.id
+}
+
 async function request(action?: Extract<DashboardAction,{type:'emergencyStop'|'selectRepository'|'task'}>, expectedProject?: string | null,fresh=false) {
   if (!action && !panelVisible()) return
   const isStop = action?.type === 'emergencyStop'
-  if (isStop && action.projectId !== read(snapshot)?.repositoryId) return
+  if (isStop && (!action.projectId || action.projectId!==read(snapshot)?.repositoryId || !canStopProject(action.projectId))) return
   if (action && !isStop && action.type !== 'selectRepository' &&
-      (!expectedProject || expectedProject !== read(selectedProject) || expectedProject !== read(snapshot)?.repositoryId ||
+      (!expectedProject || read(projectSelection)?.inspectOnly || expectedProject !== read(selectedProject) || expectedProject !== read(snapshot)?.repositoryId ||
         newerRepository(read(snapshot),read(overview)))) return
   const pending = isStop ? stopping : busy
   if (read(pending) || (!isStop && read(stopping))) return
@@ -1285,7 +1298,7 @@ function policyRow(icon: string, label: string, value: string, tone: Tone) {
 
 type Project = ProjectInventory['projects'][number]
 function canSelect(p: Project, coordinator: DashboardSnapshot | null) {
-  return p.local && !p.hidden && p.kind === 'git' && !!coordinator && !['Running','Paused','Blocked'].includes(coordinator.status)
+  return eligibleRepository(p) && !!coordinator && !['Running','Paused','Blocked'].includes(coordinator.status)
 }
 // Browsing updates immediately. Switch the local command target only once an
 // idle profile and the visible project are known, coalescing rapid selections.
@@ -1303,7 +1316,7 @@ function displayProject(id:string|null,refresh=true) {
   pendingProfile=null
   set(projectMenu,null)
   const project=read(inventory)?.projects.find(p=>p.id===id)
-  set(projectSelection,id ? {id,shared:project?.sharedServer ? project : undefined} : null)
+  set(projectSelection,id ? {id,inspectOnly:inspectionEntry(project)} : null)
   resetOperatorSelection()
   reconcileOperatorSelection()
   set(expandedTask,null)
@@ -1323,7 +1336,7 @@ async function selectProject(id: string | null) {
   returnVersion++
   if (id===read(selectedProject)) {set(projectMenu,null);return}
   displayProject(id)
-  if (!id) return
+  if (!id || read(projectSelection)?.inspectOnly) return
   const coordinator = read(snapshot)
   if (coordinator?.repositoryId===id && newerRepository(coordinator,read(overview))) {
     await request()
@@ -1553,7 +1566,7 @@ function selectedWork(project:Project|undefined, workflows:{repository?:string;t
 const searchProjectsLabel='Search all projects…'
 const normalizeProjectText=(text:string)=>text.trim().toLocaleLowerCase(env.locale).normalize('NFD').replace(/\p{M}/gu,'')
 
-function projectOptions(projects:Project[],selected:string|null,unavailableShared?:Project) {
+function projectOptions(projects:Project[],selected:string|null,unavailable?:Project) {
   const focused=read(focusedProject)
   const names=new Intl.Collator(env.locale,{sensitivity:'base',numeric:true})
   const groups=new Map<string,Project[]>()
@@ -1563,19 +1576,24 @@ function projectOptions(projects:Project[],selected:string|null,unavailableShare
     if (group) group.push(project)
     else groups.set(key,[project])
   }
-  if (unavailableShared) {
-    const key=unavailableShared.pickerAliasOf ?? unavailableShared.id
-    if (!groups.has(key)) groups.set(key,[unavailableShared])
+  if (unavailable) {
+    const key=unavailable.pickerAliasOf ?? unavailable.id
+    const siblings=read(projectSelection)?.offlineSiblings
+    if (!groups.has(key) && !projects.some(p=>siblings?.has(p.id))) groups.set(key,[unavailable])
   }
   const choices=Array.from(groups,([key,group])=>{
-    const project=group.find(p=>p.id===key && !p.hidden) ?? group.find(p=>!p.hidden) ?? group[0]
-    const active=group.find(p=>p.id===selected) ?? group.find(p=>p.id===focused && !p.hidden) ?? project
+    const primary=group.find(p=>p.id===key && !p.hidden) ?? group.find(p=>!p.hidden) ?? group[0]
+    const active=group.find(p=>p.id===selected) ?? group.find(p=>p.id===focused && !p.hidden) ?? primary
+    // A folder can have native and paired routes. The caption must describe the active route.
+    const project=active.sharedServer===primary.sharedServer ? primary : active
     const name=project.sharedServer ? project.name+' ('+project.sharedServer+')' : project.name
     const location=(project.local ? 'local ' : 'remote ')+(project.kind==='git' ? 'Git' : 'folder')
-    const aliases=group.filter(p=>!p.hidden && p.id!==project.id).map(p=>p.name)
-    return {project,name,location,aliases,value:'project:'+active.id,label:name}
-  }).sort((a,b)=>names.compare(a.name,b.name) || names.compare(a.project.folderLabel ?? '',b.project.folderLabel ?? '') ||
-    a.project.id.localeCompare(b.project.id))
+    const aliases=group.filter(p=>!p.hidden && p.id!==project.id)
+      .flatMap(p=>p.sharedServer ? [p.name,p.sharedServer] : [p.name])
+    const folder=project.folderLabel ?? primary.folderLabel
+    return {id:primary.id,name,folder,location,aliases,value:'project:'+active.id,label:name}
+  }).sort((a,b)=>names.compare(a.name,b.name) || names.compare(a.folder ?? '',b.folder ?? '') ||
+    a.id.localeCompare(b.id))
 
   const reserved=new Set(['All',searchProjectsLabel,...choices.map(c=>c.name)].map(normalizeProjectText))
   const generated=new Map<string,typeof choices>()
@@ -1585,12 +1603,12 @@ function projectOptions(projects:Project[],selected:string|null,unavailableShare
     if (end-start>1 || ['All',searchProjectsLabel].some(label=>names.compare(choices[start].name,label)===0)) {
       const siblings=choices.slice(start,end)
       const folders=new Map<string,number>()
-      for (const {project} of siblings) {
-        const folder=project.folderLabel && normalizeProjectText(project.folderLabel)
+      for (const choice of siblings) {
+        const folder=choice.folder && normalizeProjectText(choice.folder)
         if (folder) folders.set(folder,(folders.get(folder) ?? 0)+1)
       }
       for (const choice of siblings) {
-        const folder=choice.project.folderLabel
+        const folder=choice.folder
         const qualifier=folder && folders.get(normalizeProjectText(folder))===1 ? folder :
           [folder,choice.location].filter(Boolean).join(', ')
         choice.label=choice.name+' ('+qualifier+')'
@@ -1613,10 +1631,10 @@ function projectOptions(projects:Project[],selected:string|null,unavailableShare
   return [{value:'all',label:'All',aliases:[]},...choices.map(({value,label,aliases})=>({value,label,aliases}))]
 }
 
-function projectPicker(projects: Project[], selected: string | null, unavailableShared?:Project) {
+function projectPicker(projects: Project[], selected: string | null, unavailable?:Project) {
   const current = selected ? 'project:'+selected : 'all'
   const menu = read(projectMenu)
-  const options = projectOptions(projects,selected,menu ? undefined : unavailableShared)
+  const options = projectOptions(projects,selected,unavailable)
   const choose = (value:string) => {
     if (value === 'all') return selectProject(null)
     const project = read(inventory)?.projects.find(item=>'project:'+item.id===value)
@@ -1632,16 +1650,18 @@ function projectPicker(projects: Project[], selected: string | null, unavailable
       visible[visible.length-1] = {value:committed.value,label:committed.label}
     if (overflow) visible.splice(1,0,search)
     else visible.push(search)
-    const placeholder=unavailableShared ? unavailableShared.name+' ('+unavailableShared.sharedServer+')' : 'Project unavailable'
+    const placeholder=unavailable?.sharedServer ? unavailable.name+' ('+unavailable.sharedServer+')' :
+      unavailable?.name ?? 'Project unavailable'
     return <Select key={current} label="Orca project" labelHidden value={current} placeholder={placeholder} options={visible}
       onChange={value=>{returnVersion++;return value==='search' ? set(projectMenu,{query:'',page:0}) : choose(value)}}/>
   }
   const query = menu.query
   const matchesFor = (text:string) => {
     const term = normalizeProjectText(text)
-    if (!term) return options
+    const available=unavailable ? options.filter(option=>option.value!==current) : options
+    if (!term) return available
     const words = term.split(/\s+/)
-    return options.flatMap(option=>{
+    return available.flatMap(option=>{
       const name = normalizeProjectText(option.label)
       const terms=[name,...option.aliases.map(normalizeProjectText)]
       if (!words.every(word=>terms.some(text=>text.includes(word)))) return []
@@ -1681,8 +1701,9 @@ export default function Panel() {
   const all = read(inventory)
   const selected = read(selectedProject)
   const project = all?.projects.find(item=>item.id===selected)
-  const sharedProject = read(projectSelection)?.shared
-  const data = project && current?.repositoryId === project.id && project.local && !project.hidden && project.kind === 'git' ? current : null
+  const inspection = read(projectSelection)?.inspectOnly
+  const sharedProject = inspection?.sharedServer ? inspection : undefined
+  const data = project && current?.repositoryId === project.id && eligibleRepository(project) ? current : null
   const stopPending = read(stopping)
   const opened=read(openIntent)
   const intent=opened && matchesIntent(opened) ? opened : null
@@ -1702,14 +1723,16 @@ export default function Panel() {
   const roster=data && rosterProject(data,read(overviewError) ? null : report)
   const team=data && observedTeam(data,shared ?? undefined,at)
   const stopProject=coordinator?.controls.includes('emergencyStop') && coordinator.repositoryId
+  const stopTarget=stopProject ? all?.projects.find(p=>p.id===stopProject) : undefined
+  const sameSharedName=stopTarget && sharedProject && normalizeProjectText(stopTarget.name)===normalizeProjectText(sharedProject.name)
   const stopLabel=stopProject && stopProject!==selected
-    ? 'Emergency stop · '+(all?.projects.find(p=>p.id===stopProject)?.name ?? stopProject) : 'Emergency stop'
+    ? 'Emergency stop · '+(stopTarget?.name ?? stopProject)+(sameSharedName ? ' (local Git)' : '') : 'Emergency stop'
   return <Box key="autopilot" gap="md" padding="md" border radius="lg" background="card">
     <Stack key="dashboard-header" gap="sm">
       <Row justify="between" align="center" gap="xs" wrap>
         <Row gap="sm" align="center">{glyph('assets/autopilot.png',28)}<Stack gap="none"><Heading>Autopilot</Heading><Text muted size="xs">Team dashboard</Text></Stack></Row>
         <Row gap="xs" align="center">
-          {project && !project.sharedServer && <Button variant="ghost" size="sm" icon={tab?undefined:'activity'}
+          {project && !inspection && <Button variant="ghost" size="sm" icon={tab?undefined:'activity'}
             onPress={()=>{
               if (read(openIntent)) { resetOperatorSelection(); reconcileOperatorSelection() }
               set(drawer,tab ? null : 'activity')
@@ -1722,20 +1745,23 @@ export default function Panel() {
           </Box>
         </Row>
       </Row>
-      {stopProject && <Button disabled={stopPending} onPress={()=>request({type:'emergencyStop',projectId:stopProject})}>{stopLabel}</Button>}
+      {stopProject && canStopProject(stopProject) &&
+        <Button disabled={stopPending} onPress={()=>request({type:'emergencyStop',projectId:stopProject})}>{stopLabel}</Button>}
       {failure && <Card title="Request failed"><Text>{failure}</Text></Card>}
-      {projectPicker(all?.projects ?? [],selected,project ? undefined : sharedProject)}
+      {projectPicker(all?.projects ?? [],selected,project ? undefined : inspection)}
       {all?.directoryPartial && <Text size="xs" muted>Some projects could not be listed.</Text>}
       {all && !all.directoryPartial && !all.projects.length && <Text muted>No Orca projects found.</Text>}
     </Stack>
     {read(inventoryError) && <Card title="Inventory unavailable"><Text>{read(inventoryError)}</Text></Card>}
     {selected && !all && read(inventoryLoading) && <Spinner label="Loading project inventory"/>}
-    {selected && !project && !sharedProject && all && <Text muted>The current inventory does not include this project.</Text>}
+    {selected && !project && !inspection && all && <Text muted>The current inventory does not include this project.</Text>}
     {sharedProject ? <Card title={sharedProject.kind==='git' ? 'Shared Git repository' : 'Shared folder'}>
       {project ? <>
         <Text>{sharedProject.name+' is shared by '+sharedProject.sharedServer+'.'}</Text>
         <Text muted>Workspace and agent activity are unavailable in this view.</Text>
       </> : <Text muted>{sharedProject.name+' is unavailable on '+sharedProject.sharedServer+'.'}</Text>}
+    </Card> : inspection ? <Card title={inspection.name}>
+      <Text muted>{project ? 'Multiple checkouts share this registration ID.' : 'This checkout is unavailable.'}</Text>
     </Card> : !data && (!tab || !project) && aggregateDashboard(all,current,selected,project)}
     {data && !tab && <Stack key={project!.id} gap="md">
       {metricStrip(tasks,work,measured || !data.onboarded,true,project!.id,all,roster ?? undefined,queueTasksComplete(data,shared,at))}
@@ -1750,7 +1776,7 @@ export default function Panel() {
         {policyRow('assets/merge.png','Quality-gated merging',queue && !stale ? 'Automatic' : data.mode === 'automatic' ? 'Unavailable' : modeLabels[data.mode],queue && !stale ? 'success' : 'neutral')}
       </Stack>
     </Stack>}
-    {project && !project.sharedServer && tab==='activity' && projectActivity(work.sources[0]?.activity.repository ?? (data ? repositoryOrigin(data) : undefined),
+    {project && !inspection && tab==='activity' && projectActivity(work.sources[0]?.activity.repository ?? (data ? repositoryOrigin(data) : undefined),
       work.sources[0]?.activity,data,{loading:work.loading,unavailable:work.unavailable})}
     {data && intent && tab==='presence' && presenceSettings(data,intent)}
     {data?.issueRepository && intent && tab==='readiness' && studioReadiness(intent,pending)}

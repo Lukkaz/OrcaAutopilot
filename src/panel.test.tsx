@@ -1168,6 +1168,201 @@ test('shared server projects can be selected and searched by server without chan
   await view.unmount()
 })
 
+test('disconnected same-named servers keep live search labels and emergency stop targets unambiguous',async()=>{
+  const native={...local,name:'Atlas'}
+  const north={...native,id:'paired:north:atlas',local:false,sharedServer:'Studio',folderLabel:'north/atlas'}
+  const south={...north,id:'paired:south:atlas',folderLabel:'south/atlas'}
+  const running:DashboardSnapshot={...fresh,status:'Running',controls:['emergencyStop']}
+  const actions:DashboardAction[]=[], repositoryReads:string[]=[]
+  let directory:ProjectInventory={projects:[native,north,south],partial:false}
+  const host=mockHost({requests:{
+    'dashboard.inventory':()=>directory,'dashboard.get':()=>running,'dashboard.workspaceProject':()=>null,
+    'dashboard.overview':()=>({projects:[],partial:false,observedAt:1}),
+    'dashboard.repositoryActivity':input=>{repositoryReads.push(input.projectId);return ordinary()},
+    'dashboard.action':action=>{actions.push(action);return running}
+  }})
+  const view=await mount(panel,{host})
+  const options=()=>view.find(projectSelect)!.props.options as {value:string;label:string}[]
+  try {
+    await chooseProject(view,'Atlas (Studio) (north/atlas)')
+    directory={projects:[south,native],partial:true,directoryPartial:true}
+    await view.press({label:'Refresh'})
+    assert.equal(view.valueOf(projectSelect),'project:'+north.id)
+    assert.ok(view.find({text:'Atlas is unavailable on Studio.'}))
+    const live=options().find(o=>o.value==='project:'+south.id)!.label
+    await view.select(projectSelect,'search')
+    await view.type(projectField,live)
+    assert.ok(view.find(projectOption(live)),'the live option shown in the dropdown can be found by that exact label')
+    await view.submit(projectField)
+    assert.equal(view.valueOf(projectSelect),'project:'+south.id)
+    directory={projects:[native,{...south,sharedServer:'Workshop'},north],partial:false}
+    await view.press({label:'Refresh'})
+    assert.equal(view.valueOf(projectSelect),'project:'+south.id)
+    assert.ok(view.find({text:'Atlas is shared by Workshop.'}))
+    await view.press({text:'Emergency stop · Atlas (local Git)'})
+    assert.deepEqual(actions,[{type:'emergencyStop',projectId:native.id}])
+    assert.deepEqual(repositoryReads,[])
+    await view.select(projectSelect,'all')
+    assert.equal(view.find({text:'Atlas is shared by Workshop.'}),null)
+  } finally {await view.unmount()}
+  const reloaded=await mount(panel,{host})
+  try {
+    assert.equal(reloaded.valueOf(projectSelect),'all')
+    await chooseProject(reloaded,'Atlas (Studio)')
+    assert.equal(reloaded.valueOf(projectSelect),'project:'+north.id)
+    assert.deepEqual(repositoryReads,[])
+  } finally {await reloaded.unmount()}
+})
+
+test('a shared selection stays on its server when a refresh groups it with a native registration',async()=>{
+  const native={...local,name:'Atlas'}
+  const paired={...native,id:'paired:studio:atlas',local:false,sharedServer:'Studio'}
+  let directory:ProjectInventory={projects:[native,paired],partial:false}
+  const registrations:string[]=[],actions:DashboardAction[]=[]
+  const view=await mount(panel,{host:mockHost({requests:{
+    'dashboard.inventory':()=>directory,'dashboard.get':()=>({...fresh,repositoryId:null}),
+    'dashboard.workspaceProject':()=>null,'dashboard.overview':()=>({projects:[],partial:false,observedAt:1}),
+    'dashboard.repositoryActivity':input=>{registrations.push(input.projectId);return ordinary()},
+    'dashboard.action':action=>{actions.push(action);return {...fresh,revision:2}}
+  }})})
+  try {
+    await chooseProject(view,'Atlas (Studio)')
+    directory={projects:[native,{...paired,pickerAliasOf:native.id}],partial:false}
+    await view.press({label:'Refresh'})
+    const options=view.find(projectSelect)!.props.options as {value:string;label:string}[]
+    assert.deepEqual(options.filter(o=>o.value.startsWith('project:')),[{value:'project:'+paired.id,label:'Atlas (Studio)'}])
+    await view.select(projectSelect,'search')
+    await view.type(projectField,'studio')
+    assert.ok(view.find(projectOption('Atlas (Studio)'))?.props.current)
+    await view.submit(projectField)
+    assert.equal(view.valueOf(projectSelect),'project:'+paired.id)
+    assert.deepEqual(registrations,[])
+    assert.deepEqual(actions,[])
+    await view.select(projectSelect,'all')
+    await chooseProject(view,'Atlas')
+    assert.equal(view.valueOf(projectSelect),'project:'+native.id)
+    assert.deepEqual(registrations,[native.id])
+    assert.deepEqual(actions,[{type:'selectRepository',repositoryId:native.id}])
+  } finally {await view.unmount()}
+})
+
+test('an offline route reopens only for its exact ID while a delayed refresh returns a namesake',async()=>{
+  const selected={...local,id:'route-a',name:'Atlas',local:false,sharedServer:'Studio',folderLabel:'atlas'}
+  const namesake={...selected,id:'route-b'}
+  let directory:ProjectInventory={projects:[namesake,selected],partial:false}
+  let pending:Promise<ProjectInventory>|undefined,started!:()=>void,finish!:(inventory:ProjectInventory)=>void
+  const entered=new Promise<void>(resolve=>{started=resolve})
+  const reads:string[]=[],actions:DashboardAction[]=[]
+  const view=await mount(panel,{host:mockHost({requests:{
+    'dashboard.inventory':()=>{if (pending) {started();return pending}return directory},
+    'dashboard.get':()=>fresh,'dashboard.workspaceProject':()=>null,
+    'dashboard.overview':()=>({projects:[],partial:false,observedAt:1}),
+    'dashboard.repositoryActivity':input=>{reads.push(input.projectId);return ordinary()},
+    'dashboard.action':action=>{actions.push(action);return fresh}
+  }})})
+  try {
+    const options=()=>view.find(projectSelect)!.props.options as {value:string;label:string}[]
+    const routes=options().filter(o=>o.value.startsWith('project:'))
+    assert.equal(routes.length,2)
+    assert.notEqual(routes[0].label,routes[1].label)
+    await view.select(projectSelect,'project:'+selected.id)
+    directory={projects:[namesake],partial:true,directoryPartial:true}
+    await view.post('dashboard.inventoryChanged',directory)
+    assert.ok(view.find({text:'Atlas is unavailable on Studio.'}))
+    pending=new Promise(resolve=>{finish=resolve})
+    const refresh=view.press({label:'Refresh'})
+    await entered
+    const updated=view.post('dashboard.inventoryChanged',{projects:[namesake,{...selected,sharedServer:'Studio West'}],partial:false})
+    finish(directory)
+    await Promise.all([refresh,updated])
+    assert.equal(view.valueOf(projectSelect),'project:'+selected.id)
+    assert.ok(view.find({text:'Atlas is shared by Studio West.'}))
+    await chooseProject(view,'All')
+    for (const project of [namesake,selected]) await view.post('dashboard.inventoryChanged',{projects:[project],partial:false})
+    assert.equal(view.valueOf(projectSelect),'all')
+    assert.deepEqual(actions,[])
+    assert.deepEqual(reads,[])
+  } finally {finish?.(directory);await view.unmount()}
+})
+
+test('both names of a proven paired checkout find its selected route after the servers are regrouped',async()=>{
+  const east={...local,id:'paired:channel-a:tree',name:'Atlas',local:false,sharedServer:'East studio',folderLabel:'shipping'}
+  const mirror={...east,id:'paired:channel-b:tree',sharedServer:'Backup studio'}
+  const other={...east,id:'paired:channel-c:tree',folderLabel:'planning'}
+  let directory:ProjectInventory={projects:[east,mirror,other],partial:false}
+  const view=await mount(panel,{host:mockHost({requests:{
+    'dashboard.inventory':()=>directory,'dashboard.get':()=>fresh,
+    'dashboard.workspaceProject':()=>null,'dashboard.overview':()=>({projects:[],partial:false,observedAt:1})
+  }})})
+  try {
+    await chooseProject(view,'Atlas (Backup studio)')
+    directory={projects:[other,{...mirror,pickerAliasOf:east.id},east],partial:false}
+    await view.press({label:'Refresh'})
+    const options=view.find(projectSelect)!.props.options as {label:string;value:string}[]
+    assert.equal(options.filter(o=>o.value.startsWith('project:')).length,2)
+    await view.select(projectSelect,'search')
+    await view.type(projectField,'east studio')
+    const current=projectOption('Atlas (Backup studio)')
+    assert.ok(view.find(current)?.props.current)
+    await view.press(current)
+    assert.equal(view.valueOf(projectSelect),'project:'+mirror.id)
+    assert.ok(view.find({text:'Atlas is shared by Backup studio.'}))
+    await view.select(projectSelect,'all')
+    await chooseProject(view,'Atlas (East studio) (shipping)')
+    directory={projects:[],partial:true,directoryPartial:true}
+    await view.post('dashboard.inventoryChanged',directory)
+    directory={projects:[mirror,other],partial:true,directoryPartial:true}
+    await view.post('dashboard.inventoryChanged',directory)
+    assert.equal(view.valueOf(projectSelect),'project:'+east.id)
+    assert.ok(view.find({text:'Atlas is unavailable on East studio.'}))
+    const live=view.find(projectSelect)!.props.options as {value:string;label:string}[]
+    assert.deepEqual(live.filter(o=>o.value.startsWith('project:')).map(o=>o.value).sort(),
+      ['project:'+mirror.id,'project:'+other.id].sort())
+    await chooseProject(view,'Atlas (Backup studio)')
+    assert.equal(view.valueOf(projectSelect),'project:'+mirror.id)
+  } finally {await view.unmount()}
+})
+
+test('a native checkout with an ambiguous registration stays inspect-only through refresh and replacement',async()=>{
+  const inspect={...local,id:'display-a',name:'Atlas',readOnly:true as const}
+  const replacement={...local,id:'display-b',name:'Atlas'}
+  let directory:ProjectInventory={projects:[inspect],partial:false}
+  let data:DashboardSnapshot={...fresh,repositoryId:'other'}
+  const reads:string[]=[],actions:DashboardAction[]=[]
+  const view=await mount(panel,{host:mockHost({requests:{
+    'dashboard.inventory':()=>directory,'dashboard.get':()=>{reads.push('dashboard');return data},
+    'dashboard.workspaceProject':()=>null,
+    'dashboard.overview':input=>{reads.push(input?.projectId ?? 'all');return {projects:[],partial:false,observedAt:1}},
+    'dashboard.repositoryActivity':input=>{reads.push(input.projectId);return ordinary()},
+    'operator.selection':value=>{if (value.repository) reads.push(value.repository.projectId);return null},
+    'dashboard.action':action=>{actions.push(action);return data}
+  }})})
+  try {
+    reads.length=0
+    await chooseProject(view,'Atlas')
+    assert.deepEqual(actions,[])
+    assert.equal(reads.length,0)
+    data={...fresh,revision:2,repositoryId:inspect.id,status:'Running',controls:['emergencyStop']}
+    await view.post('dashboard.changed',data)
+    await view.press({label:'Refresh'})
+    assert.equal(reads.length,0)
+    assert.ok(view.find({text:'Multiple checkouts share this registration ID.'}))
+    assert.equal(view.find(activityButton),null)
+    assert.equal(view.find({text:'Emergency stop'}),null)
+    assert.equal(view.find(workFilter),null)
+    data={...data,revision:3,repositoryId:'ambiguous-raw-id'}
+    await view.post('dashboard.changed',data)
+    assert.equal(view.find({type:'Button',text:/Emergency stop/}),null)
+    directory={projects:[replacement],partial:false}
+    await view.post('dashboard.inventoryChanged',directory)
+    assert.equal(view.valueOf(projectSelect),'project:'+inspect.id)
+    await view.press({label:'Refresh'})
+    assert.equal(reads.length,0)
+    await view.select(projectSelect,'project:'+replacement.id)
+    assert.ok(reads.includes(replacement.id))
+  } finally {await view.unmount()}
+})
+
 test('an unavailable paired selection keeps its server identity and refreshes only inventory until recovery', async () => {
   let remote={...local,id:'paired:north:orchard',name:'Orchard',local:false,sharedServer:'Studio'}
   const directory=(online:boolean)=>({projects:online ? [local,remote] : [local],partial:!online,directoryPartial:!online})
