@@ -1235,7 +1235,7 @@ test('the first interaction is a native dropdown; browsing and optional search p
   }
   const browse = () => view.find(projectSelect)?.props.options as {value:string;label:string}[]
   const search = () => view.select(projectSelect,'search')
-  const expected = ['All','all (local, git, reserved)','alpha (local, git, a)','Alpha (remote, git, z)','Example','project 2','Project 10']
+  const expected = ['All','all (local Git)','alpha (local Git)','Alpha (remote Git)','Example','project 2','Project 10']
   assert.equal(view.find(projectField),null)
   assert.equal(view.valueOf(projectSelect),'all')
   assert.deepEqual(browse().map(item=>item.label),[...expected,'Search all projects…'])
@@ -1263,7 +1263,7 @@ test('the first interaction is a native dropdown; browsing and optional search p
 
   await search()
   await type('ALPHA')
-  await view.press(projectOption('Alpha (remote, git, z)'))
+  await view.press(projectOption('Alpha (remote Git)'))
   assert.equal(view.valueOf(projectSelect),'project:z')
   await search()
   await type('absent')
@@ -1274,7 +1274,7 @@ test('the first interaction is a native dropdown; browsing and optional search p
   assert.equal(view.valueOf(projectSelect),'project:z')
   await search()
   assert.equal(view.valueOf(projectField),'')
-  assert.equal(view.find(projectOption('Alpha (remote, git, z)'))?.props.current,true)
+  assert.equal(view.find(projectOption('Alpha (remote Git)'))?.props.current,true)
 
   await type('all')
   await view.press(projectOption('All'))
@@ -1299,6 +1299,38 @@ test('the first interaction is a native dropdown; browsing and optional search p
   assert.deepEqual(view.errors,[])
   assert.deepEqual(view.warnings,[])
   await view.unmount()
+})
+
+test('Atlas aliases share one picker option and preserve workspace focus in the dropdown and search',async()=>{
+  const original={...local,id:'original-uuid',name:'Atlas',folderLabel:'work/atlas'}
+  const alias={...local,id:'alias-uuid',name:'atlas',pickerAliasOf:original.id}
+  const clone={...local,id:'clone-uuid',name:'Atlas',folderLabel:'archive/atlas'}
+  let projects=[original,alias]
+  const reads:string[]=[]
+  const view=await mount(panel,{host:mockHost({requests:{
+    'dashboard.inventory':()=>({projects,partial:false}),'dashboard.get':()=>({...fresh,status:'Running'}),
+    'dashboard.workspaceProject':()=>alias.id,'dashboard.overview':()=>({projects:[],observedAt:1,partial:false}),
+    'dashboard.repositoryActivity':({projectId})=>{reads.push(projectId);return ordinary()}
+  }})})
+  try {
+    const options=()=>view.find(projectSelect)?.props.options as {label:string;value:string}[]
+    assert.deepEqual(options().map(o=>o.label),['All','Atlas','Search all projects…'])
+    assert.equal(view.valueOf(projectSelect),'project:'+alias.id)
+    assert.ok(reads.includes(alias.id))
+    projects=[clone,alias,original]
+    await view.post('dashboard.inventoryChanged',{projects,partial:false})
+    assert.deepEqual(options().map(o=>o.label),['All','Atlas (archive/atlas)','Atlas (work/atlas)','Search all projects…'])
+    assert.equal(view.valueOf(projectSelect),'project:'+alias.id)
+    await view.select(projectSelect,'search')
+    await view.type(projectField,'archive',{replace:true})
+    const matches=view.find({type:'List',label:'Matching projects'})!
+    assert.deepEqual(view.findAll({type:'ListItem'}).filter(item=>item.path.startsWith(matches.path+'/')).map(item=>item.label),
+      ['Atlas (archive/atlas)'])
+    await view.submit(projectField)
+    assert.equal(view.valueOf(projectSelect),'project:'+clone.id)
+    assert.equal(reads.at(-1),clone.id)
+    assert.deepEqual(view.errors,[])
+  } finally {await view.unmount()}
 })
 
 test('a full 500-project directory stays searchable and keeps the chosen out-of-range project visible', async () => {

@@ -1,3 +1,4 @@
+import { addPickerFolders } from './project-folders'
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -62,6 +63,7 @@ async function readDirectory(query: Query, now: () => number): Promise<Directory
         const repos = list(await query(['repo', 'list', '--environment', serverId], timeout), 'repos')
         partial ||= repos.partial
         const rows: Directory['projects'] = []
+        const folders:Parameters<typeof addPickerFolders>[0]=[]
         const seen = new Set<string>()
         for (const repo of repos.rows) {
           if (record(repo) && (repo.hiddenAt != null || repo.hidden === true)) continue
@@ -73,10 +75,14 @@ async function readDirectory(query: Query, now: () => number): Promise<Directory
           }
           if (seen.has(repo.id)) continue
           seen.add(repo.id)
-          rows.push({id: 'paired:' + serverId + ':' + repo.id, name: projectName, sharedServer,
-            kind: repo.kind === 'folder' ? 'folder' : 'git', local: false, hidden: false,
-            workspaces: null, working: null, waiting: null, partial: true})
+          const project:Directory['projects'][number]={id:'paired:'+serverId+':'+repo.id,name:projectName,sharedServer,
+            kind:repo.kind==='folder' ? 'folder' : 'git',local:false,hidden:false,
+            workspaces:null,working:null,waiting:null,partial:true}
+          rows.push(project)
+          const host=repo.executionHostId ?? (typeof repo.connectionId==='string' && repo.connectionId ? 'ssh:'+encodeURIComponent(repo.connectionId) : 'local')
+          folders.push({project,path:repo.path,host:typeof host==='string' ? host : null})
         }
+        await addPickerFolders(folders)
         listings.set(serverId, rows)
       } catch { partial = true }
     }

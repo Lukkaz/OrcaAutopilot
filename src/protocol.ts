@@ -113,6 +113,8 @@ export type ProjectInventory = {
     name: string
     kind: 'git' | 'folder'
     sharedServer?: string
+    folderLabel?: string
+    pickerAliasOf?: string
     local: boolean
     hidden: boolean
     workspaces: number | null

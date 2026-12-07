@@ -1,3 +1,4 @@
+import { addPickerFolders } from './project-folders'
 import { Buffer } from 'node:buffer'
 import { createHash } from 'node:crypto'
 import { display, displayBranch } from './worker-observability'
@@ -84,6 +85,7 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
     workspaces: incomplete ? null : 0, working: incomplete ? null : 0, waiting: incomplete ? null : 0,
     partial: incomplete
   }))
+  await addPickerFolders(directory.projects.map(({path,hostId},i)=>({project:projects[i],path,host:hostId,onThisMachine:hostId==='local'})))
   const byId = new Map(projects.map(project => [project.id, project]))
   const directoryPartial = directory.truncated || !!listing?.workspaces.some(
     workspace => !!workspace.projectId && !byId.has(workspace.projectId)

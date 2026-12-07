@@ -1537,23 +1537,58 @@ function selectedWork(project:Project|undefined, workflows:{repository?:string;t
   return collectRepositoryWork(activity?[{activity,tasks:workflow?.tasks ?? []}]:[],result.failure && 'Repository work unavailable · '+result.failure,result.loading)
 }
 
-function projectOptions(projects: Project[]) {
-  const names = new Intl.Collator(env.locale, { sensitivity:'base', numeric:true })
-  const ordered = projects.map(p=>({p,name:p.sharedServer ? p.name+' ('+p.sharedServer+')' : p.name}))
-    .sort((a,b) => names.compare(a.name,b.name) || (a.p.id < b.p.id ? -1 : a.p.id > b.p.id ? 1 : 0))
-  return [{value:'all',label:'All'}, ...ordered.map(({p,name},i) => {
-    const ambiguous = names.compare(name,'All') === 0 ||
-      (i > 0 && names.compare(name,ordered[i-1].name) === 0) ||
-      (i+1 < ordered.length && names.compare(name,ordered[i+1].name) === 0)
-    const label = ambiguous ? name+' ('+(p.local?'local':'remote')+', '+p.kind+', '+p.id+')' : name
-    return {value:'project:'+p.id,label}
-  })]
+function projectOptions(projects:Project[],selected:string|null) {
+  const names=new Intl.Collator(env.locale,{sensitivity:'base',numeric:true})
+  const groups=new Map<string,Project[]>()
+  for (const project of projects) {
+    const key=project.pickerAliasOf ?? project.id
+    const group=groups.get(key)
+    if (group) group.push(project)
+    else groups.set(key,[project])
+  }
+  const choices=Array.from(groups,([key,group])=>{
+    const project=group.find(p=>p.id===key) ?? group[0]
+    const active=group.find(p=>p.id===selected) ?? project
+    const name=project.sharedServer ? project.name+' ('+project.sharedServer+')' : project.name
+    const location=(project.local ? 'local ' : 'remote ')+(project.kind==='git' ? 'Git' : 'folder')
+    return {project,name,location,value:'project:'+active.id,label:name}
+  }).sort((a,b)=>names.compare(a.name,b.name) || names.compare(a.project.folderLabel ?? '',b.project.folderLabel ?? '') ||
+    a.project.id.localeCompare(b.project.id))
+
+  for (let start=0;start<choices.length;) {
+    let end=start+1
+    while (end<choices.length && names.compare(choices[start].name,choices[end].name)===0) end++
+    if (end-start>1 || names.compare(choices[start].name,'All')===0) {
+      const siblings=choices.slice(start,end)
+      const folders=new Map<string,number>()
+      for (const {project} of siblings) {
+        const folder=project.folderLabel?.toLocaleLowerCase(env.locale)
+        if (folder) folders.set(folder,(folders.get(folder) ?? 0)+1)
+      }
+      const labels=new Map<string,typeof siblings>()
+      for (const choice of siblings) {
+        const folder=choice.project.folderLabel
+        const qualifier=folder && folders.get(folder.toLocaleLowerCase(env.locale))===1 ? folder :
+          [folder,choice.location].filter(Boolean).join(', ')
+        choice.label=choice.name+' ('+qualifier+')'
+        const key=qualifier.toLocaleLowerCase(env.locale)
+        const same=labels.get(key)
+        if (same) same.push(choice)
+        else labels.set(key,[choice])
+      }
+      for (const same of labels.values()) {
+        if (same.length>1) same.forEach((choice,i)=>{choice.label+=' '+(i+1)})
+      }
+    }
+    start=end
+  }
+  return [{value:'all',label:'All'},...choices.map(({value,label})=>({value,label}))]
 }
 
 function projectPicker(projects: Project[], selected: string | null, unavailableShared?:Project) {
   const current = selected ? 'project:'+selected : 'all'
   const menu = read(projectMenu)
-  const options = projectOptions(!menu && unavailableShared ? [...projects,unavailableShared] : projects)
+  const options = projectOptions(!menu && unavailableShared ? [...projects,unavailableShared] : projects,selected)
   const choose = (value:string) => {
     if (value === 'all') return selectProject(null)
     const project = read(inventory)?.projects.find(item=>'project:'+item.id===value)

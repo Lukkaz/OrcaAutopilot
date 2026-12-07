@@ -18,9 +18,25 @@ test('paired registrations expose host-scoped picker identities and directory in
   assert.deepEqual(calls, [['environment','list'], ['repo','list','--environment','one'], ['repo','list','--environment','two']])
   assert.equal(result.partial, false)
   assert.deepEqual(result.projects, [['one','North'],['two','Studio']].map(([id, sharedServer]) => ({
-    id: 'paired:'+id+':orchard-id', name: 'Orchard', sharedServer, kind: 'git', local: false,
+    id: 'paired:'+id+':orchard-id', name: 'Orchard', sharedServer, kind: 'git', local: false, folderLabel:'checkout',
     hidden: false, workspaces: null, working: null, waiting: null, partial: true
   })))
+})
+
+test('same-folder aliases on a paired server stay separate from its SSH registrations and other servers',async()=>{
+  const local={...orchard,id:'a',displayName:'Atlas',path:'/private/work/atlas'}
+  const alias={...local,id:'b',displayName:'atlas',path:local.path+'/'}
+  const ssh={...local,id:'c',connectionId:'machine'}
+  const read=createSharedProjectReader(async args=>args[0]==='environment' ? ok({environments:[env('one'),env('two')]}) :
+    ok({repos:[alias,ssh,local]}))
+  const {projects}=await read()
+  for (const server of ['one','two']) {
+    const [duplicate,other,first]=projects.filter(p=>p.sharedServer===server)
+    assert.equal(duplicate.pickerAliasOf,first.id)
+    assert.equal(other.pickerAliasOf,undefined)
+    assert.equal(first.folderLabel,'atlas')
+  }
+  assert.ok(!JSON.stringify(projects).includes('/private'))
 })
 
 test('shared discovery coalesces requests, tolerates an offline host and expires removed registrations', async () => {
