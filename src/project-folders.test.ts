@@ -28,6 +28,15 @@ test('drive and share roots distinguish checkouts with identical trailing direct
   assert.ok(labels.every(label=>label && !label.includes('studio') && !label.includes('work')))
 })
 
+test('paired folder hints omit the UNC authority and share even when they alone distinguish rows', async()=>{
+  const paths=['//private-one/secret-share/atlas','//private-two/secret-share/atlas',
+    '\\\\private-three\\secret-share\\atlas','\\\\private-four\\secret-share']
+  const rows=paths.map((path,i)=>registration(String(i),path))
+  for (const row of rows) row.project.sharedServer='Studio'
+  await addPickerFolders(rows)
+  assert.deepEqual(rows.map(row=>row.project.folderLabel), ['atlas','atlas','atlas',undefined])
+})
+
 test('different registration names still identify a local directory and its link', async()=>{
   const root=await mkdtemp(join(tmpdir(),'orca-picker-identity-'))
   try {

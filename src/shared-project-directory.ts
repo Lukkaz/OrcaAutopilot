@@ -1,6 +1,7 @@
 import { addPickerFolders } from './project-folders'
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
 import { promisify } from 'node:util'
 import { orcaExecutable } from './local-orca'
 import { record } from './native-chat-focus'
@@ -9,6 +10,15 @@ import { display } from './worker-observability'
 
 type Directory = { projects: ProjectInventory['projects']; partial: boolean }
 type Query = (args: string[], timeout: number) => Promise<unknown>
+type Folders = Parameters<typeof addPickerFolders>[0]
+type Route = {environmentId: string; repoId: string; path: string}
+type RouteHistory = {nextGeneration: string; generations: Map<string, string>}
+const directoryRoutes = new WeakMap<Directory, ReadonlyMap<string, Route>>()
+
+export function sharedProjectRoutes(directory: Directory): ReadonlyMap<string, Route> {
+  return directoryRoutes.get(directory) ?? new Map()
+}
+
 const maxBytes = 48 * 1024
 const scanTimeout = 5000
 const cacheDuration = 60_000
@@ -40,7 +50,8 @@ function name(value: unknown) {
 function repoHost(repo: Record<string, unknown>): string | null {
   const {executionHostId, connectionId} = repo
   if (executionHostId != null) {
-    return typeof executionHostId === 'string' && executionHostId.trim() ? executionHostId : null
+    if (executionHostId === 'local') return connectionId == null ? 'local' : null
+    return typeof executionHostId === 'string' && /^(?:ssh|runtime):\S+$/.test(executionHostId) ? executionHostId : null
   }
   if (connectionId == null) return 'local'
   if (typeof connectionId !== 'string' || !connectionId.trim()) return null
@@ -48,33 +59,98 @@ function repoHost(repo: Record<string, unknown>): string | null {
   catch { return null } // Malformed Unicode in a legacy connection ID.
 }
 
-async function readDirectory(query: Query, now: () => number): Promise<Directory> {
+function routePath(value: unknown): value is string {
+  if (typeof value !== 'string' || value.includes('\0')) return false
+  // The filesystem belongs to the server. Ambiguous //, device paths and parent traversal do not prove a checkout.
+  if (value.startsWith('/') && !value.startsWith('//')) return !value.split('/').includes('..')
+  if (!/^(?:[a-z]:[\\/]|\\\\(?![?.][\\/])[^\\/]+[\\/][^\\/]+)/i.test(value)) return false
+  return !value.split(/[\\/]/).includes('..')
+}
+
+function pairingGeneration(env: Record<string, unknown>) {
+  const timestamp = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null
+  return {
+    created: timestamp(env.createdAt), revision: timestamp(env.pairingRevision),
+    device: validId(env.pairedDeviceId) ? env.pairedDeviceId : null
+  }
+}
+
+function projectedId(scope: string, repo: Record<string, unknown>, kind: string, host: string | null) {
+  // Include the checkout even on singleton reads: the other host may only appear on a later refresh.
+  const addedAt = Number.isSafeInteger(repo.addedAt) ? repo.addedAt : null
+  const proof = host && routePath(repo.path) && JSON.stringify([scope, repo.id, addedAt, kind, host, repo.path])
+  return 'paired:v2:' + (proof ? createHash('sha256').update(proof).digest('base64url') : randomUUID())
+}
+
+function listingRuntime(response: unknown) {
+  const id = record(response) && record(response._meta) && response._meta.runtimeId
+  // A running Orca process has a UUID. Local/forwarder envelope markers are not runtime identities.
+  return typeof id === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id) ? id : undefined
+}
+
+async function confirmsRuntime(query: Query, serverId: string, runtimeId: string, timeout: number) {
+  if (timeout <= 0) return false
+  try {
+    const response = await query(['status', '--environment', serverId], timeout)
+    if (!record(response) || response.ok !== true || !record(response.result) || listingRuntime(response) !== runtimeId) return false
+    const {target, runtime} = response.result
+    return record(target) && target.kind === 'environment' && target.environment === serverId &&
+      record(runtime) && runtime.reachable === true && runtime.runtimeId === runtimeId
+  } catch { return false }
+}
+
+async function readDirectory(query: Query, now: () => number, history: RouteHistory): Promise<Directory> {
   const deadline = now() + scanTimeout
-  // The saved environment directory is local to the CLI. Its rows can include pairing
-  // endpoints, so only pass the ID and display label on to the project lookup.
+  // The saved directory is local to the CLI. Endpoints and pairing details stay out of the inventory.
   const saved = list(await query(['environment', 'list'], scanTimeout), 'environments')
   let partial = saved.partial
-  const servers = new Map<string, string>()
+  const servers = new Map<string, {name: string; savedRuntime: unknown; pairing: ReturnType<typeof pairingGeneration>}>()
+  const generations = new Map<string, string>()
   for (const env of saved.rows) {
     const serverName = record(env) && name(env.name)
     if (!serverName || !validId(env.id) || env.id === 'local') { partial = true; continue }
-    servers.set(env.id, serverName)
+    servers.set(env.id, {name: serverName, savedRuntime: env.runtimeId, pairing: pairingGeneration(env)})
+    generations.set(env.id, history.generations.get(env.id) ?? history.nextGeneration)
+  }
+  if (!partial) {
+    // Only a complete enumeration proves removal. One generation for arrivals between complete
+    // scans also keeps IDs stable through partial reads without accumulating omitted routes.
+    history.generations = generations
+    history.nextGeneration = randomUUID()
   }
 
-  const listings = new Map<string, Directory['projects']>()
+  const listings = new Map<string, Folders>()
+  const routes = new Map<string, Route>()
   const remaining = servers.entries()
   // Reserve time for later servers even when every request in the first batch times out.
   const batches = Math.max(1, Math.ceil(servers.size / maxConcurrentServers))
   const serverTimeout = Math.max(1, Math.floor((deadline - now()) / batches))
   async function readServer() {
-    for (const [serverId, sharedServer] of remaining) {
+    for (const [serverId, server] of remaining) {
       const timeout = Math.min(serverTimeout, deadline - now())
       if (timeout <= 0) { partial = true; return }
       try {
-        const repos = list(await query(['repo', 'list', '--environment', serverId], timeout), 'repos')
+        const serverDeadline = now() + timeout
+        const response = await query(['repo', 'list', '--environment', serverId], timeout)
+        const repos = list(response, 'repos')
         partial ||= repos.partial
-        const rows: Directory['projects'] = []
-        const folders:Parameters<typeof addPickerFolders>[0]=[]
+        const runtimeId = listingRuntime(response)
+        const confirmed = repos.rows.length > 0 && runtimeId && (server.savedRuntime == null || server.savedRuntime === runtimeId) &&
+          await confirmsRuntime(query, serverId, runtimeId, serverDeadline - now())
+        // An authenticated pairing generation survives process restarts. Older servers only prove the live process.
+        const {created, revision, device} = server.pairing
+        const durable = server.savedRuntime === runtimeId && created !== null && revision !== null && revision >= created && device !== null
+        const incarnation = confirmed ? (durable ? null : runtimeId) : randomUUID()
+        const scope = JSON.stringify([serverId, generations.get(serverId), created, revision, device, incarnation])
+        const hostScope = confirmed ? ['runtime', runtimeId] : ['environment', serverId]
+        const folders: Folders = []
+        const repoIds = new Set<string>()
+        const ambiguous = new Set<string>()
+        for (const repo of repos.rows) {
+          if (!record(repo) || !validId(repo.id)) continue
+          if (repoIds.has(repo.id)) ambiguous.add(repo.id)
+          repoIds.add(repo.id)
+        }
         const seen = new Set<string>()
         for (const repo of repos.rows) {
           if (record(repo) && (repo.hiddenAt != null || repo.hidden === true)) continue
@@ -84,24 +160,29 @@ async function readDirectory(query: Query, now: () => number): Promise<Directory
             partial = true
             continue
           }
-          if (seen.has(repo.id)) continue
-          seen.add(repo.id)
-          const project:Directory['projects'][number]={id:'paired:'+serverId+':'+repo.id,name:projectName,sharedServer,
-            kind:repo.kind==='folder' ? 'folder' : 'git',local:false,hidden:false,
-            workspaces:null,working:null,waiting:null,partial:true}
-          rows.push(project)
+          const kind = repo.kind === 'folder' ? 'folder' : 'git'
           const host = repoHost(repo)
+          const id = projectedId(scope, repo, kind, host)
+          if (seen.has(id)) continue
+          seen.add(id)
+          const project:Directory['projects'][number]={id,name:projectName,sharedServer:server.name,
+            kind,local:false,hidden:false,
+            workspaces:null,working:null,waiting:null,partial:true}
           if (host === null) partial = true
-          folders.push({project, path: repo.path, host})
+          folders.push({project, path: repo.path, host: host && JSON.stringify([hostScope, host])})
+          if (confirmed && !ambiguous.has(repo.id) && host === 'local' && routePath(repo.path)) {
+            routes.set(project.id, {environmentId: serverId, repoId: repo.id, path: repo.path})
+          }
         }
-        await addPickerFolders(folders)
-        listings.set(serverId, rows)
+        listings.set(serverId, folders)
       } catch { partial = true }
     }
   }
   await Promise.all(Array.from({length: Math.min(maxConcurrentServers, servers.size)}, readServer))
 
-  const rows = Array.from(servers.keys()).flatMap(id => listings.get(id) ?? [])
+  const folders = Array.from(servers.keys()).flatMap(id => listings.get(id) ?? [])
+  await addPickerFolders(folders)
+  const rows = folders.map(row => row.project)
   const retained = new Set<string>()
   let bytes = Buffer.byteLength(JSON.stringify({projects: [], partial: false}))
   // Give distinct picker entries the budget first. Restore directory order for the caller.
@@ -115,17 +196,21 @@ async function readDirectory(query: Query, now: () => number): Promise<Directory
       retained.add(row.id)
     }
   }
-  return {projects: rows.filter(row => retained.has(row.id)), partial}
+  const directory = {projects: rows.filter(row => retained.has(row.id)), partial}
+  for (const id of routes.keys()) if (!retained.has(id)) routes.delete(id)
+  directoryRoutes.set(directory, routes)
+  return directory
 }
 
 export function createSharedProjectReader(query: Query = queryOrca, now: () => number = Date.now) {
+  const history: RouteHistory = {nextGeneration: '', generations: new Map()}
   let cached: Directory | undefined
   let expires = 0
   let pending: Promise<Directory> | undefined
   return (fresh = false): Promise<Directory> => {
     if (pending) return pending
     if (!fresh && cached && now() < expires) return Promise.resolve(cached)
-    pending = readDirectory(query, now)
+    pending = readDirectory(query, now, history)
       .catch((): Directory => ({projects: [], partial: true}))
       .then(value => {
         cached = value
