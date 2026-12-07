@@ -1,3 +1,4 @@
+import { addPickerFolders } from './project-folders'
 import { Buffer } from 'node:buffer'
 import { createHash } from 'node:crypto'
 import { display, displayBranch } from './worker-observability'
@@ -16,15 +17,25 @@ function label(value: string | null | undefined, width: number) {
   return /(?:[a-z]:[\\/]|\\\\|(?:^|[\s"'=(])(?:~?\/|\\))/i.test(clean) ? '' : clean.slice(0, width)
 }
 
+function workspaceOwners(rows: {id:string; projectId?:string|null}[]) {
+  const owners=new Map<string,string|null>()
+  for (const row of rows) {
+    const owner=row.projectId ?? null
+    if (!owners.has(row.id)) owners.set(row.id,owner)
+    else if (owners.get(row.id)!==owner) owners.set(row.id,null)
+  }
+  return owners
+}
+
 // Only the worker can list workspaces. Some panel events omit a path-based
 // workspace ID, so resolve those using the worker's current context.
 export async function readWorkspaceProject(orca:OrcaWorkerApi, workspaceId?:string):Promise<string|null> {
   const id=workspaceId ?? (await orca.host.call('workspace.readContext'))?.workspaceId
   if (!id) return null
   const {workspaces,truncated}=await orca.host.call('workspace.list')
-  const matches=workspaces.filter(workspace=>workspace.id===id)
-  if (!matches.length && truncated) throw new Error('Active workspace lookup is incomplete.')
-  return matches.length===1 ? matches[0].projectId ?? null : null
+  const owners=workspaceOwners(workspaces)
+  if (!owners.has(id) && truncated) throw new Error('Active workspace lookup is incomplete.')
+  return owners.get(id) ?? null
 }
 
 const histories = new WeakMap<OrcaWorkerApi, NativeTurnHistory>()
@@ -84,6 +95,7 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
     workspaces: incomplete ? null : 0, working: incomplete ? null : 0, waiting: incomplete ? null : 0,
     partial: incomplete
   }))
+  await addPickerFolders(directory.projects.map(({path,hostId},i)=>({project:projects[i],path,host:hostId,onThisMachine:hostId==='local'})))
   const byId = new Map(projects.map(project => [project.id, project]))
   const directoryPartial = directory.truncated || !!listing?.workspaces.some(
     workspace => !!workspace.projectId && !byId.has(workspace.projectId)
@@ -93,6 +105,7 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
   let partial = directory.truncated || incomplete
   const jobs: {project: ProjectInventory['projects'][number]; workspaceId: string; workspaceName: string;
     branch?: string; local: boolean | null; forecastEligible: boolean; linkedIssue?: NativeSession['linkedIssue']}[] = []
+  const owners = workspaceOwners(listing.workspaces)
   const workspaceIds = new Set<string>()
   const duplicateWorkspaces = new Set<string>()
   const uncertain=new Set<string>()
@@ -106,6 +119,13 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
     const project = workspace.projectId && byId.get(workspace.projectId)
     if (!project) {
       partial = true
+      continue
+    }
+    if (owners.get(workspace.id)!==project.id) {
+      // agents.list takes only the workspace ID, so its reply cannot identify the owning project.
+      project.workspaces = project.working = project.waiting = null
+      project.partial = partial = true
+      uncertain.add(project.id)
       continue
     }
     if (workspaceIds.has(workspace.id)) {

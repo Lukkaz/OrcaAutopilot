@@ -124,6 +124,7 @@ const inventoryError = atom('')
 const inventoryLoading = atom(false)
 const projectSelection = atom<{id:string; shared?:Project} | null>(null)
 const selectedProject = derived(()=>read(projectSelection)?.id ?? null)
+const focusedProject = atom<string|null>(null)
 const projectMenu = atom<{query:string; page:number} | null>(null)
 const overviewStore=observations<Overview>()
 const overview=overviewStore.value
@@ -614,14 +615,16 @@ function followWorkspace(ctx:PanelContext, initialVersion:number) {
   let lastWorkspace:string|null|undefined
   let focused:string|null|undefined
   let shown:string|null|undefined
+  let lookingUp=false
   let retryLookup=false
   let selectionAtRead=initialVersion
   function sync() {
     const directory=read(inventory)
-    if (ctx.signal.aborted || !panelVisible() || !directory || focused===undefined) return
+    if (ctx.signal.aborted || !panelVisible() || !directory || focused===undefined || lookingUp) return
     const entry=directory.projects.find(p=>p.id===focused)
     if (focused && !entry && directory.directoryPartial && shown===focused) return
     const id=entry && !entry.hidden ? entry.id : null
+    if (read(focusedProject)!==id) set(focusedProject,id)
     if (shown===id) return
     shown=id
     if (selectionAtRead===returnVersion && read(selectedProject)!==id) {
@@ -637,22 +640,31 @@ function followWorkspace(ctx:PanelContext, initialVersion:number) {
     const switched=lastWorkspace!==undefined && workspaceId!==undefined && lastWorkspace!==workspaceId
     lastWorkspace=workspaceId
     retryLookup=false
+    const following=selectionAtRead===returnVersion
     const version=switched ? ++returnVersion : returnVersion
+    // A workspace switch fences Tasks returns immediately. Keep following if
+    // both workspaces turn out to belong to the same registration.
+    if (following) selectionAtRead=version
     const ticket=++sequence
+    lookingUp=true
     let project:string|null
     try {
       project=workspaceId===null ? null : await plugin.request('dashboard.workspaceProject',workspaceId ? {workspaceId} : {})
     } catch {
       if (ticket!==sequence || ctx.signal.aborted) return
+      lookingUp=false
       lastWorkspace=undefined
       retryLookup=true
       return
     }
-    if (ticket!==sequence || ctx.signal.aborted || focused===project) return
+    if (ticket!==sequence || ctx.signal.aborted) return
+    lookingUp=false
+    if (focused===project) {sync();return}
     const first=focused===undefined && !switched
     selectionAtRead=first ? initialVersion : version
     if (!first && !switched && version===returnVersion) selectionAtRead=++returnVersion
     focused=project
+    shown=undefined
     sync()
     if (project && read(inventory) && !read(inventory)?.projects.some(p=>p.id===project)) void refreshInventory()
   }
@@ -688,6 +700,7 @@ export function setup(ctx: PanelContext) {
   set(busy,false)
   set(stopping,false)
   set(projectSelection,null)
+  set(focusedProject,null)
   pendingProfile=null
   repositoryVersion++
   repositoryStore.replace(null)
@@ -1537,50 +1550,102 @@ function selectedWork(project:Project|undefined, workflows:{repository?:string;t
   return collectRepositoryWork(activity?[{activity,tasks:workflow?.tasks ?? []}]:[],result.failure && 'Repository work unavailable · '+result.failure,result.loading)
 }
 
-function projectOptions(projects: Project[]) {
-  const names = new Intl.Collator(env.locale, { sensitivity:'base', numeric:true })
-  const ordered = projects.map(p=>({p,name:p.sharedServer ? p.name+' ('+p.sharedServer+')' : p.name}))
-    .sort((a,b) => names.compare(a.name,b.name) || (a.p.id < b.p.id ? -1 : a.p.id > b.p.id ? 1 : 0))
-  return [{value:'all',label:'All'}, ...ordered.map(({p,name},i) => {
-    const ambiguous = names.compare(name,'All') === 0 ||
-      (i > 0 && names.compare(name,ordered[i-1].name) === 0) ||
-      (i+1 < ordered.length && names.compare(name,ordered[i+1].name) === 0)
-    const label = ambiguous ? name+' ('+(p.local?'local':'remote')+', '+p.kind+', '+p.id+')' : name
-    return {value:'project:'+p.id,label}
-  })]
+const searchProjectsLabel='Search all projects…'
+const normalizeProjectText=(text:string)=>text.trim().toLocaleLowerCase(env.locale).normalize('NFD').replace(/\p{M}/gu,'')
+
+function projectOptions(projects:Project[],selected:string|null,unavailableShared?:Project) {
+  const focused=read(focusedProject)
+  const names=new Intl.Collator(env.locale,{sensitivity:'base',numeric:true})
+  const groups=new Map<string,Project[]>()
+  for (const project of projects) {
+    const key=project.pickerAliasOf ?? project.id
+    const group=groups.get(key)
+    if (group) group.push(project)
+    else groups.set(key,[project])
+  }
+  if (unavailableShared) {
+    const key=unavailableShared.pickerAliasOf ?? unavailableShared.id
+    if (!groups.has(key)) groups.set(key,[unavailableShared])
+  }
+  const choices=Array.from(groups,([key,group])=>{
+    const project=group.find(p=>p.id===key && !p.hidden) ?? group.find(p=>!p.hidden) ?? group[0]
+    const active=group.find(p=>p.id===selected) ?? group.find(p=>p.id===focused && !p.hidden) ?? project
+    const name=project.sharedServer ? project.name+' ('+project.sharedServer+')' : project.name
+    const location=(project.local ? 'local ' : 'remote ')+(project.kind==='git' ? 'Git' : 'folder')
+    const aliases=group.filter(p=>!p.hidden && p.id!==project.id).map(p=>p.name)
+    return {project,name,location,aliases,value:'project:'+active.id,label:name}
+  }).sort((a,b)=>names.compare(a.name,b.name) || names.compare(a.project.folderLabel ?? '',b.project.folderLabel ?? '') ||
+    a.project.id.localeCompare(b.project.id))
+
+  const reserved=new Set(['All',searchProjectsLabel,...choices.map(c=>c.name)].map(normalizeProjectText))
+  const generated=new Map<string,typeof choices>()
+  for (let start=0;start<choices.length;) {
+    let end=start+1
+    while (end<choices.length && names.compare(choices[start].name,choices[end].name)===0) end++
+    if (end-start>1 || ['All',searchProjectsLabel].some(label=>names.compare(choices[start].name,label)===0)) {
+      const siblings=choices.slice(start,end)
+      const folders=new Map<string,number>()
+      for (const {project} of siblings) {
+        const folder=project.folderLabel && normalizeProjectText(project.folderLabel)
+        if (folder) folders.set(folder,(folders.get(folder) ?? 0)+1)
+      }
+      for (const choice of siblings) {
+        const folder=choice.project.folderLabel
+        const qualifier=folder && folders.get(normalizeProjectText(folder))===1 ? folder :
+          [folder,choice.location].filter(Boolean).join(', ')
+        choice.label=choice.name+' ('+qualifier+')'
+        const key=normalizeProjectText(choice.label)
+        const same=generated.get(key)
+        if (same) same.push(choice)
+        else generated.set(key,[choice])
+      }
+    }
+    start=end
+  }
+  for (const [key,same] of generated) {
+    if (same.length===1 && !reserved.has(key)) continue
+    let suffix=1
+    for (const choice of same) {
+      while (reserved.has(key+' '+suffix)) suffix++
+      choice.label+=' '+suffix++
+    }
+  }
+  return [{value:'all',label:'All',aliases:[]},...choices.map(({value,label,aliases})=>({value,label,aliases}))]
 }
 
 function projectPicker(projects: Project[], selected: string | null, unavailableShared?:Project) {
   const current = selected ? 'project:'+selected : 'all'
   const menu = read(projectMenu)
-  const options = projectOptions(!menu && unavailableShared ? [...projects,unavailableShared] : projects)
+  const options = projectOptions(projects,selected,menu ? undefined : unavailableShared)
   const choose = (value:string) => {
     if (value === 'all') return selectProject(null)
     const project = read(inventory)?.projects.find(item=>'project:'+item.id===value)
     if (project) return selectProject(project.id)
   }
   if (!menu) {
-    const search = {value:'search',label:'Search all projects…'}
+    const search = {value:'search',label:searchProjectsLabel}
     // Orca accepts 500 Select options, including All and the search action.
     const overflow = options.length > 499
-    const visible = options.slice(0,499)
+    const visible = options.slice(0,499).map(({value,label})=>({value,label}))
     const committed = options.find(option=>option.value===current)
-    if (overflow && committed && !visible.includes(committed)) visible[visible.length-1] = committed
+    if (overflow && committed && !visible.some(o=>o.value===current))
+      visible[visible.length-1] = {value:committed.value,label:committed.label}
     if (overflow) visible.splice(1,0,search)
     else visible.push(search)
-    return <Select key={current} label="Orca project" labelHidden value={current} placeholder="Project unavailable" options={visible}
+    const placeholder=unavailableShared ? unavailableShared.name+' ('+unavailableShared.sharedServer+')' : 'Project unavailable'
+    return <Select key={current} label="Orca project" labelHidden value={current} placeholder={placeholder} options={visible}
       onChange={value=>{returnVersion++;return value==='search' ? set(projectMenu,{query:'',page:0}) : choose(value)}}/>
   }
   const query = menu.query
-  const normalize = (text:string) => text.trim().toLocaleLowerCase(env.locale).normalize('NFD').replace(/\p{M}/gu,'')
   const matchesFor = (text:string) => {
-    const term = normalize(text)
+    const term = normalizeProjectText(text)
     if (!term) return options
     const words = term.split(/\s+/)
     return options.flatMap(option=>{
-      const name = normalize(option.label)
-      if (!words.every(word=>name.includes(word))) return []
-      const rank = name === term ? 0 : name.startsWith(term) ? 1 : 2
+      const name = normalizeProjectText(option.label)
+      const terms=[name,...option.aliases.map(normalizeProjectText)]
+      if (!words.every(word=>terms.some(text=>text.includes(word)))) return []
+      const rank = name === term ? 0 : terms.includes(term) ? 1 : terms.some(text=>text.startsWith(term)) ? 2 : 3
       return [{option,rank}]
     }).sort((a,b)=>a.rank-b.rank).map(hit=>hit.option)
   }

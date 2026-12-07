@@ -1,4 +1,7 @@
 import { assert, test } from 'orca/testing'
+import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { JsonValue } from 'orca/worker'
 import { projectPresenceInventory, readProjectInventory, readWorkspaceProject } from './project-inventory'
@@ -44,6 +47,31 @@ test('focused workspace resolves its native project ID independently of labels a
   assert.equal(await readWorkspaceProject(host),null)
 })
 
+test('a repeated workspace ID only resolves focus and activity for an unambiguous project',async()=>{
+  const first={...projects[0],id:'first'}, second={...first,id:'second'}, other={...first,id:'other'}
+  const workspace={...workspaces[0],id:'same',projectId:first.id,kind:'worktree',hostId:'local'}
+  let owner=first.id
+  const reads:string[]=[]
+  const host=mock(async (method,input)=>{
+    if (method==='project.list') return {projects:[first,second,other],truncated:false}
+    if (method==='workspace.list') return {workspaces:[workspace,{...workspace,projectId:owner},{...workspace,id:'unique',projectId:other.id}],truncated:false}
+    reads.push(input!.workspaceId)
+    return {agents:[{state:'working',agent:'codex',sessionId:'agent'}]}
+  })
+  assert.equal(await readWorkspaceProject(host,'same'),first.id)
+  owner=second.id
+  assert.equal(await readWorkspaceProject(host,'same'),null)
+  const inventory=await readProjectInventory(host)
+  assert.deepEqual(reads,['unique'])
+  assert.deepEqual(inventory.projects.map(p=>[p.workspaces,p.working,p.partial]),[[null,null,true],[null,null,true],[1,1,false]])
+  assert.equal(inventory.directoryPartial,false)
+  assert.equal(inventory.nativeSessionsPartial,true)
+  assert.deepEqual(inventory.nativeSessions?.map(s=>s.projectId),[other.id])
+  assert.equal(projectPresenceInventory(inventory,first.id).complete,false)
+  assert.equal(projectPresenceInventory(inventory,second.id).complete,false)
+  assert.equal(projectPresenceInventory(inventory,other.id).complete,true)
+})
+
 test('a focused workspace missing from a truncated list is retried',async()=>{
   let truncated=true
   const host=mock(async()=>({truncated,workspaces:truncated ? [] : [{id:'active',projectId:'studio'}]}))
@@ -75,11 +103,44 @@ test('counts all native agents by exact project across folders, hosts and hidden
   assert.equal(inventory.projects.length, 75)
   assert.equal(new Set(ids).size, 76)
   assert.ok(peak > 1 && peak <= 8)
-  assert.deepEqual(inventory.projects[74], {id:'p74', name:'Studio', kind:'git', local:false, hidden:true,
+  assert.deepEqual(inventory.projects[74], {id:'p74', name:'Studio', kind:'git', local:false, hidden:true, pickerAliasOf:'p10',
     workspaces:2, working:80, waiting:4, partial:false})
   assert.equal(inventory.projects[1].kind, 'folder')
   assert.equal(inventory.projects[0].local, true)
   assert.ok(!JSON.stringify(inventory).includes('private'))
+})
+
+test('folder hints distinguish checkouts and collapse only registrations for the same known host, kind and directory',async()=>{
+  const base={name:'Atlas',kind:'git',hostId:'ssh:studio'}
+  const entries=[
+    {...base,id:'a',path:'/private/team/work/atlas'},
+    {...base,id:'b',name:'atlas',path:'/private//team/work/./atlas/'},
+    {...base,id:'c',path:'/private/customer/work/atlas'},
+    {...base,id:'d',path:'/private/team/work/Atlas'},
+    {...base,id:'e',path:'/private/team/work/atlas',hostId:null},
+    {...base,id:'f',path:'/private/team/work/atlas',kind:'folder'},
+    {...base,id:'g',path:''},
+  ]
+  const host=mock(async method=>method==='project.list' ? {projects:entries} : {workspaces:[]})
+  const {projects:rows}=await readProjectInventory(host)
+  assert.deepEqual(rows.map(p=>p.pickerAliasOf),[undefined,'a',undefined,undefined,undefined,undefined,undefined])
+  assert.equal(rows[0].folderLabel,'team/work/atlas')
+  assert.equal(rows[2].folderLabel,'customer/work/atlas')
+  assert.ok(!JSON.stringify(rows).includes('/private'))
+})
+
+test('two local registrations of the same directory through a link retain both native identities',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'orca-picker-'))
+  try {
+    const atlas=join(root,'Atlas'),link=join(root,'shortcut')
+    await mkdir(atlas)
+    await symlink(atlas,link,process.platform==='win32' ? 'junction' : 'dir')
+    const rows=[{id:'one',name:'Atlas',path:atlas,kind:'git',hostId:'local'},
+      {id:'two',name:'atlas',path:link,kind:'git',hostId:'local'}]
+    const inventory=await readProjectInventory(mock(async method=>method==='project.list' ? {projects:rows} : {workspaces:[]}))
+    assert.deepEqual(inventory.projects.map(p=>[p.id,p.pickerAliasOf]),[['one',undefined],['two','one']])
+    assert.ok(!JSON.stringify(inventory).includes(root))
+  } finally {await rm(root,{recursive:true,force:true})}
 })
 
 test('one failed workspace makes only its project agent counts unknown', async () => {
