@@ -47,6 +47,31 @@ test('focused workspace resolves its native project ID independently of labels a
   assert.equal(await readWorkspaceProject(host),null)
 })
 
+test('a repeated workspace ID only resolves focus and activity for an unambiguous project',async()=>{
+  const first={...projects[0],id:'first'}, second={...first,id:'second'}, other={...first,id:'other'}
+  const workspace={...workspaces[0],id:'same',projectId:first.id,kind:'worktree',hostId:'local'}
+  let owner=first.id
+  const reads:string[]=[]
+  const host=mock(async (method,input)=>{
+    if (method==='project.list') return {projects:[first,second,other],truncated:false}
+    if (method==='workspace.list') return {workspaces:[workspace,{...workspace,projectId:owner},{...workspace,id:'unique',projectId:other.id}],truncated:false}
+    reads.push(input!.workspaceId)
+    return {agents:[{state:'working',agent:'codex',sessionId:'agent'}]}
+  })
+  assert.equal(await readWorkspaceProject(host,'same'),first.id)
+  owner=second.id
+  assert.equal(await readWorkspaceProject(host,'same'),null)
+  const inventory=await readProjectInventory(host)
+  assert.deepEqual(reads,['unique'])
+  assert.deepEqual(inventory.projects.map(p=>[p.workspaces,p.working,p.partial]),[[null,null,true],[null,null,true],[1,1,false]])
+  assert.equal(inventory.directoryPartial,false)
+  assert.equal(inventory.nativeSessionsPartial,true)
+  assert.deepEqual(inventory.nativeSessions?.map(s=>s.projectId),[other.id])
+  assert.equal(projectPresenceInventory(inventory,first.id).complete,false)
+  assert.equal(projectPresenceInventory(inventory,second.id).complete,false)
+  assert.equal(projectPresenceInventory(inventory,other.id).complete,true)
+})
+
 test('a focused workspace missing from a truncated list is retried',async()=>{
   let truncated=true
   const host=mock(async()=>({truncated,workspaces:truncated ? [] : [{id:'active',projectId:'studio'}]}))
