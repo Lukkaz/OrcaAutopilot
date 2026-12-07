@@ -14,7 +14,7 @@ orca plugin install lukkaz.autopilot --catalog community
 
 Open **Autopilot** in Orca’s right sidebar. Its project picker follows the active workspace in Orca’s left sidebar. You can still choose **All** or browse another project manually. That choice stays in place until you switch to a different project on the left.
 
-The picker also lists visible projects from paired Orca servers by project and server name. Selecting one shows its registration on that server. The GitHub dashboard and scheduler use projects with a local checkout. GitHub activity requires a GitHub.com `origin` and a GitHub CLI (`gh`) login with read access.
+The picker lists visible projects from paired Orca servers by project and server name. Separate checkouts of the same GitHub repository remain separate choices. Routes that Orca can verify lead to the same folder on the same server share a picker entry. Selecting a paired registration shows its status on that server. The GitHub dashboard and scheduler use projects with a local checkout. GitHub activity requires a GitHub.com `origin` and a GitHub CLI (`gh`) login with read access.
 
 For automatic updates, leave **Settings → Plugins → Plugin settings → Update plugins automatically** on. Orca checks at startup and every six hours. A new community release becomes eligible after Orca’s 12-hour hold. Updates that need more access wait for review. [Orca’s update policy](https://github.com/stablyai/orca/blob/main/docs/reference/plugin-authoring.md)
 
