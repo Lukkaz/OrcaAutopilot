@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer'
-import { assert, test } from 'orca/testing'
+import { test } from 'node:test'
+import { assert } from 'orca/testing'
 import { readRepositoryActivity, readRepositoryMergedPage, readRepositoryIssuePage } from './repository-activity'
 
 const head = 'a'.repeat(40)
@@ -228,8 +229,10 @@ test('activity and its forecast journal are JSON-safe with CI only, review only 
   }
 })
 
-test('carries an earlier estimate, caches verified older timelines and scores closure after the PR leaves the feed',async()=>{
+test('carries an earlier estimate, caches verified older timelines and scores closure after the PR leaves the feed',async t=>{
   const {now,at,sample,current,history}=linkedPullFixture()
+  let observedAt=now
+  t.mock.method(Date,'now',()=>observedAt)
   const archive:NonNullable<import('./pre-pr-estimate').PrePrRead['archive']>={}
   const journal:import('./pr-forecast-journal').IssuedForecast[]=[]
   const initial={branch:'feature',issue:112,startedAt:now-40*60_000,eta:now+40*60_000,basis:'issues' as const,samples:3}
@@ -237,6 +240,7 @@ test('carries an earlier estimate, caches verified older timelines and scores cl
     journal:{records:journal,save:async(rows:typeof journal)=>{journal.splice(0,journal.length,...rows)}}}
   let archiveCalls=0
   const tracked=async (secondPage:boolean,completion?:ReturnType<typeof sample>)=>{
+    observedAt+=1000
     const item={...current,createdAt:at(25)}
     return readRepositoryActivity('team/repo',async args=>{
       const older=args[5].includes('query OlderGoalHistory')
@@ -260,7 +264,7 @@ test('carries an earlier estimate, caches verified older timelines and scores cl
   assert.equal(archiveCalls,2)
   const completed=sample(12,true)
   completed.createdAt=at(25)
-  completed.mergedAt=new Date().toISOString()
+  completed.mergedAt=new Date(observedAt).toISOString()
   Object.assign(completed.goalIssue.nodes[0] as object,{closedAt:completed.mergedAt})
   const scored=await tracked(false,completed)
   assert.equal(scored.checkpointAccuracy?.scored,1)
