@@ -6,8 +6,8 @@ import { readTeamProgress } from './team-progress'
 import { observedTasks, projectStations, readOverview, teamSources, type StationRead, type TeamProgress } from './overview'
 import { inspectStudio } from './studio'
 import type { ProjectInventory } from './protocol'
-import { projectPresenceInventory, readProjectInventory, readWorkspaceProject } from './project-inventory'
-import { createSharedProjectReader } from './shared-project-directory'
+import { nativeRuntimeCheckout, projectPresenceInventory, readNativeDirectory, readProjectInventory, readWorkspaceProject } from './project-inventory'
+import { createSharedProjectReader, sharedProjectRoutes } from './shared-project-directory'
 import {readLinkedIssueBinder} from './linked-issue-progress'
 import {createCollectionScheduler} from './collection-scheduler'
 import {readIssued} from './pr-forecast-journal'
@@ -76,8 +76,50 @@ function taskKey(project: string, repository: string, id: string) {
 }
 
 async function projects(orca: OrcaWorkerApi) {
-  const result = await orca.host.call('project.list')
+  const result = await readNativeDirectory(orca)
   return result.projects.filter(p => p.kind === 'git' && p.hostId === 'local' && !p.hidden)
+}
+
+type SharedDirectory = Parameters<typeof sharedProjectRoutes>[0]
+
+function mergePickerProjects(native:ProjectInventory, shared:SharedDirectory) {
+  const rows=[...native.projects,...shared.projects]
+  const byId=new Map(rows.map(p=>[p.id,p]))
+  const parents=new Map(rows.map(p=>[p.id,p.pickerAliasOf && byId.has(p.pickerAliasOf) ? p.pickerAliasOf : p.id]))
+  function primary(id:string) {
+    let root=id
+    while (parents.get(root)!==root) root=parents.get(root)!
+    parents.set(id,root)
+    return root
+  }
+  const checkoutKey=(host:string,kind:string,path:string)=>JSON.stringify([host,kind,path])
+  const checkouts=new Map<string,string>()
+  for (const project of native.projects) {
+    const route=nativeRuntimeCheckout(project)
+    if (route) checkouts.set(checkoutKey(route.host,project.kind,route.path),project.id)
+  }
+  const routes=sharedProjectRoutes(shared)
+  for (const project of shared.projects) {
+    const route=routes.get(project.id)
+    if (!route) continue
+    const nativeId=checkouts.get(checkoutKey('runtime:'+encodeURIComponent(route.environmentId),project.kind,route.path))
+    if (!nativeId) continue
+    // Both directories already have alias groups. Join their roots, preserving exact row IDs.
+    const a=byId.get(primary(nativeId))!, b=byId.get(primary(project.id))!
+    if (a.id===b.id) continue
+    const rankA=2*Number(a.hidden)+Number(!!a.sharedServer)
+    const rankB=2*Number(b.hidden)+Number(!!b.sharedServer)
+    const preferA=rankA===rankB ? a.id<b.id : rankA<rankB
+    parents.set(preferA ? b.id : a.id,preferA ? a.id : b.id)
+  }
+  return rows.map(row=>{
+    const root=primary(row.id)
+    if (root!==row.id) return root===row.pickerAliasOf ? row : {...row,pickerAliasOf:root}
+    if (!row.pickerAliasOf) return row
+    const copy={...row}
+    delete copy.pickerAliasOf
+    return copy
+  })
 }
 
 type PresenceIdentity = {nodeId:string; account:string; visibility:string; writable:boolean}
@@ -1037,7 +1079,10 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     const task = (await adapters.engine(orca, state.project, state.consent).tasks()).find(t => taskKey(state.project,state.consent,t.id) === input.taskId)
     if (!task?.workspace) throw new Error('Task workspace unavailable.')
     const { workspaces } = await orca.host.call('workspace.list')
-    if (!workspaces.some(w => w.id === task.workspace && w.projectId === state.project)) throw new Error('Task workspace no longer belongs to this project.')
+    const matches=workspaces.filter(w=>w.id===task.workspace)
+    if (!matches.length || matches.some(w=>w.projectId!==state.project || w.hostId!=='local' || w.kind!=='worktree')) {
+      throw new Error('Task workspace no longer belongs unambiguously to this local project.')
+    }
     return orca.host.call('workspace.open', { workspaceId: task.workspace })
   }))
   async function observation(project:{id:string;path:string}):Promise<ObservedOrigin> {
@@ -1110,7 +1155,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     const projectId=input?.projectId
     const state = decode(await orca.storage.get(KEY))
     const directory=async ()=>{
-      const result=await orca.host.call('project.list')
+      const result=await readNativeDirectory(orca)
       return projectId===undefined ? result : {...result,projects:result.projects.filter(p=>p.id===projectId)}
     }
     const bindings=new Map<string,Promise<Binding>>()
@@ -1224,8 +1269,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     if (!sharedDirectory || !orca.grantedCapabilities.includes('workspace:read')) return inventory()
     const [native,shared]=await Promise.all([inventory(),sharedDirectory(input?.refresh===true)])
     if (!shared.projects.length && !shared.partial) return native
-    const nativeIds=new Set(native.projects.map(project=>project.id))
-    return {...native,projects:[...native.projects,...shared.projects.filter(project=>!nativeIds.has(project.id))],
+    return {...native,projects:mergePickerProjects(native,shared),
       directoryPartial:!!native.directoryPartial || shared.partial,partial:native.partial || shared.partial}
   })
   orca.panels.handle('dashboard.get', async input => {

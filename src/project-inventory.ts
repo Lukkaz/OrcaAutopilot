@@ -1,8 +1,9 @@
 import { addPickerFolders } from './project-folders'
 import { Buffer } from 'node:buffer'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { display, displayBranch } from './worker-observability'
 import type { OrcaWorkerApi } from 'orca/worker'
+import type { HostResult } from 'orca/host'
 
 import type { NativeSession, ProjectInventory } from './protocol'
 import { NativeTurnHistory, nativeObservation, type NativeObservation } from './native-forecast'
@@ -10,6 +11,48 @@ import type { LinkedIssueBinder } from './linked-issue-progress'
 
 const sessionLimit = 160
 const priority = {working: 0, blocked: 1, waiting: 2, done: 3}
+
+type Directory = HostResult<'project.list'>
+type NativeProject = Directory['projects'][number]
+type Project = ProjectInventory['projects'][number]
+const runtimeCheckouts = new WeakMap<Project,{host:string; path:string}>()
+const knownRegistrations = new WeakMap<OrcaWorkerApi,Map<string,string|null>>()
+
+function knownHost(host:string|null) {
+  if (host==='local') return host
+  if (!host || host==='runtime:unresolved-owner' || !/^(ssh|runtime):[^|\s]+$/.test(host)) return null
+  try { decodeURIComponent(host); return host } catch { return null }
+}
+
+// The dashboard addresses native actions by raw project ID. Orca can return
+// that ID on multiple hosts. A paired picker ID also has its own namespace.
+export async function readNativeDirectory(orca:OrcaWorkerApi) {
+  const directory=await orca.host.call('project.list')
+  let known=knownRegistrations.get(orca)
+  if (!known) knownRegistrations.set(orca,known=new Map())
+  const distinct=new Map<string,NativeProject>()
+  for (const row of directory.projects) {
+    const key=JSON.stringify([row.id,row.hostId,row.kind,row.path])
+    const previous=known.get(row.id)
+    // An old action or selection may still carry this raw ID after a host vanishes.
+    known.set(row.id,previous===undefined || previous===key ? key : null)
+    if (distinct.has(key) && (!knownHost(row.hostId) || !row.path)) {
+      known.set(row.id,null)
+      distinct.set(randomUUID(),row)
+    } else if (!distinct.has(key) || row.hidden) distinct.set(key,row)
+  }
+  const projects:NativeProject[]=[]
+  const readOnly:{row:NativeProject; id:string}[]=[]
+  for (const [key,row] of distinct) {
+    if (known.get(row.id)===null || row.id.startsWith('paired:') || row.id.startsWith('native:')) {
+      const suffix=knownHost(row.hostId) && row.path ? createHash('sha256').update(key).digest('hex') : randomUUID()
+      readOnly.push({row,id:'native:'+suffix})
+    } else projects.push(row)
+  }
+  return {projects,readOnly,truncated:directory.truncated}
+}
+
+export function nativeRuntimeCheckout(project:Project) { return runtimeCheckouts.get(project) }
 
 function label(value: string | null | undefined, width: number) {
   // Drop path-bearing labels in full: native paths may contain spaces.
@@ -35,7 +78,17 @@ export async function readWorkspaceProject(orca:OrcaWorkerApi, workspaceId?:stri
   const {workspaces,truncated}=await orca.host.call('workspace.list')
   const owners=workspaceOwners(workspaces)
   if (!owners.has(id) && truncated) throw new Error('Active workspace lookup is incomplete.')
-  return owners.get(id) ?? null
+  const owner=owners.get(id)
+  if (!owner) return null
+  const directory=await readNativeDirectory(orca)
+  if (directory.projects.some(p=>p.id===owner)) return owner
+  const matches=directory.readOnly.filter(({row})=>row.id===owner)
+  if (matches.length) {
+    const match=matches[0]
+    return matches.length===1 && !directory.truncated && knownHost(match.row.hostId) && match.row.path ? match.id : null
+  }
+  if (directory.truncated) throw new Error('Active project lookup is incomplete.')
+  return null
 }
 
 const histories = new WeakMap<OrcaWorkerApi, NativeTurnHistory>()
@@ -80,7 +133,7 @@ export function readProjectInventory(orca: OrcaWorkerApi, readName?:()=>Promise<
 async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, readName?:()=>Promise<string|undefined>,
   readLinks?:()=>Promise<LinkedIssueBinder>, localOnly=false): Promise<ProjectInventory> {
   const [directory, listing, localStation, bindIssue] = await Promise.all([
-    orca.host.call('project.list').catch(() => null),
+    readNativeDirectory(orca).catch(() => null),
     orca.host.call('workspace.list').catch(() => null),
     readName?.().then(name=>name ? {name,at:Date.now()} : undefined).catch(()=>undefined),
     readLinks?.().catch(()=>undefined)
@@ -90,19 +143,34 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
   if (!directory) return {projects: [], partial: true, directoryPartial: true, nativeSessions, nativeSessionsPartial: true}
 
   const incomplete = !listing || listing.truncated
-  const projects: ProjectInventory['projects'] = directory.projects.map(({id, name, kind, hostId, hidden}) => ({
-    id, name, kind, local: hostId === 'local', hidden: hidden === true,
-    workspaces: incomplete ? null : 0, working: incomplete ? null : 0, waiting: incomplete ? null : 0,
-    partial: incomplete
-  }))
-  await addPickerFolders(directory.projects.map(({path,hostId},i)=>({project:projects[i],path,host:hostId,onThisMachine:hostId==='local'})))
-  const byId = new Map(projects.map(project => [project.id, project]))
+  const entries=[...directory.projects.map(row=>({row,id:row.id})),...directory.readOnly]
+  const projects:Project[]=[]
+  const byId=new Map<string,Project|null>()
+  for (const {row,id} of entries) {
+    const {name,kind,hostId,hidden,path}=row
+    const project:Project={id,name,kind,local:hostId==='local',hidden:hidden===true,
+      workspaces:incomplete ? null : 0,working:incomplete ? null : 0,waiting:incomplete ? null : 0,partial:incomplete}
+    if (id!==row.id) project.readOnly=true
+    projects.push(project)
+    byId.set(row.id,byId.has(row.id) ? null : project)
+    if (hostId?.startsWith('runtime:') && hostId!=='runtime:unresolved-owner') {
+      runtimeCheckouts.set(project,{host:hostId,path})
+    }
+  }
+  await addPickerFolders(entries.map(({row:{path,hostId}},i)=>({project:projects[i],path,host:knownHost(hostId),onThisMachine:hostId==='local'})))
   const directoryPartial = directory.truncated || !!listing?.workspaces.some(
-    workspace => !!workspace.projectId && !byId.has(workspace.projectId)
+    workspace => !!workspace.projectId && !byId.get(workspace.projectId)
   )
   if (!listing) return {projects, ...(localStation ? {localStation} : {}), partial: true, directoryPartial, nativeSessions, nativeSessionsPartial: true}
 
   let partial = directory.truncated || incomplete
+  for (const [i,{row}] of entries.entries()) {
+    if (byId.get(row.id)===null) {
+      const project=projects[i]
+      project.working=project.waiting=project.workspaces=null
+      project.partial=partial=true
+    }
+  }
   const jobs: {project: ProjectInventory['projects'][number]; workspaceId: string; workspaceName: string;
     branch?: string; local: boolean | null; forecastEligible: boolean; linkedIssue?: NativeSession['linkedIssue']}[] = []
   const owners = workspaceOwners(listing.workspaces)
@@ -121,7 +189,7 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
       partial = true
       continue
     }
-    if (owners.get(workspace.id)!==project.id) {
+    if (owners.get(workspace.id)!==workspace.projectId) {
       // agents.list takes only the workspace ID, so its reply cannot identify the owning project.
       project.workspaces = project.working = project.waiting = null
       project.partial = partial = true
@@ -134,7 +202,7 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
     }
     workspaceIds.add(workspace.id)
     if (project.workspaces !== null) project.workspaces++
-    const forecastEligible=project.local && project.kind==='git' && !project.hidden &&
+    const forecastEligible=project.local && !project.readOnly && project.kind==='git' && !project.hidden &&
       workspace.hostId==='local' && workspace.kind==='worktree'
     if (localOnly && !forecastEligible) {
       if (project.local && project.kind==='git' && !project.hidden &&
@@ -255,7 +323,7 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
     }
   }
   await Promise.all(Array.from({length: Math.min(8, jobs.length)}, countAgents))
-  for (const p of projects) if (p.local && !incomplete && !uncertain.has(p.id)) p.localWorking=localCounts.get(p.id)?.size ?? 0
+  for (const p of projects) if (p.local && !p.readOnly && !incomplete && !uncertain.has(p.id)) p.localWorking=localCounts.get(p.id)?.size ?? 0
   await history?.observe(nativeSessions.flatMap(row => observations.get(row) ?? []))
   let bytes = Buffer.byteLength(JSON.stringify({projects, partial, directoryPartial})) + 128
   for (const [index, session] of nativeSessions.entries()) {
@@ -267,7 +335,7 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
   }
   const result = {projects, ...(localStation ? {localStation} : {}), partial, directoryPartial, nativeSessions, nativeSessionsPartial: partial || nativeSessionsPartial}
   if (!incomplete && !directoryPartial) {
-    localCoverage.set(result, new Set(projects.filter(p => p.local && !uncertain.has(p.id) && !omitted.has(p.id)).map(p => p.id)))
+    localCoverage.set(result, new Set(projects.filter(p => p.local && !p.readOnly && !uncertain.has(p.id) && !omitted.has(p.id)).map(p => p.id)))
   }
   return result
 }

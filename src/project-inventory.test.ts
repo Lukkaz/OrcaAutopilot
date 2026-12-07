@@ -36,11 +36,12 @@ test('focused workspace resolves its native project ID independently of labels a
   const host=mock(async method=>{
     calls.push(method)
     if (method==='workspace.readContext') return focus && {workspaceId:focus}
+    if (method==='project.list') return {projects:[{id:'remote'},{id:'local'}],truncated:false}
     return {workspaces:[{id:focus,projectId:'remote',project:'Studio'},{id:'other',projectId:'local',project:'Studio'},
       {id:'standalone',projectId:null},{id:'duplicate',projectId:'x'},{id:'duplicate',projectId:'y'}]}
   })
   assert.equal(await readWorkspaceProject(host,'other'),'local')
-  assert.deepEqual(calls,['workspace.list'])
+  assert.deepEqual(calls,['workspace.list','project.list'])
   assert.equal(await readWorkspaceProject(host),'remote')
   for (const id of ['standalone','duplicate','removed']) assert.equal(await readWorkspaceProject(host,id),null)
   focus=null
@@ -74,11 +75,22 @@ test('a repeated workspace ID only resolves focus and activity for an unambiguou
 
 test('a focused workspace missing from a truncated list is retried',async()=>{
   let truncated=true
-  const host=mock(async()=>({truncated,workspaces:truncated ? [] : [{id:'active',projectId:'studio'}]}))
+  const host=mock(async method=>method==='project.list' ? {projects:[{id:'studio'}],truncated:false} :
+    {truncated,workspaces:truncated ? [] : [{id:'active',projectId:'studio'}]})
   await assert.rejects(()=>readWorkspaceProject(host,'active'),/incomplete/)
   truncated=false
   assert.equal(await readWorkspaceProject(host,'active'),'studio')
   assert.equal(await readWorkspaceProject(host,'removed'),null)
+})
+
+test('identical paths on unresolved native hosts preserve separate registrations',async()=>{
+  const row={...projects[0],hostId:'runtime:unresolved-owner'}
+  const host=mock(async method=>method==='project.list' ?
+    {projects:[row,row,{...row,id:'next'}],truncated:false} : {workspaces:[],truncated:false})
+  const view=await readProjectInventory(host)
+  assert.equal(new Set(view.projects.map(p=>p.id)).size,3)
+  assert.equal(view.projects.filter(p=>p.readOnly).length,2)
+  assert.ok(view.projects.every(p=>!p.pickerAliasOf))
 })
 
 test('counts all native agents by exact project across folders, hosts and hidden projects', async () => {
