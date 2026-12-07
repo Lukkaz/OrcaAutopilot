@@ -37,6 +37,17 @@ function name(value: unknown) {
   return typeof value === 'string' ? display(value, 120).trim() : ''
 }
 
+function repoHost(repo: Record<string, unknown>): string | null {
+  const {executionHostId, connectionId} = repo
+  if (executionHostId != null) {
+    return typeof executionHostId === 'string' && executionHostId.trim() ? executionHostId : null
+  }
+  if (connectionId == null) return 'local'
+  if (typeof connectionId !== 'string' || !connectionId.trim()) return null
+  try { return 'ssh:' + encodeURIComponent(connectionId) }
+  catch { return null } // Malformed Unicode in a legacy connection ID.
+}
+
 async function readDirectory(query: Query, now: () => number): Promise<Directory> {
   const deadline = now() + scanTimeout
   // The saved environment directory is local to the CLI. Its rows can include pairing
@@ -79,8 +90,9 @@ async function readDirectory(query: Query, now: () => number): Promise<Directory
             kind:repo.kind==='folder' ? 'folder' : 'git',local:false,hidden:false,
             workspaces:null,working:null,waiting:null,partial:true}
           rows.push(project)
-          const host=repo.executionHostId ?? (typeof repo.connectionId==='string' && repo.connectionId ? 'ssh:'+encodeURIComponent(repo.connectionId) : 'local')
-          folders.push({project,path:repo.path,host:typeof host==='string' ? host : null})
+          const host = repoHost(repo)
+          if (host === null) partial = true
+          folders.push({project, path: repo.path, host})
         }
         await addPickerFolders(folders)
         listings.set(serverId, rows)
@@ -89,17 +101,21 @@ async function readDirectory(query: Query, now: () => number): Promise<Directory
   }
   await Promise.all(Array.from({length: Math.min(maxConcurrentServers, servers.size)}, readServer))
 
-  const projects: Directory['projects'] = []
-  let bytes = 2
-  // Preserve directory order regardless of which host answered first.
-  for (const serverId of servers.keys()) {
-    for (const row of listings.get(serverId) ?? []) {
-      bytes += Buffer.byteLength(JSON.stringify(row)) + 1
-      if (bytes > maxBytes) return {projects, partial: true}
-      projects.push(row)
+  const rows = Array.from(servers.keys()).flatMap(id => listings.get(id) ?? [])
+  const retained = new Set<string>()
+  let bytes = Buffer.byteLength(JSON.stringify({projects: [], partial: false}))
+  // Give distinct picker entries the budget first. Restore directory order for the caller.
+  for (const aliases of [false, true]) {
+    for (const row of rows) {
+      if (Boolean(row.pickerAliasOf) !== aliases) continue
+      if (row.pickerAliasOf && !retained.has(row.pickerAliasOf)) continue
+      const cost = Buffer.byteLength(JSON.stringify(row)) + (retained.size ? 1 : 0)
+      if (bytes + cost > maxBytes) { partial = true; continue }
+      bytes += cost
+      retained.add(row.id)
     }
   }
-  return {projects, partial}
+  return {projects: rows.filter(row => retained.has(row.id)), partial}
 }
 
 export function createSharedProjectReader(query: Query = queryOrca, now: () => number = Date.now) {

@@ -94,3 +94,52 @@ test('four timed-out servers leave time to list a fifth', async () => {
   assert.equal(result.partial,true)
   assert.deepEqual(result.projects.map(p=>p.sharedServer),['online'])
 })
+
+test('bounded shared inventory retains distinct projects and only aliases with a returned target', async () => {
+  const aliases = Array.from({length: 400}, (_, i) => ({...orchard, id: 'copy-' + i, displayName: '園'.repeat(100)}))
+  const canonical = {...orchard, id: 'first', displayName: 'Atlas'}
+  const distinct = {...canonical, id: 'other', path: '/private/other/checkout'}
+  const read = createSharedProjectReader(async args => args[0] === 'environment'
+    ? ok({environments: [env('one', 'Studio'), env('two', 'Studio')]})
+    : ok({repos: args[3] === 'one' ? [...aliases, canonical, distinct] : [canonical]}))
+  const result = JSON.parse(JSON.stringify(await read())) as Awaited<ReturnType<typeof read>>
+  assert.equal(result.partial, true)
+  assert.deepEqual(result.projects.filter(p => !p.pickerAliasOf).map(p => p.id),
+    ['paired:one:first', 'paired:one:other', 'paired:two:first'])
+  const retained = result.projects.filter(p => p.pickerAliasOf)
+  assert.ok(retained.length > 0 && retained.length < aliases.length)
+  assert.ok(retained.every(p => p.pickerAliasOf === 'paired:one:first'))
+  assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 48 * 1024)
+})
+
+test('malformed host identities leave registrations selectable and preserve healthy rows', async () => {
+  const repos = [
+    {...orchard, id: 'a'},
+    {...orchard, id: 'b', connectionId: 12},
+    {...orchard, id: 'c', connectionId: '\ud800'},
+    {...orchard, id: 'd', connectionId: 'machine'},
+    {...orchard, id: 'e', executionHostId: 'ssh:machine'},
+    {...orchard, id: 'f', kind: 'folder'},
+    {...orchard, id: 'g', path: '/elsewhere/checkout'},
+  ]
+  const result = await createSharedProjectReader(async args => args[0] === 'environment'
+    ? ok({environments: [env('one')]}) : ok({repos}))()
+  assert.equal(result.partial, true)
+  assert.deepEqual(result.projects.map(p => [p.id, p.pickerAliasOf ?? null]),
+    repos.map(r => ['paired:one:' + r.id, r.id === 'e' ? 'paired:one:d' : null]))
+})
+
+test('shared JSON responses isolate failed hosts and carry only directory fields across the boundary', async () => {
+  const replies: Record<string, unknown> = {
+    broken: {ok: false, result: {repos: [orchard]}},
+    malformed: ok({repos: {}}),
+    good: ok({repos: [{...orchard, connectionId: 'private-host', upstream: 'private-url'}], totalCount: 2})
+  }
+  const result = await createSharedProjectReader(async args => args[0] === 'environment'
+    ? ok({environments: Object.keys(replies).map(id => ({...env(id), endpoints: ['private-endpoint']}))})
+    : replies[args[3]])()
+  assert.deepEqual(JSON.parse(JSON.stringify(result)), {partial: true, projects: [{
+    id: 'paired:good:orchard-id', name: 'Orchard', kind: 'git', sharedServer: 'good',
+    local: false, hidden: false, workspaces: null, working: null, waiting: null, partial: true, folderLabel: 'checkout'
+  }]})
+})
