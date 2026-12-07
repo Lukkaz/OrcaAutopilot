@@ -91,10 +91,27 @@ export function recordForecasts(saved:IssuedForecast[],activity:RepositoryActivi
     const last=records.find(r=>r.pull===pr.number && r.issue===pr.branchIssue && r.stage===stage)
     if (last && (last.at>=at || last.checkpointModel===pr.checkpointModel && last.gateState===key && (!key || last.head===pr.head) && last.eta===point && last.low===model?.etaLow && last.high===model?.etaHigh &&
       last.simpleEta===pr.repositoryMedian?.eta && last.modelEta===(pr.originalModelEta ?? model?.eta))) continue
-    records.push({pull:pr.number,issue:pr.branchIssue,opened:pr.createdAt,at,stage,...(pr.checkpointModel && {checkpointModel:pr.checkpointModel}),...(key && {gateState:key,head:pr.head,remaining:pr.goalSteps?.remaining}),
-      ...(model ? {source:pr.usedRepositoryMedian ? 'repository' as const : 'model' as const,
-        modelEta:pr.originalModelEta ?? model.eta,...(pr.repositoryMedian && {simpleEta:pr.repositoryMedian.eta}),eta:model.eta,low:model.etaLow,high:model.etaHigh} :
-        prior ? {source:'earlier' as const,eta:prior.eta} : {})})
+    const record:IssuedForecast={pull:pr.number,issue:pr.branchIssue,opened:pr.createdAt,at,stage}
+    if (pr.checkpointModel) record.checkpointModel=pr.checkpointModel
+    if (key) {
+      record.gateState=key
+      record.head=pr.head
+      if (pr.goalSteps?.remaining!==undefined) record.remaining=pr.goalSteps.remaining
+    }
+    if (model) {
+      record.source=pr.usedRepositoryMedian ? 'repository' : 'model'
+      record.modelEta=pr.originalModelEta ?? model.eta
+      record.eta=model.eta
+      if (pr.repositoryMedian) record.simpleEta=pr.repositoryMedian.eta
+      if (model.etaLow!==undefined && model.etaHigh!==undefined) {
+        record.low=model.etaLow
+        record.high=model.etaHigh
+      }
+    } else if (prior) {
+      record.source='earlier'
+      record.eta=prior.eta
+    }
+    records.push(record)
   }
   const recent=records.sort((a,b)=>b.at-a.at).slice(0,256)
   // Each PR contributes one vote, from the earliest retained observation in the window.

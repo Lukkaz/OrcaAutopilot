@@ -201,6 +201,33 @@ test('reads current-head milestones for a blocked review and rejects mismatched 
   assert.equal((await readSteps()).goalSteps?.remaining,undefined)
 })
 
+test('activity and its forecast journal are JSON-safe with CI only, review only or neither',async()=>{
+  const {current,at}=linkedPullFixture()
+  for (const gates of ['ci','review','neither']) {
+    const reviewDecision=gates==='review' ? 'APPROVED' : null
+    const commits={...commit(head,gates==='ci' ? [{...successful,name:'unit',completedAt:at(2)}] : []),totalCount:1}
+    const fetch=async(args:string[])=>{
+      const fields=args[5].includes('query MilestoneDetails') ? {
+        milestoneBase:{name:'main',branchProtectionRule:null,refUpdateRule:null,rules:page([])},
+        p12:{number:12,headRefOid:head,reviewDecision,author:current.author,milestoneCommits:commits,
+          milestoneReviews:{...page([]),totalCount:0},milestoneHeadEvents:page([])}
+      } : {...repo,open:page([{...current,commits,reviewDecision}]),merged:page([{...pull,number:13,mergedAt:at(1)}]),goalHistory:{nodes:[]}}
+      return JSON.stringify({data:{viewer:{id:'V'},repository:{...fields,id:'R',nameWithOwner:'team/repo'}}})
+    }
+    let journal:unknown
+    const activity=await readRepositoryActivity('team/repo',fetch,{repositoryId:'R',viewerId:'V',branches:[],records:[],
+      save:async()=>{},journal:{records:[],save:async rows=>{journal=rows}}})
+    assert.deepEqual(activity.pulls.map(pr=>pr.number),[12,13])
+    assert.deepEqual(activity.issues.map(issue=>issue.number),[7])
+    const steps=activity.pulls[0].goalSteps!
+    assert.equal(steps.ci,gates==='ci' ? 'passed' : undefined)
+    assert.equal(steps.review,gates==='review' ? 'passed' : undefined)
+    assert.deepEqual(activity,JSON.parse(JSON.stringify(activity)))
+    assert.ok(Array.isArray(journal) && journal.length===1)
+    assert.deepEqual(journal,JSON.parse(JSON.stringify(journal)))
+  }
+})
+
 test('carries an earlier estimate, caches verified older timelines and scores closure after the PR leaves the feed',async()=>{
   const {now,at,sample,current,history}=linkedPullFixture()
   const archive:NonNullable<import('./pre-pr-estimate').PrePrRead['archive']>={}

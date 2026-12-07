@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.30
+
+- Fixed the Live task pipeline failing to load Open PRs, Issues and Merged when a pull request has CI checks and no review, or a review and no checks. The selected project and the All projects overview now omit absent milestone data from their replies to Orca.
+
 ## 0.1.29
 
 - Branch progress tracks required CI checks and review approvals on the current PR head. A failed check or a request for changes can stall progress while the work is repaired.

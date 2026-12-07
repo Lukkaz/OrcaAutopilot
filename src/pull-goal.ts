@@ -264,7 +264,7 @@ export function pullGoalModel(repository:string, defaultBranch:string, rawOpenPr
     if (forecast) return {...model,goalForecastRange:{...forecast,cohort:'checkpoint',issueStartedAt:started,censored:broad.censored}}
   }
   if (candidate?.range || checkedRange) return {...model,goalForecastRange:candidate?.range ?? checkedRange}
-  if (oldIssue) return {goalSteps:model.goalSteps,goalForecastReason:'stale'}
+  if (oldIssue) return {goalForecastReason:'stale',...(model.goalSteps && {goalSteps:model.goalSteps})}
   const range=historicalRange(intake,opened,started,observedAt,'similar-intake')
   if (range && age<=7*day && range.samples>=intake.durations.length/4) {
     // Bound the empirical median by putting each unresolved peer at its last observed age
