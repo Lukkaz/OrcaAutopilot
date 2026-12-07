@@ -242,7 +242,11 @@ function fillTimeline(row:OverviewProject, tasks:DashboardTask[], activity:Repos
       // Reserve compact evidence first. A full timeline row replaces its reservation.
       // This keeps an older active branch visible without adding it to recent activity.
       let evidenceBudget=Math.floor(budget/3)-48
-      function reserve<T extends object,U>(item:T, compact:U, target:Map<T,U>) {
+      function reserve<T extends object,U extends object>(item:T, compact:U, target:Map<T,U>) {
+        // Orca validates these projected rows before serializing them for the panel.
+        for (const key of Object.keys(compact) as (keyof U)[]) {
+          if (compact[key]===undefined) delete compact[key]
+        }
         const bytes=size(compact)
         if (bytes>evidenceBudget) return
         target.set(item,compact)

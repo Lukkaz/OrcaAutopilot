@@ -1,5 +1,11 @@
 # Implementation status
 
+## Live task pipeline with optional CI and review data
+
+On Windows with Orca 1.4.287 and Node 26.12.1, the 0.1.29 reader at `68899ac` returned a nested `undefined` review state for open PRs that had CI data only. Orca's panel response validator rejected the entire activity result, including valid issue and merged PR rows. In a live read of the affected local project, the 0.1.30 reader passed that same validator. One observation returned two open PRs, the first 40 issues and 20 merged PRs. Both issue and merged-PR continuation requests succeeded.
+
+Run `npm run verify` for the regression cases. They exercise CI only, review only, and neither gate, and compare the repository response, forecast records and compact overview rows with their JSON round trips.
+
 ## Author, gate and repository timing at minute 20
 
 The model at `ed42057` predicts when a PR will close its verified linked issue. During the 20-to-40-minute checkpoint it combines two estimates of remaining time. The first uses verified issue-closing PRs that survived the target age, matching draft, review, author and issue intake timing. The second uses the wider same-repository, default-base merge history. It weights comparable merges by author, opening hour, weekday versus weekend and recency, then adds the observed median lag from merge to issue closure. The strength of this estimate depends on its effective sample size. The model combines the estimates on a logarithmic scale and adjusts for a change in repository pace when at least 17 qualifying closures are available.

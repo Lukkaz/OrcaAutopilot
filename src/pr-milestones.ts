@@ -137,7 +137,13 @@ export function milestoneEstimate(raw:unknown,policy:GatePolicy,at:number,peers:
   if (!current) return
   const evidence=(['ci','review'] as const).filter(k=>current[k])
   const parts=credits(current,policy)
-  const steps:Steps={ci:current.ci?.state,review:current.review?.state,requiredCI:policy.known && policy.checks.length>0,requiredReview:policy.known && (policy.approvals>0 || policy.specialReview),basis:'steps'}
+  const steps:Steps={
+    requiredCI:policy.known && policy.checks.length>0,
+    requiredReview:policy.known && (policy.approvals>0 || policy.specialReview),
+    basis:'steps'
+  }
+  if (current.ci) steps.ci=current.ci.state
+  if (current.review) steps.review=current.review.state
   if (evidence.length) steps.policyKey=createHash('sha256').update(JSON.stringify([
     policy.known,policy.approvals,policy.specialReview,policy.checks.map(c=>[c.name,c.app]).sort()
   ])).digest('hex').slice(0,16)

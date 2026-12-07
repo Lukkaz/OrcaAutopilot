@@ -83,6 +83,7 @@ test('a busy recent timeline preserves older branch evidence without duplicating
   assert.deepEqual(result.branchEvidence?.pulls.map(p=>[p.headRefName,p.branchIssue,p.goalChecklist?.completed]),[['feature',40,2]])
   assert.deepEqual(result.branchEvidence?.issues.map(i=>i.number),[25,26])
   assert.equal(Object.hasOwn(result.branchEvidence!.pulls[0],'title'),false)
+  assert.deepEqual(observed,JSON.parse(JSON.stringify(observed)))
 })
 
 test('a first-time reader sees a named peer and its claim-bound remaining work without scheduler setup',async()=>{
