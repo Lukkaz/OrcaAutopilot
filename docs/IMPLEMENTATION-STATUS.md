@@ -1,5 +1,11 @@
 # Implementation status
 
+## Project picker folder labels
+
+At `d0ab418`, the dropdown and project search show one option for registrations of the same folder on the same host and of the same project kind. Separate checkouts with matching project names show the shortest distinguishing folder suffix. A focused workspace keeps its exact registration for repository reads and actions. Entries without enough folder information stay individually selectable.
+
+On Windows with Orca 1.4.287 and Node 26.12.1, `orca plugin test <fixture>` mounted the picker with a live local Git registration, an additional registration for the same directory, and a separate temporary directory. The duplicate produced one option and the separate directory added a second option with a folder label. No host registrations were changed. `npm ci` and `npm run verify` passed 609 plugin tests, 18 script tests, five panel renders and TypeScript checks.
+
 ## Live task pipeline with optional CI and review data
 
 On Windows with Orca 1.4.287 and Node 26.12.1, the 0.1.29 reader at `68899ac` returned a nested `undefined` review state for open PRs that had CI data only. Orca's panel response validator rejected the entire activity result, including valid issue and merged PR rows. In a live read of the affected local project, the 0.1.30 reader passed that same validator. One observation returned two open PRs, the first 40 issues and 20 merged PRs. Both issue and merged-PR continuation requests succeeded.
