@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.31
+
+- The project picker shows one entry when multiple registrations point to the same folder on the same host. Separate checkouts with the same name get readable folder labels. Searching by a visible registration's alternate name finds the same entry. Slow filesystem lookups have a 250 ms budget per refresh.
+- Reselecting a project keeps the focused registration for repository actions. Repeated workspace records resolve to their project when they agree. If they disagree, the dashboard leaves the workspace's activity unassigned.
+- Large paired project directories keep distinct projects ahead of duplicate registrations. A malformed host identifier no longer hides the rest of that server's projects.
+
 ## 0.1.30
 
 - Fixed the Live task pipeline failing to load Open PRs, Issues and Merged when a pull request has CI checks and no review, or a review and no checks. The selected project and the All projects overview now omit absent milestone data from their replies to Orca.
