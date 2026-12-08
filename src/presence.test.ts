@@ -2,7 +2,7 @@ import { assert, test } from 'orca/testing'
 import { Buffer } from 'node:buffer'
 import { readFile } from 'node:fs/promises'
 import { currentNames, maxPresenceAgents, maxPresenceBranches, presenceChangeInterval, presenceInterval, syncPresence } from './presence'
-import { localWorkstationName } from './worker-observability'
+import { workstationNames } from './worker-observability'
 
 const id = '11111111-1111-4111-8111-111111111111'
 const head = 'a'.repeat(40)
@@ -21,13 +21,24 @@ test('reading a missing presence branch never creates it', async () => {
 test('only the explicit machineName of the unique native local host supplies its name',async()=>{
   const local={kind:'local',id:'local',machineName:'Studio 2',name:'this machine'}
   const paired={kind:'environment',id:'peer',machineName:'Other'}
-  const from=(hosts:unknown[])=>localWorkstationName(async()=>JSON.stringify({ok:true,result:{hosts}}))
+  const from=(hosts:unknown[])=>workstationNames(async()=>JSON.stringify({ok:true,result:{hosts}})).then(names=>names.get('local'))
   assert.equal(await from([paired,local]),'Studio 2')
   for (const rows of [[paired],[local,local],[{...local,machineName:undefined}],...[
     '',' too long ','x'.repeat(65),'C:/Users/private','ghp_private','x\u202ey','x\ny',id
   ].map(machineName=>[{...local,machineName}])]) assert.equal(await from(rows),undefined)
-  assert.equal(await localWorkstationName(async()=>{throw new Error('Access denied')}),undefined)
-  assert.equal(await localWorkstationName(async()=>'{"ok":false}'),undefined)
+  assert.equal((await workstationNames(async()=>{throw new Error('Access denied')})).get('local'),undefined)
+  assert.equal((await workstationNames(async()=>'{"ok":false}')).get('local'),undefined)
+})
+
+test('native host labels are scoped to exact SSH targets and saved Orca environments',async()=>{
+  const rows=[
+    {kind:'ssh',id:'same/host',name:'Design server'},{kind:'environment',id:'same/host',name:'Build server'},
+    {kind:'ssh',id:'duplicate',name:'One'},{kind:'ssh',id:'duplicate',name:'Two'},
+    {kind:'ssh',id:'invalid',name:'user@private.example'},{kind:'ssh',id:'\ud800',name:'Bad identifier'},
+    {kind:'local',id:'local',machineName:'Laptop'}
+  ]
+  const names=await workstationNames(async()=>JSON.stringify({ok:true,result:{hosts:rows}}))
+  assert.deepEqual([...names],[['ssh:same%2Fhost','Design server'],['runtime:same%2Fhost','Build server'],['local','Laptop']])
 })
 
 test('name sharing writes a separately scoped report atomically with its anonymous heartbeat',async()=>{

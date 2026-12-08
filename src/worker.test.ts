@@ -126,7 +126,7 @@ for (const { guardedQueue, mode } of scenarios) test('runs ' + mode + ' with gua
       sharedProjectReader:()=>async()=>({partial:true,projects:[{id:'paired:north:orchard',name:'Orchard',kind:'git',
         sharedServer:'North',local:false,hidden:false,partial:true,workspaces:null,working:null,waiting:null}]}),
       revealOperatorPanel:async ()=>{},
-      localName: async()=>localName,
+      hostNames: async()=>new Map([['local',localName]]),
       repositoryActivity: async repo=>{
         activityReads++
         if (redirectDuringRead) origin='wrong/checkout'

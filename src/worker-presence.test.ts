@@ -46,7 +46,7 @@ async function desktop(board:Board,storage:Record<string,JsonValue>={},inventory
   const unused=()=>{throw new Error('Unavailable scheduler configuration')}
   const worker=await mountWorker({default(orca){
     runtime=register(orca,{
-      origin:async path=>origins[path],localName:async()=>name,
+      origin:async path=>origins[path],hostNames:async()=>new Map([['local',name]]),
       readLinks:async()=>workspace=>{
         const number=inventory.issues?.[workspace.id]
         if (number) return {repository:'team/a',number}

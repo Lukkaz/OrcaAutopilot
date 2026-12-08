@@ -124,6 +124,7 @@ test('same-folder aliases on a paired server stay separate from its SSH registra
   for (const server of ['one','two']) {
     const [duplicate,other,first]=projects.filter(p=>p.sharedServer===server)
     assert.equal(duplicate.pickerAliasOf,first.id)
+    assert.equal(duplicate.folderLabel,first.folderLabel)
     assert.equal(other.pickerAliasOf,undefined)
     assert.equal(first.folderLabel,'atlas')
   }
