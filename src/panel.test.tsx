@@ -1161,11 +1161,33 @@ test('shared server projects can be selected and searched by server without chan
   assert.deepEqual(actions,[])
   assert.deepEqual(repoReads,[])
   assert.ok(overviewReads.every(id=>!id))
-  await chooseProject(view,'Orchard')
+  await chooseProject(view,'Orchard (This machine)')
   assert.equal(view.valueOf(projectSelect),'project:one')
   assert.ok(view.find(activityButton))
   assert.deepEqual(view.errors,[])
   await view.unmount()
+})
+
+test('separate checkouts show their server and folder in the dropdown and search',async()=>{
+  const native={...local,name:'Atlas',folderLabel:'atlas'}
+  const paired={...native,id:'paired:one',local:false,sharedServer:'Build server'}
+  const ssh={...native,id:'ssh-project',local:false,pickerServer:'Design server',folderLabel:'studio-copy'}
+  const view=await mount(panel,{host:mockHost({requests:{
+    'dashboard.inventory':()=>({projects:[native,paired,ssh],localStation:{name:'Laptop',at:Date.now()},partial:false}),
+    'dashboard.get':()=>fresh,'dashboard.overview':()=>({projects:[],partial:false,observedAt:1})
+  }})})
+  try {
+    const choices=view.find(projectSelect)!.props.options as {value:string;label:string}[]
+    const entries=choices.filter(o=>o.value.startsWith('project:'))
+    assert.deepEqual(entries.map(o=>o.label),['Atlas (Build server · atlas)','Atlas (Design server · studio-copy)','Atlas (Laptop · atlas)'])
+    for (const entry of entries) {
+      await view.select(projectSelect,'search')
+      await view.type(projectField,entry.label,{replace:true})
+      assert.ok(view.find(projectOption(entry.label)))
+      await view.submit(projectField)
+      assert.equal(view.valueOf(projectSelect),entry.value)
+    }
+  } finally {await view.unmount()}
 })
 
 test('disconnected same-named servers keep live search labels and emergency stop targets unambiguous',async()=>{
@@ -1184,7 +1206,7 @@ test('disconnected same-named servers keep live search labels and emergency stop
   const view=await mount(panel,{host})
   const options=()=>view.find(projectSelect)!.props.options as {value:string;label:string}[]
   try {
-    await chooseProject(view,'Atlas (Studio) (north/atlas)')
+    await chooseProject(view,'Atlas (Studio · north/atlas)')
     directory={projects:[south,native],partial:true,directoryPartial:true}
     await view.press({label:'Refresh'})
     assert.equal(view.valueOf(projectSelect),'project:'+north.id)
@@ -1208,7 +1230,7 @@ test('disconnected same-named servers keep live search labels and emergency stop
   const reloaded=await mount(panel,{host})
   try {
     assert.equal(reloaded.valueOf(projectSelect),'all')
-    await chooseProject(reloaded,'Atlas (Studio)')
+    await chooseProject(reloaded,'Atlas (Studio · north/atlas)')
     assert.equal(reloaded.valueOf(projectSelect),'project:'+north.id)
     assert.deepEqual(repositoryReads,[])
   } finally {await reloaded.unmount()}
@@ -1239,7 +1261,7 @@ test('a shared selection stays on its server when a refresh groups it with a nat
     assert.deepEqual(registrations,[])
     assert.deepEqual(actions,[])
     await view.select(projectSelect,'all')
-    await chooseProject(view,'Atlas')
+    await chooseProject(view,'Atlas (This machine)')
     assert.equal(view.valueOf(projectSelect),'project:'+native.id)
     assert.deepEqual(registrations,[native.id])
     assert.deepEqual(actions,[{type:'selectRepository',repositoryId:native.id}])
@@ -1295,20 +1317,20 @@ test('both names of a proven paired checkout find its selected route after the s
     'dashboard.workspaceProject':()=>null,'dashboard.overview':()=>({projects:[],partial:false,observedAt:1})
   }})})
   try {
-    await chooseProject(view,'Atlas (Backup studio)')
+    await chooseProject(view,'Atlas (Backup studio · shipping)')
     directory={projects:[other,{...mirror,pickerAliasOf:east.id},east],partial:false}
     await view.press({label:'Refresh'})
     const options=view.find(projectSelect)!.props.options as {label:string;value:string}[]
     assert.equal(options.filter(o=>o.value.startsWith('project:')).length,2)
     await view.select(projectSelect,'search')
     await view.type(projectField,'east studio')
-    const current=projectOption('Atlas (Backup studio)')
+    const current=projectOption('Atlas (Backup studio · shipping)')
     assert.ok(view.find(current)?.props.current)
     await view.press(current)
     assert.equal(view.valueOf(projectSelect),'project:'+mirror.id)
     assert.ok(view.find({text:'Atlas is shared by Backup studio.'}))
     await view.select(projectSelect,'all')
-    await chooseProject(view,'Atlas (East studio) (shipping)')
+    await chooseProject(view,'Atlas (East studio · shipping)')
     directory={projects:[],partial:true,directoryPartial:true}
     await view.post('dashboard.inventoryChanged',directory)
     directory={projects:[mirror,other],partial:true,directoryPartial:true}
@@ -1318,7 +1340,7 @@ test('both names of a proven paired checkout find its selected route after the s
     const live=view.find(projectSelect)!.props.options as {value:string;label:string}[]
     assert.deepEqual(live.filter(o=>o.value.startsWith('project:')).map(o=>o.value).sort(),
       ['project:'+mirror.id,'project:'+other.id].sort())
-    await chooseProject(view,'Atlas (Backup studio)')
+    await chooseProject(view,'Atlas (Backup studio · shipping)')
     assert.equal(view.valueOf(projectSelect),'project:'+mirror.id)
   } finally {await view.unmount()}
 })
@@ -1403,7 +1425,7 @@ test('an unavailable paired selection keeps its server identity and refreshes on
     await view.post('dashboard.inventoryChanged',directory(false))
     assert.ok(view.find({text:'Orchard Tools is unavailable on Studio.'}))
     assert.deepEqual(reads,['inventory','inventory','inventory'])
-    await chooseProject(view,'Example')
+    await chooseProject(view,'Example (This machine)')
     assert.ok(view.find(activityButton))
     assert.ok(reads.includes('activity'))
     assert.deepEqual(view.errors,[])
@@ -1430,13 +1452,13 @@ test('the first interaction is a native dropdown; browsing and optional search p
   }
   const browse = () => view.find(projectSelect)?.props.options as {value:string;label:string}[]
   const search = () => view.select(projectSelect,'search')
-  const expected = ['All','all (local Git)','alpha (local Git)','Alpha (remote Git)','Example','project 2','Project 10']
+  const expected = ['All','all (This machine)','Alpha (Remote server)','alpha (This machine)','Example (This machine)','project 2 (This machine)','Project 10 (This machine)']
   assert.equal(view.find(projectField),null)
   assert.equal(view.valueOf(projectSelect),'all')
   assert.deepEqual(browse().map(item=>item.label),[...expected,'Search all projects…'])
   await view.post('dashboard.inventoryChanged',{projects:[...projects].reverse(),partial:false})
   assert.deepEqual(browse().map(item=>item.label),[...expected,'Search all projects…'])
-  await chooseProject(view,'Project 10')
+  await chooseProject(view,'Project 10 (This machine)')
   assert.equal(view.valueOf(projectSelect),'project:ten')
   await chooseProject(view,'All')
 
@@ -1445,7 +1467,7 @@ test('the first interaction is a native dropdown; browsing and optional search p
   assert.deepEqual(options(),expected)
   await type(' PROJect ')
   assert.equal(view.find({text:'Read-only project view.'}),null)
-  assert.deepEqual(options(),['project 2','Project 10'])
+  assert.deepEqual(options(),['project 2 (This machine)','Project 10 (This machine)'])
   await view.submit(projectField)
   assert.equal(view.valueOf(projectSelect),'project:two')
   assert.equal(view.find(projectField),null)
@@ -1458,7 +1480,7 @@ test('the first interaction is a native dropdown; browsing and optional search p
 
   await search()
   await type('ALPHA')
-  await view.press(projectOption('Alpha (remote Git)'))
+  await view.press(projectOption('Alpha (Remote server)'))
   assert.equal(view.valueOf(projectSelect),'project:z')
   await search()
   await type('absent')
@@ -1469,7 +1491,7 @@ test('the first interaction is a native dropdown; browsing and optional search p
   assert.equal(view.valueOf(projectSelect),'project:z')
   await search()
   assert.equal(view.valueOf(projectField),'')
-  assert.equal(view.find(projectOption('Alpha (remote Git)'))?.props.current,true)
+  assert.equal(view.find(projectOption('Alpha (Remote server)'))?.props.current,true)
 
   await type('all')
   await view.press(projectOption('All'))
@@ -1625,25 +1647,25 @@ test('Tasks restores the exact alias beyond the native limit even when its sibli
 })
 
 test('an unavailable selected shared alias leaves its surviving registration selectable',async()=>{
-  const primary={...local,id:'remote1',name:'Atlas',sharedServer:'Office',local:false}
+  const primary={...local,id:'remote1',name:'Atlas',sharedServer:'Office',folderLabel:'delivery',local:false}
   const alias={...primary,id:'remote2',pickerAliasOf:primary.id}
   const view=await mount(panel,{host:mockHost({requests:{
     'dashboard.inventory':()=>({projects:[alias],partial:true}),'dashboard.get':()=>fresh,
     'dashboard.overview':()=>({projects:[],partial:false,observedAt:1})
   }})})
   try {
-    await chooseProject(view,'Atlas (Office)')
+    await chooseProject(view,'Atlas (Office · delivery)')
     await view.post('dashboard.inventoryChanged',{projects:[primary],partial:true,directoryPartial:true})
     assert.equal(view.valueOf(projectSelect),'project:remote2')
     assert.ok(view.find({text:'Atlas is unavailable on Office.'}))
     const options=view.find(projectSelect)!.props.options as {value:string;label:string}[]
-    assert.deepEqual(options.filter(o=>o.value.startsWith('project:')),[{label:'Atlas (Office)',value:'project:remote1'}])
-    assert.equal(view.find(projectSelect)?.props.placeholder,'Atlas (Office)')
+    assert.deepEqual(options.filter(o=>o.value.startsWith('project:')),[{label:'Atlas (Office · delivery)',value:'project:remote1'}])
+    assert.equal(view.find(projectSelect)?.props.placeholder,'Atlas (Office · delivery)')
     await view.select(projectSelect,'search')
     await view.type(projectField,'atlas')
     const list=view.find({type:'List',label:'Matching projects'})!
     const matches=view.findAll({type:'ListItem'}).filter(item=>item.path.startsWith(list.path+'/'))
-    assert.deepEqual(matches.map(row=>row.label),['Atlas (Office)'])
+    assert.deepEqual(matches.map(row=>row.label),['Atlas (Office · delivery)'])
     assert.equal(matches[0].props.current,false)
     await view.submit(projectField)
     assert.equal(view.valueOf(projectSelect),'project:remote1')

@@ -109,7 +109,7 @@ export function projectPresenceInventory(inventory: ProjectInventory, projectId:
   return {complete, sessions: [...agents.values()]}
 }
 
-export function readProjectInventory(orca: OrcaWorkerApi, readName?:()=>Promise<string|undefined>,
+export function readProjectInventory(orca: OrcaWorkerApi, readHosts?:()=>Promise<ReadonlyMap<string,string>|undefined>,
   readLinks?:()=>Promise<LinkedIssueBinder>, localOnly=false): Promise<ProjectInventory> {
   const pending = activeReads.get(orca) ?? {}
   if (pending.full) return pending.full
@@ -121,7 +121,7 @@ export function readProjectInventory(orca: OrcaWorkerApi, readName?:()=>Promise<
   }
   const slot=localOnly ? 'local' : 'full'
   const scan=(pending.local ?? Promise.resolve()).catch(()=>undefined)
-    .then(()=>scanInventory(orca, history, readName, readLinks, localOnly)).finally(()=>{
+    .then(()=>scanInventory(orca, history, readHosts, readLinks, localOnly)).finally(()=>{
       delete pending[slot]
       if (!pending.full && !pending.local) activeReads.delete(orca)
     })
@@ -130,14 +130,16 @@ export function readProjectInventory(orca: OrcaWorkerApi, readName?:()=>Promise<
   return scan
 }
 
-async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, readName?:()=>Promise<string|undefined>,
+async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, readHosts?:()=>Promise<ReadonlyMap<string,string>|undefined>,
   readLinks?:()=>Promise<LinkedIssueBinder>, localOnly=false): Promise<ProjectInventory> {
-  const [directory, listing, localStation, bindIssue] = await Promise.all([
+  const [directory, listing, hostNames, bindIssue] = await Promise.all([
     readNativeDirectory(orca).catch(() => null),
     orca.host.call('workspace.list').catch(() => null),
-    readName?.().then(name=>name ? {name,at:Date.now()} : undefined).catch(()=>undefined),
+    readHosts?.().catch(()=>undefined),
     readLinks?.().catch(()=>undefined)
   ])
+  const localName=hostNames?.get('local')
+  const localStation=localName ? {name:localName,at:Date.now()} : undefined
   const nativeSessions: NativeSession[] = []
   if (!directory || !listing) await history?.observe([])
   if (!directory) return {projects: [], partial: true, directoryPartial: true, nativeSessions, nativeSessionsPartial: true}
@@ -150,6 +152,8 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
     const {name,kind,hostId,hidden,path}=row
     const project:Project={id,name,kind,local:hostId==='local',hidden:hidden===true,
       workspaces:incomplete ? null : 0,working:incomplete ? null : 0,waiting:incomplete ? null : 0,partial:incomplete}
+    const server=hostId && !project.local && knownHost(hostId) && hostNames?.get(hostId)
+    if (server) project.pickerServer=server
     if (id!==row.id) project.readOnly=true
     projects.push(project)
     byId.set(row.id,byId.has(row.id) ? null : project)

@@ -183,17 +183,22 @@ async function readDirectory(query: Query, now: () => number, history: RouteHist
   const folders = Array.from(servers.keys()).flatMap(id => listings.get(id) ?? [])
   await addPickerFolders(folders)
   const rows = folders.map(row => row.project)
-  const retained = new Set<string>()
+  const retained = new Map<string, string | undefined>()
   let bytes = Buffer.byteLength(JSON.stringify({projects: [], partial: false}))
   // Give distinct picker entries the budget first. Restore directory order for the caller.
   for (const aliases of [false, true]) {
     for (const row of rows) {
       if (Boolean(row.pickerAliasOf) !== aliases) continue
-      if (row.pickerAliasOf && !retained.has(row.pickerAliasOf)) continue
+      if (row.pickerAliasOf) {
+        if (!retained.has(row.pickerAliasOf)) continue
+        // A selected alternate route keeps its public folder caption through a disconnect.
+        const folder = retained.get(row.pickerAliasOf)
+        if (folder) row.folderLabel = folder
+      }
       const cost = Buffer.byteLength(JSON.stringify(row)) + (retained.size ? 1 : 0)
       if (bytes + cost > maxBytes) { partial = true; continue }
       bytes += cost
-      retained.add(row.id)
+      retained.set(row.id, row.folderLabel)
     }
   }
   const directory = {projects: rows.filter(row => retained.has(row.id)), partial}

@@ -82,18 +82,31 @@ export function workstationName(value:unknown): value is string {
     display(value,64)===value && !/^(?:[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}|[a-f\d]{16,})$/i.test(value)
 }
 
-export async function localWorkstationName(read = async () => {
+export async function workstationNames(read = async () => {
   // host list is explicitly local-only. The CLI refuses --environment local on this command.
   const {stdout}=await promisify(execFile)(orcaExecutable(),['host','list','--json'],
     {windowsHide:true,timeout:5000,maxBuffer:256*1024})
   return stdout
-}):Promise<string|undefined> {
+}):Promise<ReadonlyMap<string,string>> {
+  const names=new Map<string,string>()
+  const seen=new Set<string>()
   try {
     const reply=JSON.parse(await read())
-    if (reply.ok!==true || !Array.isArray(reply.result?.hosts)) return
-    const local=reply.result.hosts.filter((host:{kind?:string; id?:string}|null)=>host?.kind==='local' && host.id==='local')
-    if (local.length===1 && workstationName(local[0].machineName)) return local[0].machineName
-  } catch { /* An unsupported CLI, timeout or unreadable inventory leaves the name unknown. */ }
+    if (reply.ok!==true || !Array.isArray(reply.result?.hosts)) return names
+    for (const row of reply.result.hosts) {
+      if (!row || typeof row.id!=='string' || !row.id || row.id.length>256 || !row.id.isWellFormed()) continue
+      let host:string
+      if (row.kind==='local' && row.id==='local') host='local'
+      else if (row.kind==='environment') host='runtime:'+encodeURIComponent(row.id)
+      else if (row.kind==='ssh') host='ssh:'+encodeURIComponent(row.id)
+      else continue
+      const label=host==='local' ? row.machineName : row.name
+      if (seen.has(host)) names.delete(host)
+      else if (workstationName(label)) names.set(host,label)
+      seen.add(host)
+    }
+  } catch { /* Names are optional when the local host directory is unavailable. */ }
+  return names
 }
 
 export function memory() {

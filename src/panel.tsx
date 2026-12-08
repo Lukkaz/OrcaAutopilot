@@ -1566,6 +1566,10 @@ function selectedWork(project:Project|undefined, workflows:{repository?:string;t
 const searchProjectsLabel='Search all projects…'
 const normalizeProjectText=(text:string)=>text.trim().toLocaleLowerCase(env.locale).normalize('NFD').replace(/\p{M}/gu,'')
 
+function checkoutCaption(project:Project,server:string,folder?:string) {
+  return project.name+' ('+[server,folder].filter(Boolean).join(' · ')+')'
+}
+
 function projectOptions(projects:Project[],selected:string|null,unavailable?:Project) {
   const focused=read(focusedProject)
   const names=new Intl.Collator(env.locale,{sensitivity:'base',numeric:true})
@@ -1581,17 +1585,23 @@ function projectOptions(projects:Project[],selected:string|null,unavailable?:Pro
     const siblings=read(projectSelection)?.offlineSiblings
     if (!groups.has(key) && !projects.some(p=>siblings?.has(p.id))) groups.set(key,[unavailable])
   }
+  const showHosts=projects.some(p=>!p.local && !p.hidden) || !!(unavailable && !unavailable.local)
+  const localServer=freshWorkstationName() ?? 'This machine'
   const choices=Array.from(groups,([key,group])=>{
     const primary=group.find(p=>p.id===key && !p.hidden) ?? group.find(p=>!p.hidden) ?? group[0]
     const active=group.find(p=>p.id===selected) ?? group.find(p=>p.id===focused && !p.hidden) ?? primary
     // A folder can have native and paired routes. The caption must describe the active route.
     const project=active.sharedServer===primary.sharedServer ? primary : active
-    const name=project.sharedServer ? project.name+' ('+project.sharedServer+')' : project.name
+    const paired=group.filter(p=>p.sharedServer && !p.hidden)
+    const pairedFolder=paired.find(p=>p.folderLabel)?.folderLabel
+    const folder=project.sharedServer ? project.folderLabel ?? pairedFolder : project.folderLabel ?? primary.folderLabel ?? pairedFolder
+    const server=project.sharedServer ?? project.pickerServer ?? (project.local ? localServer : paired[0]?.sharedServer ?? 'Remote server')
+    const name=showHosts || project.sharedServer ? checkoutCaption(project,server,folder) : project.name
     const location=(project.local ? 'local ' : 'remote ')+(project.kind==='git' ? 'Git' : 'folder')
     const aliases=group.filter(p=>!p.hidden && p.id!==project.id)
       .flatMap(p=>p.sharedServer ? [p.name,p.sharedServer] : [p.name])
-    const folder=project.folderLabel ?? primary.folderLabel
-    return {id:primary.id,name,folder,location,aliases,value:'project:'+active.id,label:name}
+    return {id:primary.id,name,folder:showHosts || project.sharedServer ? undefined : folder,
+      location,aliases,value:'project:'+active.id,label:name}
   }).sort((a,b)=>names.compare(a.name,b.name) || names.compare(a.folder ?? '',b.folder ?? '') ||
     a.id.localeCompare(b.id))
 
@@ -1650,8 +1660,9 @@ function projectPicker(projects: Project[], selected: string | null, unavailable
       visible[visible.length-1] = {value:committed.value,label:committed.label}
     if (overflow) visible.splice(1,0,search)
     else visible.push(search)
-    const placeholder=unavailable?.sharedServer ? unavailable.name+' ('+unavailable.sharedServer+')' :
-      unavailable?.name ?? 'Project unavailable'
+    const placeholder=unavailable && !unavailable.local
+      ? checkoutCaption(unavailable,unavailable.sharedServer ?? unavailable.pickerServer ?? 'Remote server',unavailable.folderLabel)
+      : unavailable?.name ?? 'Project unavailable'
     return <Select key={current} label="Orca project" labelHidden value={current} placeholder={placeholder} options={visible}
       onChange={value=>{returnVersion++;return value==='search' ? set(projectMenu,{query:'',page:0}) : choose(value)}}/>
   }

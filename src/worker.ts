@@ -23,7 +23,7 @@ import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import type { AutomationMode, TaskRepository, DashboardAction, DashboardSnapshot, DashboardTask, Station } from './protocol'
 import { registerOperatorCommands, sameRepository } from './operator-commands'
 import { GitHub } from './github'
-import { availableAgents, boundDashboard, localWorkstationName, memory, readLedger, workstationName } from './worker-observability'
+import { availableAgents, boundDashboard, workstationNames, memory, readLedger, workstationName } from './worker-observability'
 import { metadata, requireClaimPaths, type RoleAgents } from './metadata'
 import type { IssueOwnership } from './issue-ownership'
 import type { PipelineRun } from './pipeline'
@@ -150,7 +150,7 @@ function presenceActivity({assigned,name,branches,branchesPartial,workingAgents}
 type Adapters = {
   sharedProjectReader?: typeof createSharedProjectReader
   revealOperatorPanel?: (signal:AbortSignal)=>Promise<void>
-  localName?: ()=>Promise<string|undefined>
+  hostNames?: ()=>Promise<ReadonlyMap<string,string>>
   readLinks?:typeof readLinkedIssueBinder
   collector?:typeof createCollectionScheduler
   repositoryActivity?: (repo:string,tracking?:PrePrRead)=>Promise<RepositoryActivity>
@@ -231,7 +231,7 @@ export async function readObservationIdentity(repo:string,gh:(args:string[])=>Pr
 const defaults: Adapters = {
   sharedProjectReader:createSharedProjectReader,
   readLinks:readLinkedIssueBinder, collector:createCollectionScheduler,
-  localName: localWorkstationName,
+  hostNames: workstationNames,
   repositoryActivity: (repo,tracking) => readRepositoryActivity(repo,undefined,tracking),
   issuePage: readRepositoryIssuePage,
   mergedPage: readRepositoryMergedPage,
@@ -306,9 +306,11 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
   let activeScope: {project:string;consent:string;status:Status} | undefined
   let tail = Promise.resolve()
   const presenceKey = (project:string) => 'presence.v2.' + taskKey(project,'','consent')
+  async function hostNames() {
+    if (orca.grantedCapabilities.includes('workspace:read')) return adapters.hostNames?.().catch(()=>undefined)
+  }
   async function localName() {
-    if (!orca.grantedCapabilities.includes('workspace:read')) return
-    const name=await adapters.localName?.().catch(()=>undefined)
+    const name=(await hostNames())?.get('local')
     if (workstationName(name)) return name
   }
   function savedConsent(value:JsonValue):PresenceConsent|undefined {
@@ -1250,7 +1252,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
   let inventoryDirty=true
   let readingInventory: Promise<ProjectInventory> | undefined
   function inventory(localOnly=false) {
-    const scan=readProjectInventory(orca,localName,adapters.readLinks ? cachedLinks : undefined,localOnly)
+    const scan=readProjectInventory(orca,hostNames,adapters.readLinks ? cachedLinks : undefined,localOnly)
     if (scan!==readingInventory) {
       inventoryDirty=false
       lastInventoryAt=Date.now()

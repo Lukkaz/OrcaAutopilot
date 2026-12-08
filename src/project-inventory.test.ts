@@ -83,6 +83,15 @@ test('a focused workspace missing from a truncated list is retried',async()=>{
   assert.equal(await readWorkspaceProject(host,'removed'),null)
 })
 
+test('native checkout labels use the registered host name and keep private IDs out of the picker',async()=>{
+  const rows=['local','ssh:office','runtime:office','runtime:unresolved-owner'].map((hostId,i)=>({...projects[0],id:'project-'+i,hostId}))
+  const host=mock(async method=>method==='project.list' ? {projects:rows,truncated:false} : {workspaces:[],truncated:false})
+  const names=new Map([['local','Laptop'],['ssh:office','Design server'],['runtime:office','Build server'],['runtime:unresolved-owner','Ambiguous']])
+  const view=await readProjectInventory(host,async()=>names)
+  assert.equal(view.localStation?.name,'Laptop')
+  assert.deepEqual(view.projects.map(p=>p.pickerServer),[undefined,'Design server','Build server',undefined])
+})
+
 test('identical paths on unresolved native hosts preserve separate registrations',async()=>{
   const row={...projects[0],hostId:'runtime:unresolved-owner'}
   const host=mock(async method=>method==='project.list' ?
