@@ -1,5 +1,13 @@
 # Implementation status
 
+## Long-running dashboard sessions
+
+At `df9a930`, `orca plugin test <fixture>` on Windows with Orca 1.4.299 and Node 26.12.1 mounted the production panel and held a workspace lookup open during a burst of 242 notifications. On 0.1.33 that burst started 242 concurrent lookups. The patched panel peaked at one, then read the newest pending workspace. Separate tests covered a manual project selection, a cleared workspace, a failed lookup and panel disposal.
+
+A mounted test advanced the clock by 90 minutes while posting changed snapshots, inventory updates, workspace notifications and 180 half-minute wakes. After the panel became hidden, those events triggered zero renders and zero workspace lookups. On reveal, the latest project caption and emergency-stop control appeared. Only the newly focused project requested repository activity and overview data after its delayed lookup finished. Other mounted cases covered a paired checkout being renamed and disconnected, and three changes of repository identity while hidden.
+
+Orca separately corrected the desktop suspension watchdog in [Orca PR #60328](https://github.com/stablyai/orca/pull/60328). The plugin tests exercise its own request and rendering behavior with a simulated clock.
+
 ## Project picker across Orca servers
 
 At `bd0a9a1`, `orca plugin test <fixture>` on Windows with Orca 1.4.287 and Node 26.12.1 mounted the picker with registrations from this machine and one live paired server. Two Atlas checkouts shared a Git remote and folder basename. In 0.1.32 the local option displayed only the project name. With the fix, both choices included their respective server and folder, searching the remote caption selected its exact registration, and it stayed selected through a simulated disconnect and reconnect. Fixtures also checked named SSH targets, colliding server names, unavailable folder hints and alternate routes to one checkout.

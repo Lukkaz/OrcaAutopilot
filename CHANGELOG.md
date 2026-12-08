@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.34
+
+- Workspace changes now share one active lookup. When several changes arrive together, the panel follows the latest workspace and preserves any project selection made in the meantime.
+- A hidden dashboard keeps the latest project and repository observations without repainting on every update. When the dashboard resumes after a workspace switch, it refreshes the newly focused project.
+
 ## 0.1.33
 
 - When the picker lists checkouts on multiple machines, each choice shows its server and folder, including when both folders have the same name. The dropdown and search use the same labels. Verified alternate routes still share one choice.
