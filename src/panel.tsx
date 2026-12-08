@@ -297,8 +297,8 @@ function inventoryUpdate(value: ProjectInventory) {
   // Keep the latest host heartbeat for expiry checks without repainting the same connected workstation.
   const prior=previous?.localStation && value.localStation
     ? {...previous,localStation:{...previous.localStation,at:value.localStation.at}} : previous
-  inventoryStore.replace(value,!samePayload(prior,value) || !!freshnessChanged(lastInventoryAt,now) ||
-    stationVisible(previous,lastInventoryAt)!==stationVisible(value,now))
+  inventoryStore.replace(value,panelVisible() && (!samePayload(prior,value) || !!freshnessChanged(lastInventoryAt,now) ||
+    stationVisible(previous,lastInventoryAt)!==stationVisible(value,now)))
   lastInventoryAt=now
   if (read(inventoryError)) set(inventoryError,'')
   const followup=observationsStarted && selected && eligibleRepository(before)!==eligibleRepository(after)
@@ -567,8 +567,8 @@ function receive(next: DashboardSnapshot) {
   const current=read(snapshot)
   if (current && next.revision<current.revision) return
   const report=read(overview)
-  snapshotStore.replace(next,!current || !samePayload(snapshotContent(current),snapshotContent(next)) ||
-    !samePayload(workflowContent(current,report),workflowContent(next,report)))
+  snapshotStore.replace(next,panelVisible() && (!current || !samePayload(snapshotContent(current),snapshotContent(next)) ||
+    !samePayload(workflowContent(current,report),workflowContent(next,report))))
   let followup:Promise<void>|undefined
   if (next.repositoryId && next.repositoryId===read(selectedProject)) {
     const cachedOrigin=read(repositoryRead)?.activity?.repository.toLowerCase()
@@ -624,16 +624,16 @@ async function request(action?: Extract<DashboardAction,{type:'emergencyStop'|'s
 }
 
 function followWorkspace(ctx:PanelContext, initialVersion:number) {
-  let sequence=0
+  type FocusChange={workspaceId:string|null|undefined;version:number;switched:boolean}
+  let pending:FocusChange|undefined
   let lastWorkspace:string|null|undefined
   let focused:string|null|undefined
   let shown:string|null|undefined
   let lookingUp=false
-  let retryLookup=false
   let selectionAtRead=initialVersion
   function sync() {
     const directory=read(inventory)
-    if (ctx.signal.aborted || !panelVisible() || !directory || focused===undefined || lookingUp) return
+    if (ctx.signal.aborted || !panelVisible() || !directory || focused===undefined || pending) return
     const entry=directory.projects.find(p=>p.id===focused)
     if (focused && !entry && directory.directoryPartial && shown===focused) return
     const id=entry && !entry.hidden ? entry.id : null
@@ -646,44 +646,59 @@ function followWorkspace(ctx:PanelContext, initialVersion:number) {
       void alignSelectedProfile()
     }
   }
-  async function observe(workspaceId:string|null|undefined) {
-    // Terminal changes also fire workspace.changed. An opaque ID can be
-    // reused here. An omitted ID needs a fresh lookup inside the worker.
-    if (workspaceId!==undefined && lastWorkspace===workspaceId) return
-    const switched=lastWorkspace!==undefined && workspaceId!==undefined && lastWorkspace!==workspaceId
-    lastWorkspace=workspaceId
-    retryLookup=false
-    const following=selectionAtRead===returnVersion
-    const version=switched ? ++returnVersion : returnVersion
-    // A workspace switch fences Tasks returns immediately. Keep following if
-    // both workspaces turn out to belong to the same registration.
-    if (following) selectionAtRead=version
-    const ticket=++sequence
-    lookingUp=true
-    let project:string|null
-    try {
-      project=workspaceId===null ? null : await plugin.request('dashboard.workspaceProject',workspaceId ? {workspaceId} : {})
-    } catch {
-      if (ticket!==sequence || ctx.signal.aborted) return
-      lookingUp=false
-      lastWorkspace=undefined
-      retryLookup=true
-      return
-    }
-    if (ticket!==sequence || ctx.signal.aborted) return
-    lookingUp=false
+  function accept(project:string|null,change:FocusChange) {
     if (focused===project) {sync();return}
-    const first=focused===undefined && !switched
-    selectionAtRead=first ? initialVersion : version
-    if (!first && !switched && version===returnVersion) selectionAtRead=++returnVersion
+    const first=focused===undefined && !change.switched
+    selectionAtRead=first ? initialVersion : change.version
+    if (!first && !change.switched && change.version===returnVersion) selectionAtRead=++returnVersion
     focused=project
     shown=undefined
     sync()
-    if (project && read(inventory) && !read(inventory)?.projects.some(p=>p.id===project)) void refreshInventory()
+    if (project && panelVisible() && read(inventory) && !read(inventory)?.projects.some(p=>p.id===project)) void refreshInventory()
+  }
+  async function resolvePending() {
+    if (lookingUp || !pending || ctx.signal.aborted || !panelVisible()) return
+    lookingUp=true
+    try {
+      while (pending && !ctx.signal.aborted && panelVisible()) {
+        const change:FocusChange=pending
+        let project:string|null
+        try {
+          project=await plugin.request('dashboard.workspaceProject',change.workspaceId ? {workspaceId:change.workspaceId} : {})
+        } catch {
+          if (pending!==change) continue
+          // Resolve the current context on the next inventory wake, keeping the original selection fence.
+          lastWorkspace=undefined
+          change.workspaceId=undefined
+          return
+        }
+        if (ctx.signal.aborted || !panelVisible()) return
+        if (pending!==change) continue
+        pending=undefined
+        accept(project,change)
+      }
+    } finally { lookingUp=false }
+  }
+  async function observe(workspaceId:string|null|undefined) {
+    // Terminal changes may omit the workspace ID. Keep only the latest event behind an active read.
+    if (ctx.signal.aborted || (workspaceId!==undefined && lastWorkspace===workspaceId)) return
+    const switched=lastWorkspace!==undefined && workspaceId!==undefined && lastWorkspace!==workspaceId
+    lastWorkspace=workspaceId
+    const following=selectionAtRead===returnVersion
+    const version=switched ? ++returnVersion : returnVersion
+    if (following) selectionAtRead=version
+    const change={workspaceId,switched,version}
+    if (workspaceId===null) {
+      pending=undefined
+      accept(null,change)
+      return
+    }
+    pending=change
+    await resolvePending()
   }
   syncFocusedProject=()=>{
-    sync()
-    if (retryLookup) void observe(undefined)
+    if (pending) void resolvePending()
+    else sync()
   }
   let initial:Promise<void>|undefined
   ctx.subscriptions.push(on('workspace.changed',({context})=>{ initial=observe(context===null ? null : context.workspaceId) }))
@@ -1706,6 +1721,8 @@ function projectPicker(projects: Project[], selected: string | null, unavailable
 }
 
 export default function Panel() {
+  // A visibility change repaints the newest observations without replacing the mounted controls while hidden.
+  if (operatorPanel) read(operatorPanel.visible)
   const coordinator = read(snapshot)
   const report=read(overview)
   const current=coordinator && !newerRepository(coordinator,report) ? coordinator : null
