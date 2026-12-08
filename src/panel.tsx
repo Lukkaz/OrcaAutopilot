@@ -623,7 +623,7 @@ async function request(action?: Extract<DashboardAction,{type:'emergencyStop'|'s
   }
 }
 
-function followWorkspace(ctx:PanelContext, initialVersion:number) {
+function followWorkspace(ctx:PanelContext, initialVersion:number, settled:()=>void) {
   type FocusChange={workspaceId:string|null|undefined;version:number;switched:boolean}
   let pending:FocusChange|undefined
   let lastWorkspace:string|null|undefined
@@ -677,7 +677,10 @@ function followWorkspace(ctx:PanelContext, initialVersion:number) {
         pending=undefined
         accept(project,change)
       }
-    } finally { lookingUp=false }
+    } finally {
+      lookingUp=false
+      settled()
+    }
   }
   async function observe(workspaceId:string|null|undefined) {
     // Terminal changes may omit the workspace ID. Keep only the latest event behind an active read.
@@ -703,12 +706,13 @@ function followWorkspace(ctx:PanelContext, initialVersion:number) {
   let initial:Promise<void>|undefined
   ctx.subscriptions.push(on('workspace.changed',({context})=>{ initial=observe(context===null ? null : context.workspaceId) }))
   // Some panel mounts attach to a host that already has a workspace open.
-  return initial ?? observe(undefined)
+  return {ready:initial ?? observe(undefined),get resolving(){return lookingUp}}
 }
 
 export function setup(ctx: PanelContext) {
   panelVersion++
   operatorPanel=ctx
+  lastVisibleTree=undefined
   inventoryVersion++
   readingRepository=false
   readingOverview=false
@@ -737,9 +741,13 @@ export function setup(ctx: PanelContext) {
   resetTimelineActions()
   set(projectMenu,null)
   set(drawer,null)
+  let focus:ReturnType<typeof followWorkspace>|undefined
+  let refreshAfterFocus=false
   function refreshDue() {
     if (ctx.signal.aborted || ctx!==operatorPanel || !panelVisible()) return
     if (!observationsStarted) { start();return }
+    if (focus?.resolving) {refreshAfterFocus=true;return}
+    refreshAfterFocus=false
     const now=Date.now()
     const interval=refreshInterval(now)
     if (!readingOverview && (overviewScope!==read(selectedProject) || now-lastOverviewRequest >= (read(overviewError)?idleRefreshMs:interval))) void refreshOverview()
@@ -764,17 +772,16 @@ export function setup(ctx: PanelContext) {
   resetOperatorSelection()
   set(taskPage,0)
   const version=++returnVersion
-  let focus:Promise<void>|undefined
   let returning:Promise<TasksReturnResult|null>|undefined
   let starting=false
   function start() {
     if (starting || observationsStarted || !panelVisible()) return
     starting=true
     const directory=refreshInventory()
-    focus ??= followWorkspace(ctx,version)
+    focus ??= followWorkspace(ctx,version,()=>{if (refreshAfterFocus) refreshDue()})
     returning ??= plugin.request('dashboard.takeTasksReturn').catch(()=>null)
     void request()
-    void Promise.all([returning,directory,focus]).then(([back])=>{
+    void Promise.all([returning,directory,focus.ready]).then(([back])=>{
       if (ctx.signal.aborted || operatorPanel!==ctx) return
       starting=false
       if (!panelVisible()) return
@@ -817,6 +824,7 @@ export function setup(ctx: PanelContext) {
     pendingProfile=null
     const prior=binding
     operatorPanel=null
+    lastVisibleTree=undefined
     binding=null
     openGeneration++
     panelVersion++
@@ -1720,9 +1728,15 @@ function projectPicker(projects: Project[], selected: string | null, unavailable
   </Stack>
 }
 
+let lastVisibleTree:ReturnType<typeof dashboardTree>|undefined
 export default function Panel() {
-  // A visibility change repaints the newest observations without replacing the mounted controls while hidden.
-  if (operatorPanel) read(operatorPanel.visible)
+  // While hidden, subscribe only to visibility and retain the mounted controls.
+  if (operatorPanel && !read(operatorPanel.visible)) return lastVisibleTree ?? <Box key="autopilot"/>
+  lastVisibleTree=dashboardTree()
+  return lastVisibleTree
+}
+
+function dashboardTree() {
   const coordinator = read(snapshot)
   const report=read(overview)
   const current=coordinator && !newerRepository(coordinator,report) ? coordinator : null

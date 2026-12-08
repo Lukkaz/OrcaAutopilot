@@ -573,14 +573,25 @@ test('a hidden panel stays quiet for 90 minutes and restores current state and w
   Date.now=()=>now
   const projects=[local,{...local,id:'two',name:'Other'}]
   const calls:(string|undefined)[]=[]
+  const scopes:{overview:(string|undefined)[]; repository:string[]}={overview:[],repository:[]}
+  let entered!:()=>void,release!:()=>void
+  const waiting=new Promise<void>(resolve=>{entered=resolve})
+  const gate=new Promise<void>(resolve=>{release=resolve})
   let view:Awaited<ReturnType<typeof mount>>|undefined
   try {
     view=await mount({...panel,default:()=>{renders++;return panel.default()}},{host:mockHost({requests:{
       'dashboard.inventory':()=>({projects,partial:false}),'dashboard.get':()=>({...fresh,status:'Running'}),
-      'dashboard.overview':()=>({projects:[],observedAt:now,partial:false}),
-      'dashboard.workspaceProject':({workspaceId})=>{calls.push(workspaceId);return workspaceId==='last' ? 'two' : 'one'},
-      'dashboard.repositoryActivity':()=>ordinary()
+      'dashboard.overview':input=>{scopes.overview.push(input?.projectId);return {projects:[],observedAt:now,partial:false}},
+      'dashboard.workspaceProject':async({workspaceId})=>{
+        calls.push(workspaceId)
+        if (workspaceId!=='last') return 'one'
+        entered()
+        await gate
+        return 'two'
+      },
+      'dashboard.repositoryActivity':input=>{scopes.repository.push(input.projectId);return ordinary()}
     }})})
+    scopes.overview.length=scopes.repository.length=0
     await view.setVisible(false)
     const before=renders
     for (let tick=1;tick<=180;tick++) {
@@ -596,12 +607,69 @@ test('a hidden panel stays quiet for 90 minutes and restores current state and w
     await view.setVisible(true)
     assert.ok((view.find(projectSelect)!.props.options as {label:string}[]).some(p=>p.label==='Example 180'))
     assert.ok(view.find({text:'Emergency stop'}))
-    await view.post('dashboard.inventoryWake',null)
+    const waking=view.post('dashboard.inventoryWake',null)
+    await waiting
+    await new Promise(resolve=>setTimeout(resolve,0))
+    assert.deepEqual(scopes,{overview:[],repository:[]})
+    release()
+    await waking
+    await new Promise(resolve=>setTimeout(resolve,0))
+    assert.deepEqual(scopes,{overview:['two'],repository:['two']})
     assert.deepEqual(calls,[undefined,'last'])
     assert.equal(view.valueOf(projectSelect),'project:two')
     assert.ok(view.find({text:'Emergency stop · Example'}))
     assert.deepEqual(view.errors,[])
-  } finally {Date.now=clock;await view?.unmount()}
+  } finally {release();Date.now=clock;await view?.unmount()}
+})
+
+test('a hidden paired selection retains its last caption through a rename and disconnect without repainting',async()=>{
+  const paired={...local,id:'paired:atlas',name:'Atlas',sharedServer:'Studio',local:false,folderLabel:'atlas'}
+  let directory:ProjectInventory={projects:[paired],partial:false}
+  let renders=0
+  const view=await mount({...panel,default:()=>{renders++;return panel.default()}},{host:mockHost({requests:{
+    'dashboard.inventory':()=>directory,'dashboard.get':()=>fresh,'dashboard.workspaceProject':()=>null,
+    'dashboard.overview':()=>({projects:[],partial:false,observedAt:1})
+  }})})
+  try {
+    await view.select(projectSelect,'project:'+paired.id)
+    await view.setVisible(false)
+    const before=renders
+    for (const name of ['Atlas north','Atlas release']) {
+      directory={projects:[{...paired,name}],partial:false}
+      await view.post('dashboard.inventoryChanged',directory)
+    }
+    directory={projects:[],partial:true,directoryPartial:true}
+    await view.post('dashboard.inventoryChanged',directory)
+    assert.equal(renders,before)
+    await view.setVisible(true)
+    assert.ok(view.find({text:'Atlas release is unavailable on Studio.'}))
+    assert.equal(view.valueOf(projectSelect),'project:'+paired.id)
+    assert.equal(view.find(projectSelect)?.props.placeholder,'Atlas release (Studio · atlas)')
+    assert.deepEqual(view.errors,[])
+  } finally {await view.unmount()}
+})
+
+test('repository identity changes while hidden defer rendering and refresh the current origin on resume',async()=>{
+  const initial:DashboardSnapshot={...fresh,status:'Running',issueRepository:{projectId:local.id,fullName:'studio/tools',nodeId:'old'}}
+  let renders=0,reads=0
+  const view=await mount({...panel,default:()=>{renders++;return panel.default()}},{host:mockHost({requests:{
+    'dashboard.inventory':()=>inventory,'dashboard.get':()=>initial,'dashboard.workspaceProject':()=>local.id,
+    'dashboard.overview':()=>({projects:[],partial:false,observedAt:1}),
+    'dashboard.repositoryActivity':()=>{reads++;return ordinary()}
+  }})})
+  try {
+    await view.setVisible(false)
+    const before=renders,previousReads=reads
+    for (let i=1;i<=3;i++) await view.post('dashboard.changed',{...initial,revision:i+1,
+      controls:['emergencyStop'],issueRepository:{...initial.issueRepository!,nodeId:'new-'+i}})
+    assert.equal(renders,before)
+    assert.equal(reads,previousReads)
+    await view.setVisible(true)
+    await view.post('dashboard.inventoryWake',null)
+    assert.equal(reads,previousReads+1)
+    assert.ok(view.find({text:'Emergency stop'}))
+    assert.deepEqual(view.errors,[])
+  } finally {await view.unmount()}
 })
 
 test('an unavailable workspace lookup preserves manual browsing through inventory retry',async()=>{
