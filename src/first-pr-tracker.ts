@@ -224,10 +224,13 @@ export class FirstPrTracker {
       // Fit only after applying the whole batch, using strictly earlier enrollments.
       for (const {row} of verified) {
         if (row.confirmed!==queryAt || !working.has(branchKey(row))) continue
-        const forecast=firstPrForecast(row,rows,knownAt)
-        if (!forecast) continue
-        row.latest=forecast
-        row.issued ??=forecast
+        const estimate=firstPrForecast(row,rows,knownAt)
+        if (!estimate) continue
+        row.latest=estimate.forecast
+        if (!row.issued) {
+          row.issued=estimate.forecast
+          row.baselineEta=estimate.baselineEta
+        }
       }
     }
     if (JSON.stringify(rows)!==beforeLookup) await this.storage.save(key,rows)

@@ -15,6 +15,7 @@ export type FirstPrEpisode={
   end?:'existing'|'opened'|'censored'|'unknown'
   outcome?:{id:string; at:number; state:'OPEN'|'CLOSED'|'MERGED'}
   issued?:FirstPrForecast
+  baselineEta?:number
   latest?:FirstPrForecast
   errorMs?:number
 }
@@ -48,6 +49,7 @@ export function readFirstPrEpisodes(raw:unknown):FirstPrEpisode[] {
       time(r.outcome.at) && ['OPEN','CLOSED','MERGED'].includes(r.outcome.state) && !!r.repositoryId : r.outcome===undefined) &&
     (r.end!=='censored' || r.confirmed!==undefined) &&
     (r.issued===undefined || validForecast(r.issued,r)) &&
+    (r.baselineEta===undefined || !!r.issued && time(r.baselineEta) && r.baselineEta>r.issued.observedAt) &&
     (r.latest===undefined || validForecast(r.latest,r)) &&
     (r.errorMs===undefined || Number.isSafeInteger(r.errorMs) && r.errorMs>=0)
   )) throw new Error('Invalid first-PR episodes.')
@@ -73,26 +75,27 @@ export function applyFirstPrObservation(row:FirstPrEpisode, openings:readonly Fi
 }
 
 /** Conditional Kaplan–Meier quantiles in the same repository at the current age. */
-export function firstPrForecast(row:FirstPrEpisode, history:readonly FirstPrEpisode[], observedAt:number):FirstPrForecast|undefined {
+export function firstPrForecast(row:FirstPrEpisode, history:readonly FirstPrEpisode[], observedAt:number) {
   if (row.end || !row.repositoryId || !row.viewerId || row.confirmed===undefined || observedAt<row.started) return
   const age=observedAt-row.started
   const times=new Map<number,{events:number; censored:number}>()
-  let events=0, atRisk=0
+  const openings:number[]=[]
+  let atRisk=0
   for (const peer of history) {
     if (peer===row || peer.started>=row.started || peer.repositoryId!==row.repositoryId ||
         peer.viewerId!==row.viewerId || peer.end==='existing' || peer.end==='unknown') continue
-    const opening=peer.end==='opened' && peer.outcome && peer.outcome.at<=observedAt ? peer.outcome.at : undefined
+    const opening=peer.end==='opened' && peer.outcome && peer.outcome.at<observedAt ? peer.outcome.at : undefined
     const stop=opening ?? peer.confirmed
     if (stop===undefined || stop>observedAt) continue
     const duration=stop-peer.started
     if (duration<=age) continue
     const bucket=times.get(duration) ?? {events:0,censored:0}
-    if (opening!==undefined) { bucket.events++; events++ }
+    if (opening!==undefined) { bucket.events++; openings.push(duration) }
     else bucket.censored++
     atRisk++
     times.set(duration,bucket)
   }
-  if (events<3) return
+  if (openings.length<3) return
   const samples=atRisk
   let survival=1
   let low:number|undefined, eta:number|undefined, high:number|undefined
@@ -104,6 +107,11 @@ export function firstPrForecast(row:FirstPrEpisode, history:readonly FirstPrEpis
     if (survival<=0.5+Number.EPSILON) eta ??=point
     if (survival<=0.1+Number.EPSILON) high ??=point
   }
-  if (eta!==undefined) return {branch:row.branch,observedAt,eta,samples,
+  if (eta===undefined) return
+  openings.sort((a,b)=>a-b)
+  const mid=Math.floor(openings.length/2)
+  const median=(openings[Math.floor((openings.length-1)/2)]+openings[mid])/2
+  const forecast:FirstPrForecast={branch:row.branch,observedAt,eta,samples,
     ...(low!==undefined && high!==undefined ? {etaLow:low,etaHigh:high} : {})}
+  return {forecast,baselineEta:row.started+Math.round(median)}
 }

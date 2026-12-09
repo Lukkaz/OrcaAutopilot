@@ -29,7 +29,10 @@ test('conditional first-PR forecasts account for zero-event exposure and may abs
   censored.end='censored'
   const rows=[...history,censored,target]
   const active=firstPrForecast(target,rows,start+minute)
-  assert.deepEqual(active,{branch:'now',observedAt:start+minute,eta:start+4*minute,samples:5})
+  assert.deepEqual(active,{
+    forecast:{branch:'now',observedAt:start+minute,eta:start+4*minute,samples:5},
+    baselineEta:start+3.5*minute
+  })
   assert.equal(firstPrForecast(target,rows,start+3*minute),undefined)
   const longSurvivors=Array.from({length:5},(_,i)=>({...censored,branch:'idle-'+i}))
   assert.equal(firstPrForecast(target,[...rows,...longSurvivors],start+minute),undefined)
@@ -134,16 +137,22 @@ test('inventory enrolls once, persists zero events, scores the prior issued poin
     assert.equal(rows()[0].confirmed,now)
     const issuance=rows()[0].issued!
     assert.equal(issuance.samples,4)
+    assert.equal(rows()[0].baselineEta,start+4.5*minute)
     assert.deepEqual(tracker.forecasts(repo,repositoryId,viewerId,['p']),[{...issuance,projectId:'p'}])
     assert.deepEqual(await tracker.forecasts(repo,repositoryId,viewerId,['other']),[])
     assert.deepEqual(await tracker.forecasts(repo,repositoryId,'other',['p']),[])
 
-    working=false
+    // A newly verified older episode changes the cohort for revisions.
+    const late=episode('previously-unresolved',start-24*60*minute)
+    saved.push({...late,end:'opened',outcome:{id:'latePeer',at:late.started+20*minute,state:'MERGED'}})
     now+=minute
     tracker=create()
     await tracker.observe(await getInventory())
     assert.equal(rows()[0].confirmed,now)
     assert.equal(rows()[0].issued?.eta,issuance.eta)
+    assert.equal(rows()[0].latest?.samples,5)
+    assert.equal(rows()[0].baselineEta,start+4.5*minute)
+    working=false
     const negative=now
     truncated=true
     now+=minute
