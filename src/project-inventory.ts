@@ -94,6 +94,9 @@ export async function readWorkspaceProject(orca:OrcaWorkerApi, workspaceId?:stri
 const histories = new WeakMap<OrcaWorkerApi, NativeTurnHistory>()
 const activeReads = new WeakMap<OrcaWorkerApi, {full?:Promise<ProjectInventory>; local?:Promise<ProjectInventory>}>()
 const localCoverage = new WeakMap<ProjectInventory, Set<string>>()
+const firstPrCheckouts = new WeakMap<ProjectInventory, FirstPrCheckouts>()
+type FirstPrCheckouts = {projects: {id:string; path:string}[]; working: {projectId:string; path:string; branch:string; at:number}[]}
+export function firstPrInventory(inventory:ProjectInventory) { return firstPrCheckouts.get(inventory) }
 
 export function projectPresenceInventory(inventory: ProjectInventory, projectId: string) {
   let complete = localCoverage.get(inventory)?.has(projectId) === true
@@ -176,13 +179,14 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
     }
   }
   const jobs: {project: ProjectInventory['projects'][number]; workspaceId: string; workspaceName: string;
-    branch?: string; local: boolean | null; forecastEligible: boolean; linkedIssue?: NativeSession['linkedIssue']}[] = []
+    branch?: string; local: boolean | null; forecastEligible: boolean; checkoutPath?:string; linkedIssue?: NativeSession['linkedIssue']}[] = []
   const owners = workspaceOwners(listing.workspaces)
   const workspaceIds = new Set<string>()
   const duplicateWorkspaces = new Set<string>()
   const uncertain=new Set<string>()
   let nativeSessionsPartial = false
   const observations = new WeakMap<NativeSession, NativeObservation>()
+  const workingCheckouts=new Map<string,FirstPrCheckouts['working'][number]>()
   for (const workspace of listing.workspaces) {
     // Orca emits standalone folderWorkspace.list rows as folder:<id>, with both project fields null.
     // Folder projects use worktree workspace IDs and have a projectId like Git projects.
@@ -213,9 +217,11 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
           (!workspace.hostId || workspace.hostId==='local')) uncertain.add(project.id)
       continue
     }
+    const branch=displayBranch(workspace.branch).branch
     jobs.push({project, workspaceId: workspace.id, workspaceName: label(workspace.name, 120) || 'Workspace',
       ...(workspace.kind==='worktree' ? displayBranch(workspace.branch) : {}),
-      forecastEligible,
+      forecastEligible, ...(forecastEligible && branch && (workspace.branch===branch || workspace.branch==='refs/heads/'+branch) ?
+        {checkoutPath:workspace.path} : {}),
       linkedIssue: listing.truncated ? undefined : bindIssue?.(workspace), local: workspace.hostId ? workspace.hostId === 'local' : null})
   }
 
@@ -234,7 +240,7 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
   let next = 0
   async function countAgents() {
     while (next < jobs.length) {
-      const {project, workspaceId, workspaceName, branch, local, forecastEligible, linkedIssue} = jobs[next++]
+      const {project, workspaceId, workspaceName, branch, local, forecastEligible, checkoutPath, linkedIssue} = jobs[next++]
       if (local===null) uncertain.add(project.id)
       try {
         const result = await orca.host.call('agents.list', {workspaceId})
@@ -302,6 +308,8 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
           }
         }
         if (truncated) throw new Error('Incomplete agent list')
+        if (working && checkoutPath && branch)
+          workingCheckouts.set(workspaceId,{projectId:project.id,path:checkoutPath,branch,at:observedAt})
         if (linkedIssue && active && working + waiting === 1 && !duplicateWorkspaces.has(workspaceId) &&
             !repeatedSessions.size && !repeatedTerminals.size) active.linkedIssue = linkedIssue
         for (const {sessionId, observation} of candidates) {
@@ -340,6 +348,11 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
   const result = {projects, ...(localStation ? {localStation} : {}), partial, directoryPartial, nativeSessions, nativeSessionsPartial: partial || nativeSessionsPartial}
   if (!incomplete && !directoryPartial) {
     localCoverage.set(result, new Set(projects.filter(p => p.local && !p.readOnly && !uncertain.has(p.id) && !omitted.has(p.id)).map(p => p.id)))
+    firstPrCheckouts.set(result,{
+      projects:entries.filter(({row,id})=>row.id===id && row.hostId==='local' && !row.hidden && row.kind==='git')
+        .map(({row})=>({id:row.id,path:row.path})),
+      working:[...workingCheckouts].filter(([id,row])=>!duplicateWorkspaces.has(id) && !uncertain.has(row.projectId)).map(([,row])=>row)
+    })
   }
   return result
 }
