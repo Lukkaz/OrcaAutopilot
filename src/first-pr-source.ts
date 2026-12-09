@@ -51,16 +51,17 @@ async function readRef(git:(...args:string[])=>Promise<string>, common:string, r
     const [currentRoot,oid,...extra]=resolved.split(/\r?\n/)
     if (extra.length || !currentRoot || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(oid) ||
         await realpath(currentRoot)!==common || githubOrigin(remote)!==repo) return
-    const current=await log.stat()
+    const current=await log.stat({bigint:true})
+    if (current.ino<=0n || current.birthtimeNs<=0n) return
     const reopened=await open(join(common,'logs','refs','heads',branch),'r')
     try {
-      const named=await reopened.stat()
+      const named=await reopened.stat({bigint:true})
       const next=Buffer.alloc(bytesRead)
       const again=await reopened.read(next,0,bytesRead,0)
-      if (current.ino!==named.ino || current.dev!==named.dev || again.bytesRead<newline+1 ||
+      if (current.ino!==named.ino || current.dev!==named.dev || current.birthtimeNs!==named.birthtimeNs || again.bytesRead<newline+1 ||
           !next.subarray(0,newline).equals(content.subarray(0,newline))) return
     } finally { await reopened.close() }
-    return {root,token:digest(line),born,oid}
+    return {root,token:digest(JSON.stringify([line,String(current.dev),String(current.ino),String(current.birthtimeNs)])),born,oid}
   } finally { await log.close() }
 }
 

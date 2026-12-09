@@ -22,7 +22,7 @@ export type BranchPull = Pick<RepositoryActivity['pulls'][number],
   'branchIssue'|'goalSteps'|'goalEligible'|'goalForecastReason'|'goalForecast'|'goalForecastRange'|'goalChecklist'|'goalLinkMissing'|'prMergeForecast'|'baseStatus'>
 export type BranchIssue = Pick<RepositoryActivity['issues'][number], 'number'|'subIssues'|'goalEta'>
 export type RepositoryActivity = {
-  firstPrForecasts?:import('./first-pr-episodes.ts').FirstPrForecast[]
+  firstPrForecasts?:import('./first-pr-episodes.ts').FirstPrProjection[]
   checkpointAccuracy?:Accuracy
   prePrPredictions?: PrePrDisplay[]
   prePrAccuracy?: PrePrAccuracy

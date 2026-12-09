@@ -6,6 +6,7 @@ export const journalLimit=192
 export const activeLimit=48
 
 export type FirstPrForecast={branch:string; eta:number; observedAt:number; samples:number; etaLow?:number; etaHigh?:number}
+export type FirstPrProjection=FirstPrForecast & {projectId:string}
 export type RefGeneration={root:string; token:string; born:number; oid:string}
 export type FirstPrEpisode={
   repo:string; branch:string; ref:RefGeneration; started:number; localAt:number; after?:number
@@ -54,7 +55,8 @@ export function readFirstPrEpisodes(raw:unknown):FirstPrEpisode[] {
 }
 
 export function applyFirstPrObservation(row:FirstPrEpisode, openings:readonly FirstPrOpening[], confirmed:number, knownAt:number) {
-  const eligible=openings.filter(o=>o.at<=knownAt && (row.after===undefined || o.at>=row.after))
+  const birth=Math.max(row.ref.born,row.after ?? 0)
+  const eligible=openings.filter(o=>o.at<=knownAt && (o.state==='OPEN' || o.at>=birth))
   const first=[...eligible].sort((a,b)=>a.at-b.at || a.id.localeCompare(b.id))[0]
   if (first && first.at<=row.started+horizon) {
     // GitHub's second-resolution timestamp represents an interval. The entry

@@ -417,7 +417,16 @@ export async function readOverview(profiles:Profile[],directory:Directory,read:R
     if (!github) continue
     const valid=group.filter(binding=>binding.row.repository===repo)
     for (const {row} of valid) row.repositoryActivityStatus=github.repositoryActivityStatus
-    if (valid.length && github.repositoryActivity) valid[0].row.repositoryActivity=github.repositoryActivity
+    if (valid.length && github.repositoryActivity) {
+      const activity=github.repositoryActivity
+      if (activity.firstPrForecasts) {
+        const eligible=new Set(valid.filter(({row})=>!row.registeredOrigin).map(({row})=>row.projectId))
+        const forecasts=activity.firstPrForecasts.filter(row=>eligible.has(row.projectId))
+        if (forecasts.length) activity.firstPrForecasts=forecasts
+        else delete activity.firstPrForecasts
+      }
+      valid[0].row.repositoryActivity=activity
+    }
   }
   return overview
 }
