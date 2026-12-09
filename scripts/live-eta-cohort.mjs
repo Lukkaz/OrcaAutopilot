@@ -74,6 +74,7 @@ async function forecast(reader,t,pr,viewer,query) {
     journal:{records:[],save:async rows=>{issueRecord=rows.find(r=>r.pull===t.number && r.opened===t.opened)}}})
   const row=[...activity.pulls,...(activity.branchEvidence?.pulls??[])].find(r=>r.number===t.number && !r.merged)
   return {issue:issueRecord?.issue??row?.branchIssue,merge:timing(row?.prMergeForecast),
+    sparseShadow:timing(row?.prMergeForecastShadow),gateShadow:timing(row?.prMergeForecastGateShadow),
     issueClosure:timing(issueRecord&&{eta:issueRecord.eta,etaLow:issueRecord.low,etaHigh:issueRecord.high}),
     observedPull:!!row,reason:row?.prMergeForecastReason??(row?'insufficient-history-or-gates':'no-observed-row'),
     issueReason:row?.goalForecastReason,stage:{ci:row?.goalSteps?.ci,review:row?.goalSteps?.review,head:row?.head},
@@ -149,6 +150,10 @@ async function score(plan) {
           const observation=rec[arm]
           if (observation && observation.issuedAt>=t.checkpoint && observation.issuedAt<t.checkpoint+minute && (merge || observation.issue===issue)) {
             row[arm]=observation[endpoint]
+            if (arm==='candidate' && merge) {
+              row.sparseShadow=observation.sparseShadow
+              row.gateShadow=observation.gateShadow
+            }
             if (arm==='released' && !observation[endpoint] && observation.observedPull) row.releasedAbstained=true
           }
         }
@@ -166,7 +171,11 @@ async function score(plan) {
             row.status='resolved'
             // A model cannot take credit for publishing after the observed finish.
             const lastEligible=Math.min(end,Date.parse(pr.mergedAt))
-            if (lastEligible<=rec.candidate?.issuedAt) delete row.candidate
+            if (lastEligible<=rec.candidate?.issuedAt) {
+              delete row.candidate
+              delete row.sparseShadow
+              delete row.gateShadow
+            }
             if (lastEligible<=rec.released?.issuedAt) delete row.released
             if (lastEligible<=baselineTime) delete row.baseline
           } else if (pr.state!=='OPEN') row.status=pr.state==='MERGED'?'merge without verified issue closure':'closed without merge'
@@ -186,7 +195,8 @@ if (mode==='enroll') {
   const iso=n=>new Date(n).toISOString().replace(/\.\d{3}Z$/,'Z')
   const criteria='is:pr is:public created:'+iso(start)+'..'+iso(end)+' sort:created-asc'
   const data=await graphql('query($q:String!){search(type:ISSUE,first:100,query:$q){issueCount nodes{... on PullRequest{id number createdAt repository{id nameWithOwner}}}}}',{q:criteria})
-  const targets=data.search.nodes.filter(r=>r?.repository?.id && r.id && Number.isInteger(r.number))
+  const targets=data.search.nodes.filter(r=>r?.repository?.id && r.id && Number.isInteger(r.number) &&
+      Date.parse(r.createdAt)>=Date.parse(iso(start)) && Date.parse(r.createdAt)<=Date.parse(iso(end)))
     .sort((a,b)=>Date.parse(a.createdAt)-Date.parse(b.createdAt)||a.id.localeCompare(b.id)).slice(0,limit)
     .map(r=>({repo:r.repository.nameWithOwner.toLowerCase(),repositoryId:r.repository.id,number:r.number,opened:Date.parse(r.createdAt),checkpoint:Date.parse(r.createdAt)+20*minute}))
   if (!targets.length) throw Error('No indexed openings in the specified window')
