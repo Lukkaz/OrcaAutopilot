@@ -31,6 +31,8 @@ import { engineFor } from './engine'
 import { prepareDesignation, designate } from './designate'
 import { readConfig } from './config'
 import { activityQuery, command, dependencies, githubRead, verifyDesignation } from './policy'
+import { FirstPrTracker } from './first-pr-tracker'
+import { readFirstPrHeads } from './first-pr-source'
 
 const KEY = 'dashboard.v1'
 
@@ -148,6 +150,7 @@ function presenceActivity({assigned,name,branches,branchesPartial,workingAgents}
 }
 
 type Adapters = {
+  firstPrHeads?:typeof readFirstPrHeads
   sharedProjectReader?: typeof createSharedProjectReader
   revealOperatorPanel?: (signal:AbortSignal)=>Promise<void>
   hostNames?: ()=>Promise<ReadonlyMap<string,string>>
@@ -229,6 +232,7 @@ export async function readObservationIdentity(repo:string,gh:(args:string[])=>Pr
 
 }
 const defaults: Adapters = {
+  firstPrHeads:readFirstPrHeads,
   sharedProjectReader:createSharedProjectReader,
   readLinks:readLinkedIssueBinder, collector:createCollectionScheduler,
   hostNames: workstationNames,
@@ -434,6 +438,11 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
   }
   const minute=60_000
   const budget=new ObservationBudget()
+  const firstPrRead=adapters.firstPrHeads
+  const firstPr=firstPrRead && new FirstPrTracker({
+    get:key=>orca.storage.get(key),
+    save:async (key,value)=>{await orca.storage.set(key,value)}
+  },(repo,branches)=>budget.run(()=>firstPrRead(repo,branches)))
   const forecastWrites=new Map<string,Promise<unknown>>()
   function sources(repo:string,identity:PresenceIdentity) {
     const slot=<T>(read:()=>Promise<T>,ttl:(value:T)=>number)=>{
@@ -500,7 +509,8 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       }),progress:()=>coordination==='absent' ? Promise.resolve<TeamProgress>({tasks:[],partial:false,ledger:{claims:[],partial:false}}) : progress(coordination,fresh),
       claims:()=>coordination==='absent' ? Promise.resolve({claims:[],partial:false}) : claims(coordination,fresh),
       stations:readStations,activity:async (projectIds:readonly string[])=>{
-        const refreshInventory=adapters.readLinks && (inventoryDirty || !lastInventory || Date.now()-lastInventoryAt>=minute)
+        const refreshInventory=(adapters.readLinks || firstPr && canShareAgentInventory()) &&
+          (inventoryDirty || !lastInventory || Date.now()-lastInventoryAt>=minute)
         const [inventory,peers]=await Promise.all([
           refreshInventory ? (readingInventory ?? localInventory()).catch(()=>undefined) : lastInventory,
           version.stations && version.stations!=='absent' ? readStations().then(value=>value.rows).catch(()=>[]) : []
@@ -528,7 +538,9 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
           if (issues.size===1 && branches.length<pendingLimit) branches.push({issue:[...issues][0],branch})
         }
         const branchNames=[...names].sort()
-        return cacheActivity(JSON.stringify([updated,activityVersion,branches,branchNames]),fresh,()=>budget.run(()=>readActivity(branches,branchNames)))
+        const activity=await cacheActivity(JSON.stringify([updated,activityVersion,branches,branchNames]),fresh,()=>budget.run(()=>readActivity(branches,branchNames)))
+        const firstPrForecasts=await firstPr?.forecasts(repo,identity.nodeId,identity.account,projectIds)
+        return firstPrForecasts?.length ? {...activity,firstPrForecasts} : activity
       }}
     }}
   }
@@ -1257,7 +1269,11 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       inventoryDirty=false
       lastInventoryAt=Date.now()
       readingInventory=scan
-      void scan.then(value=>{lastInventory=value;inventoryRevision++},()=>{inventoryDirty=true})
+      void scan.then(value=>{
+        lastInventory=value
+        inventoryRevision++
+        if (!closed) void firstPr?.observe(value)
+      },()=>{inventoryDirty=true})
         .finally(()=>{if (readingInventory===scan) readingInventory=undefined})
     }
     return scan
@@ -1446,7 +1462,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
   const agentStatus=orca.events?.on('agent.status.changed',({workspaceListId,workspaceId})=>{
     if (closed) return
     const session=lastInventory?.nativeSessions?.find(row=>row.workspaceId===(workspaceListId ?? workspaceId))
-    if (!session || session.local!==false && candidates.get(session.projectId)?.branches!==false) inventoryDirty=true
+    if (!session || session.local!==false && (firstPr || candidates.get(session.projectId)?.branches!==false)) inventoryDirty=true
   })
   async function heartbeat(state:State) {
     if (!adapters.presence || !adapters.presenceIdentity) return
@@ -1582,6 +1598,9 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         orca.log(message(error))
         return load()
       })
+      if (!closed && firstPr && canShareAgentInventory() && !readingInventory &&
+          (Date.now()-lastInventoryAt>=minute || inventoryDirty && Date.now()-lastInventoryAt>=30_000))
+        await localInventory().catch(()=>undefined)
       if (state && !closed) await heartbeat(state)
     } finally { pendingPoll = false }
   }
@@ -1594,7 +1613,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     // Only a visible panel answers. No workspace enumeration is needed to wake one.
     if (!closed) orca.panels.post('dashboard.inventoryWake',null)
   }, 30_000)
-  return { poll, async discoverySettled() { await cache?.pending; await Promise.all([...reports.values()].map(entry=>entry.pending)); await tail }, async close() { closed = true; clearInterval(timer); agentStatus?.dispose(); await collection?.close(); await Promise.all([...reports.values()].map(entry=>entry.pending)); await tail } }
+  return { poll, async discoverySettled() { await cache?.pending; await Promise.all([...reports.values()].map(entry=>entry.pending)); await tail }, async close() { closed = true; clearInterval(timer); agentStatus?.dispose(); await collection?.close(); await firstPr?.settled(); await Promise.all([...reports.values()].map(entry=>entry.pending)); await tail } }
 }
 
 let current: ReturnType<typeof register> | undefined

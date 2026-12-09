@@ -232,6 +232,13 @@ function fillTimeline(row:OverviewProject, tasks:DashboardTask[], activity:Repos
     if (size(result)+32<=budget) {
       row.repositoryActivity=result
       budget-=size(result)+32
+      for (const forecast of activity.firstPrForecasts ?? []) {
+        const bytes=size(forecast)+24
+        if (bytes>budget/2) {result.partial=true; break}
+        result.firstPrForecasts ??= []
+        result.firstPrForecasts.push(forecast)
+        budget-=bytes
+      }
       for (const prediction of activity.prePrPredictions ?? []) {
         const bytes=size(prediction)+24
         if (bytes>budget/2) {result.partial=true; break}
