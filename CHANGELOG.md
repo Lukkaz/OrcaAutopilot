@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.35
+
+- Branch cards name the event being estimated. An exact pull request can show both PR merge and issue closure. CI, review, rework and a known base PR explain progress when they hold up a merge.
+- A verified Orca workspace PR selection resolves branches that appear in more than one open pull request. Both the project view and All use the same scoped evidence.
+- On eligible local branches, Autopilot records the first observed working session and follows it to the first PR opening. A first-PR estimate appears once enough comparable branches in that repository have opened PRs. A working agent can also show its own current-turn estimate and, with sufficient history, an observed range.
+- A live evaluation tool freezes forecasts 20 minutes after PR opening and compares them with the previous release and repository median as outcomes arrive. Experimental timing models run alongside the displayed estimate.
+
 ## 0.1.34
 
 - Workspace changes now share one active lookup. When several changes arrive together, the panel follows the latest workspace and preserves any project selection made in the meantime.

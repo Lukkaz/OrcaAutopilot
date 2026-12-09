@@ -1,5 +1,23 @@
 # Implementation status
 
+## Branch forecasts and minute-20 evaluation
+
+On December 9, 2026, a native `orca plugin test` mount on Windows with Orca 1.4.299 and Node 26.12.1 compared the released `300d6c9` panel and `ccf5790` against the same captured local inventory. Eight working cards were visible and one was waiting. The release showed zero numeric estimates on the working cards. The updated panel showed eight current-turn estimates and kept the waiting card paused. Six working cards reported opening a PR as their next branch milestone and two showed a base PR dependency. Neither panel issued a first-PR, merge or issue-closure time in this local snapshot. Atlas had three open PRs and no active branch card.
+
+Two consecutive-opening samples froze the production reader outputs at minute 20, using candidate revisions `fa73358` and `db9fee4` against `300d6c9`. The first group enrolled 12 PRs and the second enrolled 16. Across both groups, 19 PRs were still open at the checkpoint. The candidate issued six conditional merge estimates, the release issued two and the simple repository median issued 17. The other 13 candidate decisions comprised five unverified targets or requirements, three blockers, two rework states, two with insufficient history and one outside the horizon. Only one of the 19 had a verified issue target and neither reader issued an issue-closure forecast. At 21:13 UTC none of the six issued merge estimates had resolved. Coverage is measurable immediately. Median and p80 error require observed outcomes on the same PRs.
+
+The broader sparse-history and CI/review forecasts remain experimental. In a retrospective sparse-history trial with 19 paired merges inside 30 days, the experimental median absolute error was 241 minutes versus 318 for the repository median. The middle 80% range had a median width of 41.6 hours, and p90 error worsened when later merges were included. This differs from the live checkpoint trial above.
+
+Run the following commands with Node 26 and authenticated read access via `gh`. Choose an already-ended UTC opening window whose earliest opening is still under 20 minutes old. Enrollment freezes the earliest indexed openings up to the supplied limit before their checkpoint. Capture waits for minute 20 and saves immutable observations. Scoring can be repeated as PRs merge. The prior release directory must contain its source tree.
+
+```sh
+node scripts/live-eta-cohort.mjs enroll RUN START_UTC END_UTC 16
+node scripts/live-eta-cohort.mjs capture RUN PREVIOUS_RELEASE_DIRECTORY
+node scripts/live-eta-cohort.mjs score RUN
+```
+
+To score a local export of the plugin's `first-pr.episodes.v1` journal, run `node scripts/live-eta-cohort.mjs first-pr-score JOURNAL.json`. The report separates existing PRs, openings, pending observations, censored follow-up and unknown outcomes. It compares estimates saved at issuance and reports sample counts, median and p80 absolute error, the count within an hour, interval hits and width by repository. Both reports cover the observations retained in their input.
+
 ## Long-running dashboard sessions
 
 At `df9a930`, `orca plugin test <fixture>` on Windows with Orca 1.4.299 and Node 26.12.1 mounted the production panel and held a workspace lookup open during a burst of 242 notifications. On 0.1.33 that burst started 242 concurrent lookups. The patched panel peaked at one, then read the newest pending workspace. Separate tests covered a manual project selection, a cleared workspace, a failed lookup and panel disposal.
