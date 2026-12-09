@@ -2,6 +2,7 @@ import { Buffer } from 'node:buffer'
 import { test } from 'node:test'
 import { assert } from 'orca/testing'
 import { readRepositoryActivity, readRepositoryMergedPage, readRepositoryIssuePage } from './repository-activity'
+import { createPullMergePool } from './pr-merge-forecast.ts'
 
 const head = 'a'.repeat(40)
 const page = (nodes: unknown[], hasNextPage = false) => ({nodes, pageInfo: {hasNextPage}})
@@ -78,7 +79,7 @@ test('uses one host-pinned read with independent PR feeds and literal observatio
   assert.equal(activity.pulls.length, 3)
   assert.equal(activity.pulls[2].number,14)
   assert.deepEqual(activity.pulls[0], {updatedAt:Date.parse(updatedAt), number: 12, title: pull.title, author: 'bob', head, base: 'release', draft: true, merged: false,
-    review: 'REVIEW_REQUIRED', checks: 'SUCCESS', issues: [7], url: 'https://github.com/team/repo/pull/12', overlaps: [], pathsPartial: false})
+    review: 'REVIEW_REQUIRED', checks: 'SUCCESS', issues: [7], url: 'https://github.com/team/repo/pull/12', overlaps: [], pathsPartial: false, prMergeForecastReason:'unverified'})
   assert.equal(activity.pulls[1].merged, true)
   assert.equal(activity.pulls[1].base, 'release')
 })
@@ -313,7 +314,7 @@ test('only an unambiguous same-repository open head can identify a branch issue'
   }
 })
 
-test('the repository scan projects a pending unlinked PR merge estimate and drops it when a closing issue appears',async()=>{
+test('the repository scan keeps conditional merge timing separate from issue closure and exposes PR-specific rejection reasons',async()=>{
   const now=Date.now(), minute=60_000, at=(minutesAgo:number)=>new Date(now-minutesAgo*minute).toISOString()
   const ref={nameWithOwner:'team/repo'}, noIssue={nodes:[],totalCount:0}
   const current={...pull,repository:ref,baseRefName:'main',headRefName:'topic',headRepository:ref,state:'OPEN',
@@ -328,6 +329,19 @@ test('the repository scan projects a pending unlinked PR merge estimate and drop
   assert.equal(observed.pulls[0].goalForecast,undefined)
   const linked=await read({goalHistory:{nodes:history},open:page([{...current,closingIssuesReferences:page([{number:7,repository:ref}])}])})
   assert.equal(linked.pulls[0].prMergeForecast,undefined)
+  assert.equal(linked.pulls[0].prMergeForecastReason,'unverified')
+  const closingIssue={number:7,repository:ref}
+  const linkedIntake={nodes:[closingIssue],totalCount:1}
+  const noCI={...current,commits:{nodes:[{commit:{oid:head,statusCheckRollup:null}}]}}
+  const fallback=await read({goalHistory:{nodes:history.map(pr=>({...pr,goalIssue:linkedIntake}))},
+    open:page([{...noCI,goalIssue:linkedIntake,closingIssuesReferences:page([closingIssue])}])})
+  const pr=fallback.pulls[0]
+  assert.equal(pr.branchIssue,7)
+  assert.equal(pr.prMergeCi,'unknown')
+  assert.equal(pr.prMergeForecast?.samples,4)
+  assert.equal(pr.goalForecast,undefined)
+  assert.equal(pr.goalForecastRange,undefined)
+  assert.ok(pr.prMergeForecast!.etaLow!<pr.prMergeForecast!.etaHigh!)
 })
 
 test('a sole closing parent outside the issue page supplies its verified checklist',async()=>{
@@ -722,4 +736,42 @@ test('unverifiable native totals and merged cursors stay unknown while valid zer
   for (const bad of [{...list,edges:null}, {...page([{...pull,mergedAt:updatedAt}],true),totalCount:8,edges:[{cursor:'old'}]}]) {
     await assert.rejects(readRepositoryMergedPage(request,server(bad)),/verify the next/)
   }
+})
+
+test('ordinary repository reads seed an isolated PR merge pool without extra queries',async t=>{
+  const start=Date.UTC(2026,11,9,12), minute=60_000, at=(offset:number)=>new Date(start+offset*minute).toISOString()
+  let clock=start
+  t.mock.method(Date,'now',()=>clock)
+  const pool=createPullMergePool()
+  let calls=0
+  const observe=async(name:string,repositoryId:string,viewerId:string,durations:number[])=>{
+    const repository={nameWithOwner:name}
+    const goalIssue={totalCount:0,nodes:[]}
+    const active={...pull,number:12,repository,goalIssue,baseRefName:'main',headRefName:'topic',headRepository:repository,
+      state:'OPEN',isCrossRepository:false,createdAt:at(-10),updatedAt:at(-1),isDraft:false,mergeable:'MERGEABLE',
+      mergeStateStatus:'CLEAN',reviewDecision:null,commits:{nodes:[{commit:{oid:head,statusCheckRollup:null}}]},
+      closingIssuesReferences:page([])}
+    const history=durations.map((duration,i)=>({number:100+i,repository,baseRefName:'main',state:'MERGED',
+      isCrossRepository:false,goalIssue,createdAt:at(-1440),mergedAt:at(-1440+duration)}))
+    return readRepositoryActivity(name,async()=>{
+      calls++
+      return JSON.stringify({data:{viewer:{id:viewerId},repository:{...repo,id:repositoryId,nameWithOwner:name,
+        open:{...page([active]),totalCount:1},goalHistory:{nodes:history}}}})
+    },{repositoryId,viewerId,branches:[],records:[],save:async()=>{},prMergePool:pool})
+  }
+  await observe('team/donor-a','DA','Viewer',[30,40])
+  await observe('team/foreign','DF','OtherViewer',[20,25])
+  clock+=minute
+  const one=await observe('team/recipient','R','Viewer',[])
+  assert.equal(one.pulls[0].prMergeForecastShadow,undefined)
+  await observe('team/donor-b','DB','Viewer',[55,60])
+  const tiedCutoff=await observe('team/recipient','R','Viewer',[])
+  assert.equal(tiedCutoff.pulls[0].prMergeForecastShadow,undefined)
+  clock+=minute
+  const result=(await observe('team/recipient','R','Viewer',[])).pulls[0]
+  assert.equal(result.prMergeForecast,undefined)
+  assert.equal(result.prMergeForecastReason,'history')
+  assert.equal(result.prMergeForecastShadow?.donorSamples,4)
+  assert.equal(result.prMergeForecastShadow?.donorRepositories,2)
+  assert.equal(calls,6)
 })

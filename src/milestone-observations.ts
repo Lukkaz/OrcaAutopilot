@@ -18,7 +18,7 @@ const rules=`milestoneBase:defaultBranchRef{name
     ... on RequiredStatusChecksParameters{requiredStatusChecks{context integrationId}}
     ... on PullRequestParameters{requiredApprovingReviewCount requireCodeOwnerReview requireLastPushApproval requiredReviewers{__typename}}
   }}}}`
-type Pull={baseRefName:string;number:number;headRefOid:string;createdAt:string;mergedAt?:string;reviewDecision?:string|null;commits?:{totalCount?:number}}
+type Pull={baseRefName:string;number:number;headRefOid:string;createdAt:string;mergedAt?:string;reviewDecision?:string|null;goalIssue?:{totalCount?:number};state?:string;isCrossRepository?:boolean;isDraft?:boolean;commits?:{totalCount?:number}}
 type Detail=Pick<Pull,'number'|'headRefOid'|'reviewDecision'> & {milestoneCommits:{totalCount?:number};milestoneReviews:unknown;milestoneHeadEvents:unknown;author:unknown}
 export type MilestoneCache=Map<number,{at:number;detail:Detail}>
 type Repository={id:string;nameWithOwner:string;defaultBranchRef?:{name:string};open?:{nodes?:Pull[];pageInfo?:{hasNextPage:boolean}};goalHistory?:{nodes?:Pull[]};milestoneBase?:unknown}
@@ -29,10 +29,16 @@ export async function enrichMilestones(reply:Reply,fetch:(document:string)=>Prom
   if (!base || (!extra && repo.open?.pageInfo?.hasNextPage!==false) || !Array.isArray(repo.open?.nodes) || !repo.id ||
       typeof repo.nameWithOwner!=='string' || !reply.data.viewer?.id) return
   const repository=repo.nameWithOwner.toLowerCase()
-  const open=[...repo.open.nodes,...(extra ?? []) as Pull[]].filter(p=>p?.commits?.totalCount && isOpenGoal(p,repository,base))
+  const available=[...repo.open.nodes,...(extra ?? []) as Pull[]]
+  const open=available.filter(p=>p?.commits?.totalCount && isOpenGoal(p,repository,base))
+  const ordinary=available.filter(p=>p?.baseRefName===base && p.state==='OPEN' && p.isCrossRepository===false &&
+    p.isDraft===false && p.commits?.totalCount && !open.includes(p)).slice(0,6)
+  open.push(...ordinary)
   if (!open.length) return
-  const history=(Array.isArray(repo.goalHistory?.nodes) ? repo.goalHistory.nodes.slice(0,goalHistoryLimit) : [])
-    .filter(p=>completedGoal(p,repository,base,now)).slice(0,36)
+  const recent=Array.isArray(repo.goalHistory?.nodes) ? repo.goalHistory.nodes.slice(0,goalHistoryLimit) : []
+  const history=open.some(p=>!ordinary.includes(p)) ? recent.filter(p=>completedGoal(p,repository,base,now)).slice(0,36) : []
+  if (ordinary.length) history.push(...recent.filter(p=>p?.state==='MERGED' && p.baseRefName===base &&
+    p.isCrossRepository===false && p.goalIssue?.totalCount===0 && !history.includes(p)).slice(0,6))
   const targets=[...open,...history].filter(p=>Number.isSafeInteger(p.number) && p.number>0)
   const retained=new Set(history.map(p=>p.number))
   for (const id of cache.keys()) if (!retained.has(id)) cache.delete(id)

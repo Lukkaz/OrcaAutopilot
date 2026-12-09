@@ -70,7 +70,8 @@ test('a busy recent timeline preserves older branch evidence without duplicating
     url:'https://github.com/team/a/issues/'+(i+1),labels:[],assignees:[],subIssues:{completed:1,total:3}}))
   const pr={number:97,title:'Older active PR',url:'https://github.com/team/a/pull/97',author:'Pat',updatedAt:1,
     base:'main',head:'a'.repeat(40),headRefName:'feature',headRepository:'team/a',merged:false,draft:false,
-    checks:'SUCCESS',review:'NONE',issues:[40],branchIssue:40,goalChecklist:{completed:2,total:3}}
+    checks:'SUCCESS',review:'NONE',issues:[40],branchIssue:40,goalChecklist:{completed:2,total:3},
+    prMergeForecastReason:'overdue' as const,prMergeCi:'unknown' as const,prMergeBasePull:96}
   let reads=0
   const observed=await readOverview([],{truncated:false,projects:[{id:'a',path:'a',hostId:'local',kind:'git'}]},{
     origin:async()=>'team/a',activity:async()=>{reads++;return {repository:'team/a',base:'main',observedAt:101,partial:false,issues,pulls:[pr]}},
@@ -82,7 +83,9 @@ test('a busy recent timeline preserves older branch evidence without duplicating
   assert.equal(result.pulls.length,0)
   assert.deepEqual(result.branchEvidence?.pulls.map(p=>[p.headRefName,p.branchIssue,p.goalChecklist?.completed]),[['feature',40,2]])
   assert.deepEqual(result.branchEvidence?.issues.map(i=>i.number),[25,26])
-  assert.equal(Object.hasOwn(result.branchEvidence!.pulls[0],'title'),false)
+  const compact=result.branchEvidence!.pulls[0]
+  assert.deepEqual([compact.prMergeForecastReason,compact.prMergeCi,compact.prMergeBasePull],['overdue','unknown',96])
+  assert.equal(Object.hasOwn(compact,'title'),false)
   assert.deepEqual(observed,JSON.parse(JSON.stringify(observed)))
 })
 

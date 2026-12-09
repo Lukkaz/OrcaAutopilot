@@ -96,6 +96,7 @@ export type NativeSession = {
   workspaceName: string
   dispatchedTask?:true
   linkedIssue?: {repository:string;number:number}
+  linkedPR?: number
   branch?: string
   title: string | null
   local: boolean | null
@@ -103,6 +104,7 @@ export type NativeSession = {
   state: 'working' | 'waiting' | 'blocked' | 'done'
   terminalId: string | null
   forecast?: TurnForecast
+  forecastRange?: {etaLow:number;etaHigh:number}
   forecastUnavailable?: 'insufficient-history' | 'insufficient-tail'
 }
 
