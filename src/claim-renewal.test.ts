@@ -46,7 +46,7 @@ function fixture(test:TestContext, phase:PipelineTask['phase'], optIn=true) {
     assert.equal(pin.viewer,live.viewer)
     if (issue.assignee !== pin.viewer) throw new Error('Current GitHub user must be the sole issue assignee')
   })
-  const engine = engineFor(orca,'p',repository,undefined,{readAuthority:async()=>live,verifyDesignation:designation})
+  const engine = engineFor(orca,'p',repository,undefined,{availableMemory:()=>1024**3,readAuthority:async()=>live,verifyDesignation:designation})
   return {engine,claim,pr,logs,issue,renew:renew.mock,designation:designation.mock,
     task:()=> (storage.get(prefix+'run') as PipelineRun).tasks[0], storedClaim:()=>storage.get(prefix+'claim.5')}
 }
