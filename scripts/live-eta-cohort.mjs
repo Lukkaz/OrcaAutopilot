@@ -7,10 +7,12 @@ import {resolve,join} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {setTimeout as sleep} from 'node:timers/promises'
 import {readRepositoryActivity} from '../src/repository-activity.ts'
+import {createPullMergePool} from '../src/pr-merge-forecast.ts'
 import {activityQuery} from '../src/policy.ts'
 import {completedGoal,pullGoalFields} from '../src/pull-goal.ts'
 import {mergeBaseline,summarize} from './eta-trial-metrics.mjs'
 
+const candidatePool=createPullMergePool()
 const minute=60_000
 const [mode,output,...args]=process.argv.slice(2)
 if (!output || !['enroll','capture','score'].includes(mode))
@@ -65,19 +67,24 @@ function openAt(pr,at) {
   return events.at(-1).__typename==='ReopenedEvent'
 }
 function timing(point) {
-  if (Number.isFinite(point?.eta)) return {eta:point.eta,low:point.etaLow,high:point.etaHigh,samples:point.samples}
+  if (!Number.isFinite(point?.eta)) return
+  const {eta,etaLow:low,etaHigh:high,samples,censored,nonMerges,localSamples,donorSamples,donorRepositories,
+    localCensored,donorCensored,localNonMerges,donorNonMerges}=point
+  return {eta,low,high,samples,censored,nonMerges,localSamples,donorSamples,donorRepositories,
+    localCensored,donorCensored,localNonMerges,donorNonMerges}
 }
-async function forecast(reader,t,pr,viewer,query) {
+async function forecast(reader,t,pr,viewer,query,prMergePool) {
   let issueRecord
   const activity=await reader(t.repo,query,{repositoryId:t.repositoryId,viewerId:viewer,
-    branchNames:[pr.headRefName],branches:[],records:[],archive:{},save:async()=>{},
+    prMergePool,branchNames:[pr.headRefName],branches:[],records:[],archive:{},save:async()=>{},
     journal:{records:[],save:async rows=>{issueRecord=rows.find(r=>r.pull===t.number && r.opened===t.opened)}}})
   const row=[...activity.pulls,...(activity.branchEvidence?.pulls??[])].find(r=>r.number===t.number && !r.merged)
   return {issue:issueRecord?.issue??row?.branchIssue,merge:timing(row?.prMergeForecast),
     sparseShadow:timing(row?.prMergeForecastShadow),gateShadow:timing(row?.prMergeForecastGateShadow),
     issueClosure:timing(issueRecord&&{eta:issueRecord.eta,etaLow:issueRecord.low,etaHigh:issueRecord.high}),
     observedPull:!!row,reason:row?.prMergeForecastReason??(row?'insufficient-history-or-gates':'no-observed-row'),
-    issueReason:row?.goalForecastReason,stage:{ci:row?.goalSteps?.ci,review:row?.goalSteps?.review,head:row?.head},
+    issueReason:row?.goalForecastReason,stage:{ci:row?.prMergeCi??row?.goalSteps?.ci,
+      review:row?.prMergeSteps?.review??row?.goalSteps?.review??row?.review,head:row?.head,base:row?.base,basePull:row?.prMergeBasePull},
     observedAt:activity.observedAt,issuedAt:Date.now()}
 }
 async function capture(t,previous) {
@@ -118,7 +125,7 @@ async function capture(t,previous) {
         return raw
       }
       // Both versions start at the same checkpoint and share identical wire reads.
-      const forecasts=await Promise.allSettled([forecast(readRepositoryActivity,t,pr,viewer,query),forecast(previous,t,pr,viewer,query)])
+      const forecasts=await Promise.allSettled([forecast(readRepositoryActivity,t,pr,viewer,query,candidatePool),forecast(previous,t,pr,viewer,query)])
       for (const [i,name] of ['candidate','released'].entries()) {
         if (forecasts[i].status==='fulfilled') result[name]=forecasts[i].value
         else result[name+'Error']=String(forecasts[i].reason?.message??'read failed').slice(0,240)
@@ -145,10 +152,10 @@ async function score(plan) {
       const targetVerified=merge || Number.isInteger(issue)
       const row={repo:t.repo,number:t.number,openAt20,targetVerified,onTime:false,status:rec?.status??'missing capture'}
       if (disputed) row.status='inconsistent checkpoint history'
-      else if (targetVerified && rec?.status==='captured') {
+      else if (targetVerified && (rec?.status==='captured' || rec?.status==='read failed' && rec?.baselineAt!==undefined)) {
         for (const arm of ['candidate','released']) {
           const observation=rec[arm]
-          if (observation && observation.issuedAt>=t.checkpoint && observation.issuedAt<t.checkpoint+minute && (merge || observation.issue===issue)) {
+          if (observation && observation.observedAt>=t.checkpoint && observation.observedAt<=observation.issuedAt && observation.issuedAt>=t.checkpoint && observation.issuedAt<t.checkpoint+minute && (merge || observation.issue===issue)) {
             row[arm]=observation[endpoint]
             if (arm==='candidate' && merge) {
               row.sparseShadow=observation.sparseShadow
@@ -161,7 +168,7 @@ async function score(plan) {
         if (baselineTime>=t.checkpoint && baselineTime<t.checkpoint+minute)
           row.baseline=merge ? rec.mergeBaseline : rec.issueBaseline
         row.onTime=[rec.candidate?.issuedAt,rec.released?.issuedAt,baselineTime].some(at=>at>=t.checkpoint && at<t.checkpoint+minute)
-        row.status=row.onTime?'open':'late read'
+        row.status=rec.status==='read failed' ? 'reader failures' : row.onTime?'open':'late read'
         if (current) {
           const {pr,repo}=current
           const goal=!merge && completedGoal(pr,t.repo,repo.defaultBranchRef?.name,Date.now())
