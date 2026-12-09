@@ -16,9 +16,15 @@ export function freshForecast(value:unknown,now:number) {
     now<value.finishAt ? value : undefined
 }
 
-export function relativeEta(at:number|undefined,now:number) {
-  if (at===undefined || !Number.isSafeInteger(at) || at<=now || at-now>7*86400_000) return 'ETA unavailable'
-  return 'ETA '+durationMinutes(Math.ceil((at-now)/60_000))+' left'
+export function etaStatus(at:number|undefined,now:number) {
+  if (at===undefined || !Number.isSafeInteger(at) || at<=0) return 'missing'
+  if (at<=now) return 'expired'
+  if (at-now>7*86400_000) return 'beyond'
+  return 'current'
+}
+
+export function relativeEta(at:number,now:number) {
+  return durationMinutes(Math.ceil((at-now)/60_000))+' left'
 }
 
 function durationMinutes(minutes:number) {

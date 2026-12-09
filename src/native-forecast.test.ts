@@ -37,7 +37,7 @@ test('only measured same-provider turns supply conditional forecasts after resta
   const current = snapshot('working', start, at)
   const other = snapshot('working', start, at, 'another', 'Claude')
   await restarted.observe([current, other], () => base + at)
-  assert.deepEqual(current.row.forecast, {samples: 3, observedAt: base + at, finishAt: base + start + 50_000, percentRemaining: 58})
+  assert.deepEqual(current.row.forecast, {samples: 3, observedAt: base + at, finishAt: base + start + 40_000, percentRemaining: 48})
   assert.equal(other.row.forecastUnavailable, 'insufficient-history')
   const tail = snapshot('working', start, start + 50_000)
   await restarted.observe([tail], () => tail.observedAt)

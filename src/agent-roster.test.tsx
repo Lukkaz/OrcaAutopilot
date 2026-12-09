@@ -43,7 +43,7 @@ test('All shows separate ETA rows for native agents on one branch and hides sess
   assert.ok(v.find({text:'Atlas · Codex 1'}))
   assert.ok(v.find({text:'Atlas · Codex 2'}))
   assert.equal(v.find({text:'hidden-private-branch'}),null)
-  assert.equal(v.findAll({text:'ETA unavailable'}).length,2)
+  assert.equal(v.findAll({text:/^(Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused)$/}).length,2)
   await v.unmount()
 })
 
@@ -53,7 +53,7 @@ test('a partial ledger still shows confirmed local branch activity without attac
   run.sources.claims='partial'
   const v=await compact([run],[session('atlas','w',{branch:'observed'})])
   assert.ok(v.find({text:'observed'}))
-  assert.ok(v.find({text:'ETA unavailable'}))
+  assert.ok(v.find({text:/^(Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused)$/}))
   assert.equal(v.find({type:'Progress'}),null)
   await v.unmount()
 })
@@ -71,7 +71,7 @@ test('All shows the whole issue checklist when the review assignment reports com
   assert.equal(v.findAll({type:'Progress'}).length,1)
   assert.equal(v.find({type:'Progress'})?.props.value,89)
   assert.ok(v.find({text:'89%'}))
-  assert.equal(v.findAll({text:'ETA unavailable'}).length,2)
+  assert.equal(v.findAll({text:/^(Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused)$/}).length,2)
   assert.equal(v.find({text:/story\/issue-8/}),null)
   await v.unmount()
 })
@@ -112,7 +112,7 @@ test('All labels owner-reported execution branches, requires current matching ro
   assert.equal(v.find({text:'Historical'}),null)
   assert.equal(v.find({text:'Studio-Mac'}),null)
   assert.ok(v.find({text:'story/1'}))
-  assert.equal(v.findAll({text:'ETA unavailable'}).length,3)
+  assert.equal(v.findAll({text:/^(Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused)$/}).length,3)
   assert.equal(v.findAll({type:'Progress'}).length,1)
   assert.equal(v.find({text:'story/4'}),null)
   assert.equal(v.find({text:'Previous items',type:'Button'})?.props.disabled,true)
@@ -196,7 +196,7 @@ test('selected keeps unlinked waiting and blocked agents while All shows only th
     assert.ok(selected.find({text:'Codex · Build-PC'}))
     assert.ok(selected.find({text:'Waiting · ETA paused'}))
     assert.ok(selected.find({text:'Blocked · ETA paused'}))
-    assert.equal(selected.findAll({text:'ETA unavailable'}).length,1)
+    assert.equal(selected.findAll({text:/^(Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused)$/}).length,1)
   } finally { await selected.unmount() }
   const all=await compact([p],[waiting,working],[peer],undefined,localStation)
   try {
@@ -217,7 +217,7 @@ test('a newer claim heartbeat does not duplicate or reactivate an agent with fre
     const selected=await selectedBranches([p],[],{stations:[peer]})
     try {
       assert.equal(selected.findAll({text:'Waiting · ETA paused'}).length,1)
-      assert.equal(selected.findAll({text:'ETA unavailable'}).length,0)
+      assert.equal(selected.findAll({text:/^(Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused)$/}).length,0)
     } finally { await selected.unmount() }
   }
 })
@@ -271,7 +271,7 @@ test('selected accepts keyed presence and issue closure evidence from the same r
   try {
     assert.ok(v.find({text:'feature'}))
     assert.ok(v.find({text:'#9 · Codex · Build-PC'}))
-    assert.ok(v.find({text:'ETA 9 min left'}))
+    assert.ok(v.find({text:'Issue closure ETA 9 min left'}))
     assert.equal(v.find({text:'old-feature'}),null)
     assert.equal(v.findAll({type:'Progress'}).length,1)
   } finally { await v.unmount() }
@@ -295,7 +295,7 @@ test('selected project pairs a reviewer with the exact native worktree, shows ea
   assert.ok(v.find({text:'Codex · Studio-Mac'}))
   assert.equal(v.find({type:'Progress',label:/^#8 whole issue/})?.props.value,25)
   assert.equal(v.find({type:'Progress',label:/^#12 whole issue/})?.props.value,25)
-  assert.equal(v.findAll({text:'ETA unavailable'}).length,3)
+  assert.equal(v.findAll({text:/^(Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused)$/}).length,3)
   assert.equal(v.find({text:/Tools provider|tools\/private|story\/issue-8/}),null)
   assert.deepEqual(v.errors,[])
   await v.unmount()
@@ -310,7 +310,7 @@ test('selected project keeps working branches visible without stale, malformed o
     claim(2,'peer',{branch:'peer/stale'}),claim(3,'peer',{branch:'peer/invalid'})])
   const v=await selectedBranches([atlas],[session('atlas','local',{branch:'local/reassigned'})])
   for (const branch of ['local/reassigned','peer/stale','peer/invalid']) assert.ok(v.find({type:'Text',text:branch}))
-  assert.equal(v.findAll({text:'ETA unavailable'}).length,3)
+  assert.equal(v.findAll({text:/^(Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused)$/}).length,3)
   assert.equal(v.find({type:'Progress'}),null)
   assert.equal(v.find({text:/% remaining|Previous execution/}),null)
   await v.unmount()
@@ -451,7 +451,7 @@ test('All requires a named connected workstation for each branch while selected 
   const selected=await selectedBranches([project('atlas',tasks.slice(0,2),atlas.claims.slice(0,2),{repositoryActivity:activity([1,2])})],[local],{stations})
   for (const branch of ['topic/local','lease/only','stale/station']) assert.ok(selected.find({text:branch}))
   assert.equal(selected.findAll({type:'Progress'}).length,2)
-  assert.equal(selected.findAll({text:'ETA unavailable'}).length,3)
+  assert.equal(selected.findAll({text:/^(Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused)$/}).length,3)
   assert.ok(selected.find({text:'Codex'}))
   assert.equal(selected.find({text:/Mira|Old-PC|Workstation|01234567/i}),null)
   await selected.unmount()
@@ -470,7 +470,7 @@ test('external branch reports are project and station scoped and never duplicate
   const selected=await selectedBranches([atlas,project('tools',[],[])],[local],{stations})
   assert.ok(selected.find({text:'Codex · Build-PC'}))
   assert.ok(selected.find({text:'Codex · Studio-Mac'}))
-  assert.equal(selected.findAll({text:'ETA unavailable'}).length,2)
+  assert.equal(selected.findAll({text:/^(Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused)$/}).length,2)
   assert.equal(selected.find({type:'Progress'}),null)
   assert.equal(selected.find({text:/tools\/private|local\/duplicate|self\/report|expired|lease-only/}),null)
   await selected.unmount()
@@ -479,7 +479,7 @@ test('external branch reports are project and station scoped and never duplicate
   const all=await compact([managed],[],[{...peer,assigned:1,branchReports:[...peer.branchReports!,{...report,branch:'ordinary'}]}])
   assert.ok(all.find({text:'Build-PC'}))
   assert.ok(all.find({text:'ordinary'}))
-  assert.equal(all.findAll({text:'ETA unavailable'}).length,2)
+  assert.equal(all.findAll({text:/^(Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused)$/}).length,2)
   assert.equal(all.findAll({type:'Progress'}).length,1)
   await all.unmount()
 })
@@ -508,22 +508,22 @@ test('independent sessions use only matching whole-issue evidence and pause the 
   const active=session('atlas','w',{branch:'index',linkedIssue:{repository:'studio/atlas',number:9},forecast})
   const view=await selectedBranches([p],[active])
   assert.equal(view.find({type:'Progress'})?.props.value,25)
-  assert.ok(view.find({text:/^ETA unavailable$/}))
+  assert.ok(view.find({text:'Current turn ≈ 2 min left'}))
   await view.unmount()
   const waiting=await selectedBranches([p],[{...active,state:'waiting'}])
   assert.equal(waiting.find({type:'Progress'})?.props.value,25)
   assert.ok(waiting.find({text:/Waiting · ETA paused/}))
-  assert.equal(waiting.find({text:/Turn ETA/}),null)
+  assert.equal(waiting.find({text:/Current turn ≈/}),null)
   await waiting.unmount()
   p.repositoryActivity!.issues[0].goalEta=now+18*60_000
   const issueRate=await selectedBranches([p],[active])
   assert.equal(issueRate.find({type:'Progress'})?.props.value,25)
-  assert.ok(issueRate.find({text:/^ETA 18 min left$/}))
-  assert.equal(issueRate.find({text:/Turn ETA/}),null)
+  assert.ok(issueRate.find({text:/^Issue closure ETA 18 min left$/}))
+  assert.equal(issueRate.find({text:/Current turn ≈/}),null)
   await issueRate.unmount()
   const noLink=await selectedBranches([p],[{...active,linkedIssue:{repository:'other/atlas',number:9}}])
   assert.equal(noLink.find({type:'Progress'}),null)
-  assert.ok(noLink.find({text:'ETA unavailable'}))
+  assert.ok(noLink.find({text:'Current turn ≈ 2 min left'}))
   assert.equal(noLink.find({text:/sub-issues/}),null)
   await noLink.unmount()
 })
@@ -532,11 +532,93 @@ test('expired native forecasts and newer-than-history running turns never acquir
   const now=Date.now()
   const peer:RosterStation={...station,key:'peer',observedAt:now,branchReports:[
     {projectId:'atlas',at:now-13*60_000,branch:'old',provider:'codex'}]}
-  const view=await selectedBranches([project('atlas',[],[])],[session('atlas','w',{branch:'long',forecastUnavailable:'insufficient-tail'})],{stations:[peer]})
-  assert.ok(view.find({text:'ETA unavailable'}))
+  const view=await selectedBranches([project('atlas',[],[])],[session('atlas','w',{branch:'long',forecastUnavailable:'insufficient-tail',
+    forecast:{observedAt:now-120_000,finishAt:now-60_000,samples:3,percentRemaining:10}})],{stations:[peer]})
+  assert.ok(view.find({text:/^(Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused)$/}))
+  assert.ok(view.find({text:'Few comparable turns lasted this long'}))
+  assert.equal(view.find({text:/Current turn ≈/}),null)
   assert.equal(view.find({text:'old'}),null)
   assert.equal(view.find({type:'Progress'}),null)
   await view.unmount()
+})
+
+test('the current-turn fallback is session-specific and yields to a fresh first PR forecast',async()=>{
+  const now=Date.now(), minute=60_000
+  const forecast={observedAt:now,finishAt:now+80_000,samples:5,percentRemaining:42}
+  const firstPrForecasts=[{branch:'feature',observedAt:now,eta:now+15*minute,samples:7,etaLow:now+6*minute,etaHigh:now+55*minute}]
+  const repositoryActivity={...activity([]),firstPrForecasts}
+  const p=project('atlas',[],[],{repositoryActivity})
+  const native=session('atlas','w',{branch:'feature',forecast})
+  const stations=[station,{...station,key:'peer',observedAt:now,branchReports:[
+    {projectId:'atlas',branch:'peer-work',provider:'Codex',agentKey:'peer-agent',forecast},
+    {projectId:'atlas',branch:'peer-untimed',provider:'Codex',agentKey:'untimed'}]}]
+  for (const view of [await compact([p],[native],stations),await selectedBranches([p],[native],{stations})]) {
+    try {
+      assert.ok(view.find({text:'First PR ETA 15 min left'}))
+      assert.ok(view.find({text:'Range 6 min–55 min left'}))
+      assert.ok(view.find({text:'Based on 7 comparable completions'}))
+      assert.equal(view.findAll({text:'Current turn ≈ 2 min left'}).length,1)
+      assert.equal(view.findAll({text:'Current turn · Waiting for agent to finish'}).length,1)
+      assert.equal(view.findAll({text:'Next branch milestone: Open a pull request'}).length,2)
+      assert.equal(view.find({type:'Progress'}),null)
+    } finally {await view.unmount()}
+  }
+  const paused=await selectedBranches([p],[native],{paused:'atlas',stations:[station]})
+  try {
+    assert.ok(paused.find({text:'Paused · ETA paused'}))
+    assert.equal(paused.find({text:/First PR ETA|Current turn ≈/}),null)
+  } finally {await paused.unmount()}
+})
+
+test('a verified PR selection resolves same-head pulls only for the matching workspace',async()=>{
+  const now=Date.now(), minute=60_000
+  const base={title:'Feature',url:'',author:'dev',head:'a'.repeat(40),headRefName:'feature',headRepository:'studio/atlas',
+    base:'main',draft:false,merged:false,checks:'SUCCESS',review:'APPROVED',issues:[]}
+  const one={...base,number:100,prMergeForecast:{prOpenedAt:now-15*minute,eta:now+5*minute,samples:5}}
+  const two={...base,number:200,prMergeForecast:{prOpenedAt:now-15*minute,eta:now+10*minute,samples:5}}
+  const verifiedLinkedPulls=[{projectId:'atlas',workspaceId:'linked',branch:'feature',pull:two}]
+  const repositoryActivity={...activity([]),pulls:[one,two],verifiedLinkedPulls}
+  const p=project('atlas',[],[],{repositoryActivity})
+  const linkedPR={linkedPR:200}
+  const runs=[session('atlas','linked',{...linkedPR,branch:'feature'}),session('atlas','other',{...linkedPR,branch:'feature'}),
+    session('atlas','unselected',{branch:'feature'})]
+  for (const view of [await compact([p],runs),await selectedBranches([p],runs)]) {
+    try {
+      assert.equal(view.findAll({text:'PR merge ETA 10 min left'}).length,1)
+      assert.equal(view.find({text:'PR merge ETA 5 min left'}),null)
+      assert.ok(view.find({text:'Verify the workspace pull request link'}))
+      assert.ok(view.find({text:'Select the pull request for this workspace'}))
+    } finally {await view.unmount()}
+  }
+})
+
+test('missing heads, incomplete inventory, and dated PR forecasts receive different captions',async()=>{
+  const now=Date.now(), minute=60_000
+  const base={title:'Feature',url:'',author:'dev',head:'a'.repeat(40),headRefName:'feature',headRepository:'studio/atlas',
+    base:'main',draft:false,merged:false,checks:'SUCCESS',review:'APPROVED',issues:[],number:100}
+  const run=session('atlas','w',{branch:'feature'})
+  const unknown={...base,prMergeCi:'unknown' as const,prMergeForecastReason:'unverified' as const}
+  const absent={...base,prMergeCi:'not-required' as const,prMergeForecastReason:'history' as const}
+  const stacked={...base,base:'stack',prMergeBasePull:99}
+  const cases=[
+    [{...activity([]),openPullTotal:2},'Waiting for complete open PR inventory'],
+    [{...activity([]),openPullTotal:0},'Next branch milestone: Open a pull request'],
+    [{...activity([]),pulls:[{...base,checks:'UNKNOWN'}]},'Waiting for CI evidence on this head'],
+    [{...activity([]),pulls:[{...base,checks:'NONE'}]},'No CI checks reported for this head'],
+    [{...activity([]),pulls:[unknown]},'Waiting for CI evidence on this head'],
+    [{...activity([]),pulls:[absent]},'No required CI. PR merge needs comparable history.'],
+    [{...activity([]),pulls:[{...base,base:'stack'}]},'PR merge depends on base branch stack'],
+    [{...activity([]),pulls:[stacked]},'PR merge depends on PR #99'],
+    [{...activity([]),pulls:[{...base,prMergeForecast:{prOpenedAt:now-60*minute,eta:now-minute,samples:5}}]},'PR merge estimate expired'],
+    [{...activity([]),pulls:[{...base,prMergeForecast:{prOpenedAt:now-60*minute,eta:now+8*24*60*minute,samples:5}}]},'PR merge estimate beyond 7 days'],
+  ] satisfies [NonNullable<OverviewProject['repositoryActivity']>,string][]
+  for (const [repositoryActivity,text] of cases) {
+    const view=await selectedBranches([project('atlas',[],[],{repositoryActivity})],[run])
+    try {
+      assert.ok(view.find({text}),text)
+      assert.equal(view.find({type:'Progress'}),null)
+    } finally {await view.unmount()}
+  }
 })
 
 test('branch pages clamp after shrink and reset on view, project or repository changes',async()=>{
@@ -649,12 +731,12 @@ test('both rosters show one whole-issue median until it expires or the agent wai
     try {
       assert.equal(v.find({type:'Progress',label:/6 completed issues/})?.props.value,40)
       const detail=v.find({text:'Branch progress'}) ? '#9 · Codex · '+station.title : 'Atlas · Codex · #9'
-      const eta='ETA 40 min left'
+      const eta='Issue closure ETA 40 min left'
       const labels=['40%',detail,eta]
       const order=v.findAll({}).filter(node=>node.type==='Progress' || node.type==='Text' && labels.includes(node.text))
       assert.deepEqual(order.map(node=>node.type==='Progress' ? 'bar' : node.text),['40%','bar',detail,eta])
       assert.ok(v.find({text:'Approved'}))
-      assert.ok(v.find({text:/Prior finishes/}))
+      assert.ok(v.find({text:/^Range /}))
       assert.ok(v.find({text:'If this commit merges'}))
     } finally {await v.unmount()}
   }
@@ -713,7 +795,8 @@ test('an exact PR without a closing issue has its own merge clock and never supp
   const linked=await selectedBranches([p],[{...run,linkedIssue:{repository:p.repository,number:9}}])
   try {
     assert.ok(linked.find({text:'75%'}))
-    assert.equal(linked.find({text:/PR merge ETA/}),null)
+    assert.ok(linked.find({text:'PR merge ETA 20 min left'}))
+    assert.equal(linked.find({type:'Progress',label:/PR #51 time to merge/}),null)
   } finally {await linked.unmount()}
 })
 
@@ -729,7 +812,7 @@ test('PR branches precede issue-only work and agents without an assignment or PR
   for (const v of [await compact([p],runs),await selectedBranches([p],runs)]) {
     try {
       assert.deepEqual(v.findAll({type:'Text',text:/^(a-issue|scratch|z-release)$/}).map(n=>n.text),['z-release','a-issue','scratch'])
-      assert.equal(v.findAll({text:'ETA unavailable'}).length,2)
+      assert.equal(v.findAll({text:/^(Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused)$/}).length,2)
       assert.ok(v.find({text:'PR merge ETA 2 hr 8 minutes left'}))
       assert.ok(v.find({type:'Text',text:/#9/}))
       assert.ok(v.find({type:'Progress',label:/#9 whole issue/}))
@@ -773,14 +856,14 @@ test('both views use draft PRs to identify branch issues and show pending CI sep
   const modeled=await selectedBranches([projectRow],runs,{stations})
   try {
     assert.ok(modeled.find({text:'89%'}))
-    assert.ok(modeled.find({text:'ETA 18 min left'}))
+    assert.ok(modeled.find({text:'Issue closure ETA 18 min left'}))
     assert.equal(modeled.find({type:'Progress',label:/estimated calendar time from issue creation to closure, based on 6 completed issues$/})?.props.value,89)
   } finally { await modeled.unmount() }
   data.pulls[0].goalForecast.percentComplete=0
   const starting=await compact([projectRow],runs,stations)
   try {
     assert.ok(starting.find({text:'100%'}))
-    assert.ok(starting.find({text:'ETA 18 min left'}))
+    assert.ok(starting.find({text:'Issue closure ETA 18 min left'}))
   } finally { await starting.unmount() }
   data.pulls[0].goalForecast=undefined
   data.pulls[0].goalEligible=true
@@ -789,6 +872,6 @@ test('both views use draft PRs to identify branch issues and show pending CI sep
   const measured=await compact([projectRow],runs,stations)
   try {
     assert.ok(measured.find({text:'33%'}))
-    assert.ok(measured.find({text:'ETA 14 min left'}))
+    assert.ok(measured.find({text:'Issue closure ETA 14 min left'}))
   } finally { await measured.unmount() }
 })

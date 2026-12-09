@@ -1,18 +1,23 @@
 import { Box, Progress, Row, Stack, Text } from 'orca'
-import { relativeEta, roughDuration } from './forecast-display'
+import { etaStatus, freshForecast, relativeEta, roughDuration } from './forecast-display'
+import type {NativeSession, TurnForecast} from './protocol'
 import type {GoalForecastRange} from './pull-goal'
 import type {PullMergeEstimate} from './pr-merge-forecast'
 
 export const assignmentRoles = new Map([['IMPLEMENTING','Implementation'],['REMEDIATING','Remediation'],['REVIEWING','Review']])
 
+type EtaInterval = {etaLow?:number;etaHigh?:number}
+
 export type BranchGoal = {
   window?:GoalForecastRange
-  mergeWindow?:PullMergeEstimate
+  mergeWindow?:PullMergeEstimate & EtaInterval
+  mergeHint?:string
+  firstPr?:{eta:number;samples:number} & EtaInterval
   pull?:number
   steps?:import('./pr-milestones').Steps
   stage?:string
   prior?:import('./pre-pr-estimate').PrePrDisplay
-  interval?:{etaLow?:number;etaHigh?:number}
+  interval?:EtaInterval
   timingHint?:string
   issue?:number
   completedGoal?:true
@@ -22,22 +27,25 @@ export type BranchGoal = {
   hasPull?:boolean
   checklist?:{completed:number;total:number}
   eta?:number
+  issueTimingPaused?:boolean
+  turnTimingPaused?:boolean
 }
 
 export type BranchEvidence = {
   goal?:BranchGoal
   state?:'waiting'|'blocked'|'last-known'|'paused'
+  turn?:TurnForecast
+  turnUnavailable?:NativeSession['forecastUnavailable']
 }
 
 export function branchProgress({goal,state}:BranchEvidence={},now:number) {
   const model=goal?.issue ? goal.window : goal?.pull ? goal.mergeWindow : undefined
-  let modeledRemaining:number|undefined, modeledEta:number|undefined
+  let modeledRemaining:number|undefined
   if (model && !state && !goal?.closed) {
     const start='issueStartedAt' in model ? model.issueStartedAt : model.prOpenedAt
     const {eta,samples}=model
     if ([start,eta,samples].every(Number.isSafeInteger) && samples>=3 &&
         start>0 && start<=now && eta>now && eta-now<=7*86400_000) {
-      modeledEta=eta
       modeledRemaining=Math.max(1,Math.min(100,Math.round(100*(eta-now)/(eta-start))))
     }
   }
@@ -50,37 +58,41 @@ export function branchProgress({goal,state}:BranchEvidence={},now:number) {
     const share=100*(counts.total-counts.completed)/counts.total
     remaining=counts.completed===0 ? 100 : Math.max(1,Math.min(99,Math.round(share)))
   }
-  return {remaining,modeledEta}
+  return {remaining}
 }
 
 function timingText(message:string) {
-  if (message.length<=24) return <Text size="xs" muted>{message}</Text>
-  // SDK Text aligns wrapped lines to the start. Wrap phrases in the row, keeping each duration unit together.
-  const phrases=message.includes(' hr ') ? message.split(/(?<= hr )/) : message.match(/(?:\S+\s*){1,2}/g) ?? [message]
-  return <Row gap="xs" wrap justify="end">
-    {phrases.map((phrase,index)=><Text key={index} size="xs" muted>{phrase}</Text>)}
-  </Row>
+  return <Text size="xs" muted>{message}</Text>
 }
 
 export function compactEffort(heading:string|undefined, detail:string, wrapDetail:boolean, evidence:BranchEvidence|undefined, now:number) {
-  const {goal,state}=evidence ?? {}
-  const {remaining,modeledEta}=branchProgress(evidence,now)
+  const {goal,state,turn,turnUnavailable}=evidence ?? {}
+  const {remaining}=branchProgress(evidence,now)
   const counts=goal?.checklist
   const prMerge=!!goal?.pull && !goal.issue
   const paused={blocked:'Blocked',waiting:'Waiting',paused:'Paused','last-known':'Last reported'}
-  const directEta=relativeEta(goal?.eta,now)
-  const timing=goal?.completedGoal ? 'Complete' : goal?.closed ? 'Closed' :
-    state ? paused[state]+' · ETA paused' : directEta!=='ETA unavailable' ? directEta :
-    modeledEta ? (prMerge ? 'PR merge ' : '')+relativeEta(modeledEta,now) : 'ETA unavailable'
   const prior=goal?.prior
-  const carried=timing==='ETA unavailable' && prior && (!goal?.hasPull || prior.eta>now)
-  const priorLabel=goal?.hasPull ? 'Earlier issue estimate' : prior?.revised ? 'Updated issue estimate' :
-    prior?.basis==='initial' ? 'Planning default' : 'Issue estimate'
-  const timingLabel=carried ? priorLabel+' · '+roughDuration(prior.eta-now)+(prior.eta>now ? ' left' : ' overdue') : timing
-  const interval=goal?.interval
-  const historical=!state && (modeledEta || directEta!=='ETA unavailable') && interval?.etaLow && interval.etaHigh &&
-    interval.etaLow>now && interval.etaHigh>=interval.etaLow ?
-    'Prior finishes: '+roughDuration(interval.etaLow-now)+'–'+roughDuration(interval.etaHigh-now)+' left' : undefined
+  const issueEta=goal?.eta ?? goal?.window?.eta
+  const estimates=[
+    {target:'Issue closure',eta:issueEta,interval:goal?.interval,samples:goal?.samples ?? goal?.window?.samples,
+      hint:goal?.window?.cohort==='green-head' ? 'If this commit merges' : undefined},
+    {target:'PR merge',eta:goal?.mergeWindow?.eta,interval:goal?.mergeWindow,
+      samples:goal?.mergeWindow?.samples,hint:'If the PR merges'},
+    {target:'First PR',eta:goal?.firstPr?.eta,interval:goal?.firstPr,samples:goal?.firstPr?.samples},
+  ]
+  const timingPaused=state || goal?.closed || goal?.turnTimingPaused
+  const current=timingPaused ? [] : estimates.flatMap(estimate=>
+    estimate.eta!==undefined && etaStatus(estimate.eta,now)==='current' ? [{...estimate,eta:estimate.eta}] : [])
+  const approximate=!timingPaused && current.length===0 ? freshForecast(turn,now) : undefined
+  const priorLabel=goal?.hasPull ? 'Earlier issue closure estimate' : prior?.revised ? 'Updated issue closure estimate' :
+    prior?.basis==='initial' ? 'Issue closure planning default' : 'Issue closure estimate'
+  const hasIssueEta=current.some(({target})=>target==='Issue closure')
+  const showPrior=!timingPaused && !goal?.issueTimingPaused && prior &&
+    etaStatus(prior.eta,now)!=='missing' && !hasIssueEta
+  const older=timingPaused ? [] : estimates.filter(({eta})=>['expired','beyond'].includes(etaStatus(eta,now)))
+  const timingLabel=goal?.completedGoal ? 'Complete' : goal?.closed ? 'Closed' : state ? paused[state]+' · ETA paused' :
+    goal?.issueTimingPaused ? 'Issue estimate paused' : undefined
+  const showNext=!timingPaused && !goal?.issueTimingPaused && !current.length && !older.length && !showPrior
   const samples=goal?.samples ?? goal?.window?.samples
   let label='#'+goal?.issue+' whole issue, '+remaining+'% remaining'
   if (prMerge) label='PR #'+goal?.pull+' time to merge, estimated '+remaining+'% remaining'
@@ -94,8 +106,8 @@ export function compactEffort(heading:string|undefined, detail:string, wrapDetai
   const milestoneBar=steps?.remaining!==undefined && !counts && !goal?.closed && state!=='last-known'
   const completionBar=milestoneBar || !!goal?.completedGoal
   const value=completionBar && remaining!==undefined ? 100-remaining : remaining
-  if (milestoneBar) label='#'+goal?.issue+' PR milestones, '+value+'% complete, '+(
-    steps.basis==='history' ? 'weighted by prior issue closure times' : 'based on completed required steps')
+  if (milestoneBar) label=(prMerge ? 'PR #'+goal?.pull : '#'+goal?.issue+' PR')+' milestones, '+value+'% complete, '+(
+    steps.basis==='history' ? 'weighted by prior '+(prMerge ? 'PR merge' : 'issue closure')+' times' : 'based on completed required steps')
   if (goal?.completedGoal) label='#'+goal.issue+' issue complete'
   return <Stack gap="xs">
     {(heading || remaining!==undefined) && <Row gap="xs" align="center" justify={heading ? 'between' : 'end'}>
@@ -106,10 +118,25 @@ export function compactEffort(heading:string|undefined, detail:string, wrapDetai
     <Row gap="sm" align="start" justify="between">
       <Box grow minWidth={0}><Stack gap="xs"><Text size="xs" muted truncate={!wrapDetail}>{detail}</Text>{(gates || !state && goal?.stage) && <Text size="xs" muted>{gates || goal?.stage}</Text>}</Stack></Box>
       <Box align="end" shrink={false} maxWidth="60%">
-        {timingText(timingLabel)}
-        {historical && timingText(historical)}
-        {!carried && timing==='ETA unavailable' && goal?.timingHint && timingText(goal.timingHint)}
-        {modeledEta && goal?.window?.cohort==='green-head' && <Text size="xs" muted>If this commit merges</Text>}
+        {timingLabel && timingText(timingLabel)}
+        {current.map(({target,eta,interval,samples,hint})=><Stack key={target} gap="xs">
+          {timingText(target+' ETA '+relativeEta(eta,now))}
+          {interval?.etaLow && interval.etaHigh && interval.etaHigh>now && interval.etaHigh>=interval.etaLow &&
+            timingText('Range '+roughDuration(Math.max(0,interval.etaLow-now))+'–'+roughDuration(interval.etaHigh-now)+' left')}
+          {samples && timingText('Based on '+samples+' comparable completions')}
+          {hint && timingText(hint)}
+        </Stack>)}
+        {older.map(({target,eta})=><Text key={target} size="xs" muted>{target+' '+(etaStatus(eta,now)==='expired' ? 'estimate expired' : 'estimate beyond 7 days')}</Text>)}
+        {showPrior && timingText(priorLabel+' · '+(etaStatus(prior.eta,now)==='beyond' ? 'beyond 7 days' :
+          prior.eta<=now ? 'expired' : roughDuration(prior.eta-now)+' left'))}
+        {approximate && timingText('Current turn ≈ '+relativeEta(approximate.finishAt,now))}
+        {approximate && timingText('Based on '+approximate.samples+' comparable turns')}
+        {!timingPaused && goal?.mergeHint && timingText(goal.mergeHint)}
+        {!timingPaused && !goal?.issueTimingPaused && goal?.timingHint && !hasIssueEta && timingText(goal.timingHint)}
+        {showNext && !approximate && !goal?.issue && !goal?.pull && timingText('Current turn · Waiting for agent to finish')}
+        {showNext && !approximate && goal?.issue && !goal?.timingHint && !goal?.mergeHint && timingText('Waiting for issue closure evidence')}
+        {showNext && !approximate && turnUnavailable && timingText(turnUnavailable==='insufficient-tail' ?
+          'Few comparable turns lasted this long' : 'Limited current-turn history')}
       </Box>
     </Row>
   </Stack>

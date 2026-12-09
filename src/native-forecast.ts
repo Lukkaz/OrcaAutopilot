@@ -111,7 +111,8 @@ export class NativeTurnHistory {
         row.forecastUnavailable = history.length < minimumSamples ? 'insufficient-history' : 'insufficient-tail'
         continue
       }
-      const duration = surviving[Math.ceil(0.75 * surviving.length) - 1]
+      const middle = Math.floor(surviving.length / 2)
+      const duration = Math.round((surviving[middle] + surviving[Math.floor((surviving.length - 1) / 2)]) / 2)
       if (startedAt + duration <= emittedAt) continue
       row.forecast = {percentRemaining: Math.max(1, Math.round(100 * (duration - elapsed) / duration)),
         finishAt: startedAt + duration, observedAt, samples: surviving.length}
