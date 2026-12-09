@@ -1,6 +1,6 @@
 import {strict as assert} from 'node:assert'
 import {test} from 'node:test'
-import {mergeBaseline,summarize} from './eta-trial-metrics.mjs'
+import {firstPrReport,mergeBaseline,summarize} from './eta-trial-metrics.mjs'
 
 test('baseline uses only previously completed PRs that survived the checkpoint age',()=>{
   const at=Date.UTC(2026,0,7), age=20*60_000
@@ -8,6 +8,22 @@ test('baseline uses only previously completed PRs that survived the checkpoint a
   const history=[pull(1,age+60_000,at-1),pull(2,age+180_000,at-2),pull(3,age,at-3),pull(4,age+99_000,at+1)]
   assert.deepEqual(mergeBaseline([...history,history[0]],at-age,at),{eta:at+120_000,samples:2})
   assert.equal(mergeBaseline([],at-age,at),undefined)
+})
+
+test('first PR comparison uses frozen forecasts, counts unresolved work and keeps older unpaired records',()=>{
+  const min=60_000
+  const row={repo:'team/repo',started:min,issued:{observedAt:2*min,eta:5*min,etaLow:3*min,etaHigh:8*min},baselineEta:8*min}
+  const done={...row,end:'opened',outcome:{at:4*min}}
+  const result=firstPrReport([done,{...done,baselineEta:undefined},row,{...row,end:'censored'},
+    {...row,end:'existing'},{...done,issued:{eta:5*min,observedAt:4*min}},{repo:'team/other',started:min,end:'unknown'}])
+  assert.deepEqual(result.counts,{pending:1,opened:3,existing:1,censored:1,unknown:1})
+  assert.equal(result.eligible,6)
+  assert.equal(result.issued.issued,4)
+  assert.equal(result.issued.scored,2)
+  assert.equal(result.issued.insideInterval,2)
+  assert.equal(result.pairedWithMedian.baseline.scored,1)
+  assert.equal(result.pairedWithMedian.baseline.p50Minutes,4)
+  assert.equal(result.byRepository['team/other'].pairedWithMedian.candidate.p50Minutes,null)
 })
 
 test('coverage and paired error include the right risk sets for the same endpoint',()=>{

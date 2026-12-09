@@ -545,18 +545,18 @@ test('expired native forecasts and newer-than-history running turns never acquir
 test('the current-turn fallback is session-specific and yields to a fresh first PR forecast',async()=>{
   const now=Date.now(), minute=60_000
   const forecast={observedAt:now,finishAt:now+80_000,samples:5,percentRemaining:42}
-  const firstPrForecasts=[{branch:'feature',observedAt:now,eta:now+15*minute,samples:7,etaLow:now+6*minute,etaHigh:now+55*minute}]
+  const firstPrForecasts=[{projectId:'atlas',branch:'feature',observedAt:now,eta:now+15*minute,samples:7,etaLow:now+6*minute,etaHigh:now+55*minute}]
   const repositoryActivity={...activity([]),firstPrForecasts}
   const p=project('atlas',[],[],{repositoryActivity})
   const native=session('atlas','w',{branch:'feature',forecast})
   const stations=[station,{...station,key:'peer',observedAt:now,branchReports:[
-    {projectId:'atlas',branch:'peer-work',provider:'Codex',agentKey:'peer-agent',forecast},
+    {projectId:'atlas',branch:'feature',provider:'Codex',agentKey:'peer-agent',forecast},
     {projectId:'atlas',branch:'peer-untimed',provider:'Codex',agentKey:'untimed'}]}]
   for (const view of [await compact([p],[native],stations),await selectedBranches([p],[native],{stations})]) {
     try {
       assert.ok(view.find({text:'First PR ETA 15 min left'}))
       assert.ok(view.find({text:'Range 6 min–55 min left'}))
-      assert.ok(view.find({text:'Based on 7 comparable completions'}))
+      assert.ok(view.find({text:'Based on 7 observed branches'}))
       assert.equal(view.findAll({text:'Current turn ≈ 2 min left'}).length,1)
       assert.equal(view.findAll({text:'Current turn · Waiting for agent to finish'}).length,1)
       assert.equal(view.findAll({text:'Next branch milestone: Open a pull request'}).length,2)
@@ -568,6 +568,10 @@ test('the current-turn fallback is session-specific and yields to a fresh first 
     assert.ok(paused.find({text:'Paused · ETA paused'}))
     assert.equal(paused.find({text:/First PR ETA|Current turn ≈/}),null)
   } finally {await paused.unmount()}
+  const otherProject=await compact([{...p,repositoryActivity:{...repositoryActivity,
+    firstPrForecasts:firstPrForecasts.map(row=>({...row,projectId:'separate-clone'}))}}],[native])
+  try { assert.equal(otherProject.find({text:/First PR ETA/}),null) }
+  finally { await otherProject.unmount() }
   const partial=await compact([{...p,repositoryActivity:{...repositoryActivity,partial:true,openPullTotal:50}}],[native])
   try { assert.ok(partial.find({text:'First PR ETA 15 min left'})) }
   finally { await partial.unmount() }
@@ -721,6 +725,11 @@ test('both branch views render earned CI and review progress independently of th
       assert.ok(view.find({text:/Required CI passed.*Required review pending/}))
     } finally {await view.unmount()}
   }
+  const linked={...pr,goalSteps:undefined,prMergeSteps:pr.goalSteps}
+  const view=await compact([{...p,repositoryActivity:{...activity([]),branchEvidence:{issues:[],pulls:[linked]}}}],[run])
+  try {
+    assert.equal(view.find({type:'Progress',label:/PR #50 milestones/})?.props.value,50)
+  } finally {await view.unmount()}
 })
 
 test('both rosters show one whole-issue median until it expires or the agent waits',async()=>{

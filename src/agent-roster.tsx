@@ -70,11 +70,9 @@ function issueProgress(project:Project|undefined, issue:number|undefined, now:nu
   const exact=(p:BranchPull)=>!!branch && !p.merged && p.headRepository?.toLowerCase()===repository && p.headRefName===branch
   const openPulls=[...pulls.values()].filter(p=>!p.merged)
   const matches=openPulls.filter(exact)
-  const linkedPR=(session as (NativeSession & {linkedPR?:number})|undefined)?.linkedPR
+  const linkedPR=session?.linkedPR
   // The worker certifies explicit workspace links through a scoped GitHub read.
-  const linked=(activity as typeof activity & {
-    verifiedLinkedPulls?: {projectId:string;workspaceId:string;branch:string;pull:BranchPull}[]
-  }).verifiedLinkedPulls?.find(entry=>session && entry.projectId===session.projectId &&
+  const linked=activity.verifiedLinkedPulls?.find(entry=>session && entry.projectId===session.projectId &&
     entry.workspaceId===session.workspaceId && entry.branch===branch && entry.pull.number===linkedPR && exact(entry.pull))
   const observed=linkedPR===undefined ? matches.length===1 ? matches[0] : undefined : linked?.pull
   const pr=observed?.branchIssue && (!issue || issue===observed.branchIssue && observed.issues.includes(issue)) ? observed : undefined
@@ -86,17 +84,10 @@ function issueProgress(project:Project|undefined, issue:number|undefined, now:nu
   const missingTarget=linkedPR!==undefined && !linked ? 'Verify the workspace pull request link' :
     matches.length>1 ? 'Select the pull request for this workspace' :
     partial ? 'Waiting for complete open PR inventory' : 'Next branch milestone: Open a pull request'
-  const firstPr=!hasPull && linkedPR===undefined && branch ? (activity as typeof activity & {
-    firstPrForecasts?: Array<{branch:string;eta:number;observedAt:number;samples:number;etaLow?:number;etaHigh?:number}>
-  }).firstPrForecasts?.find(p=>p.branch===branch && Number.isSafeInteger(p.observedAt) &&
+  const firstPr=!hasPull && linkedPR===undefined && session?.local && branch ? activity.firstPrForecasts?.find(p=>
+    p.projectId===session.projectId && p.branch===branch && Number.isSafeInteger(p.observedAt) &&
     p.observedAt<=now && now-p.observedAt<branchFreshFor && Number.isSafeInteger(p.samples) && p.samples>=3) : undefined
-  // Optional fields also allow the roster to read snapshots from earlier workers.
-  const merge=observed as (BranchPull & {
-    prMergeForecastReason?:string
-    prMergeCi?:string
-    prMergeSteps?:BranchGoal['steps']
-    prMergeBasePull?:number
-  }) | undefined
+  const merge=observed
   const mergeWindow=merge?.prMergeForecast
   const ci=merge?.prMergeCi
   const ciCaption=ci==='not-required' ? 'No required CI' : ci==='unknown' ? 'CI status unknown' :
@@ -135,7 +126,8 @@ function issueProgress(project:Project|undefined, issue:number|undefined, now:nu
     !observed && !firstPr ? missingTarget :
     pr ? 'Waiting for issue closure evidence' : undefined
   return {issue,checklist,hasPull,pull:observed?.number,mergeWindow,mergeHint,firstPr,window,timingHint,stage,
-    issueTimingPaused:!!gated,turnTimingPaused,steps:pr?.goalSteps,prior:previous,
+    issueTimingPaused:!!gated,turnTimingPaused,steps:pr?.goalSteps ?? merge?.prMergeSteps,
+    mergeSteps:!pr?.goalSteps && !!merge?.prMergeSteps,prior:previous,
     interval:!gated ? liveForecast ?? window ?? forecast : undefined,
     forecastRemaining:liveForecast ? 100-liveForecast.percentComplete : undefined,samples:(liveForecast ?? (window ? undefined : forecast))?.samples,
     eta:gated ? undefined : liveForecast?.eta ?? window?.eta ?? forecast?.eta ??

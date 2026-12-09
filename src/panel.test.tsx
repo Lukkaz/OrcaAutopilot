@@ -459,7 +459,7 @@ test('unchanged heartbeats tick first PR, scoped merge and native-turn clocks in
       branchIssue:12,issues:[12],merged:false,goalForecast:{eta:at+180_000,percentComplete:50,samples:6},
       prMergeForecast:{prOpenedAt:at-60_000,eta:at+75_000,samples:6,etaLow:at+40_000,etaHigh:at+210_000}}
     const activity={...ordinaryActivity,pulls:[],observedAt:at,partial:true,openPullTotal:50,
-      firstPrForecasts:[{branch:'feature',eta:at+90_000,observedAt:at,samples:8}],
+      firstPrForecasts:[{projectId:'one',branch:'feature',eta:at+90_000,observedAt:at,samples:8}],
       verifiedLinkedPulls:[{projectId:'one',workspaceId:'linked',branch:'delivery',pull:scopedPull}]}
     const session={projectId:'one',workspaceName:'Work',title:'Work',local:true,state:'working' as const,provider:'codex'}
     const explicit={linkedPR:7}

@@ -14,6 +14,7 @@ export type BranchGoal = {
   mergeHint?:string
   firstPr?:{eta:number;samples:number} & EtaInterval
   pull?:number
+  mergeSteps?:boolean
   steps?:import('./pr-milestones').Steps
   stage?:string
   prior?:import('./pre-pr-estimate').PrePrDisplay
@@ -76,7 +77,7 @@ export function compactEffort(heading:string|undefined, detail:string, wrapDetai
   const {goal,state,turn,turnUnavailable}=evidence ?? {}
   const {remaining}=branchProgress(evidence,now)
   const counts=goal?.checklist
-  const prMerge=!!goal?.pull && !goal.issue
+  const prMerge=!!goal?.pull && (!goal.issue || goal.mergeSteps)
   const paused={blocked:'Blocked',waiting:'Waiting',paused:'Paused','last-known':'Last reported'}
   const prior=goal?.prior
   const issueEta=goal?.eta ?? goal?.window?.eta
@@ -129,7 +130,7 @@ export function compactEffort(heading:string|undefined, detail:string, wrapDetai
         {current.map(({target,eta,interval,samples,hint})=><Stack key={target} gap="xs">
           {timingText(target+' ETA '+relativeEta(eta,now))}
           {rangeText('Range',interval,now)}
-          {samples && timingText('Based on '+samples+' comparable completions')}
+          {samples && timingText('Based on '+samples+(target==='First PR' ? ' observed branches' : ' comparable completions'))}
           {hint && timingText(hint)}
         </Stack>)}
         {older.map(({target,eta})=><Text key={target} size="xs" muted>{target+' '+(etaStatus(eta,now)==='expired' ? 'estimate expired' : 'estimate beyond 7 days')}</Text>)}

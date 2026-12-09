@@ -10,13 +10,13 @@ import {readRepositoryActivity} from '../src/repository-activity.ts'
 import {createPullMergePool} from '../src/pr-merge-forecast.ts'
 import {activityQuery} from '../src/policy.ts'
 import {completedGoal,pullGoalFields} from '../src/pull-goal.ts'
-import {mergeBaseline,summarize} from './eta-trial-metrics.mjs'
+import {firstPrReport,mergeBaseline,summarize} from './eta-trial-metrics.mjs'
 
 const candidatePool=createPullMergePool()
 const minute=60_000
 const [mode,output,...args]=process.argv.slice(2)
-if (!output || !['enroll','capture','score'].includes(mode))
-  throw Error('Usage: node scripts/live-eta-cohort.mjs enroll OUT START_ISO END_ISO [LIMIT] | capture OUT PREVIOUS_RELEASE_ROOT | score OUT')
+if (!output || !['enroll','capture','score','first-pr-score'].includes(mode))
+  throw Error('Usage: node scripts/live-eta-cohort.mjs enroll OUT START_ISO END_ISO [LIMIT] | capture OUT PREVIOUS_RELEASE_ROOT | score OUT | first-pr-score JOURNAL_JSON')
 const dir=resolve(output)
 const planPath=join(dir,'plan.json')
 const execute=promisify(execFile)
@@ -193,6 +193,11 @@ async function score(plan) {
   }
   return {asOf:new Date().toISOString(),enrollment:plan.targets.length,byTarget:Object.fromEntries(Object.entries(result).map(([key,rows])=>
     [key,{...summarize(rows),byRepository:Object.fromEntries([...new Set(rows.map(r=>r.repo))].map(repo=>[repo,summarize(rows.filter(r=>r.repo===repo))])),rows}]))}
+}
+if (mode==='first-pr-score') {
+  const stored=await read(dir)
+  console.log(JSON.stringify(firstPrReport(Array.isArray(stored) ? stored : stored?.['first-pr.episodes.v1']),null,2))
+  process.exit(0)
 }
 await mkdir(dir,{recursive:true})
 if (mode==='enroll') {

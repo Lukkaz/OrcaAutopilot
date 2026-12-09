@@ -34,6 +34,38 @@ function errors(rows, arm) {
     medianWidthMinutes:quantile(ranges.map(r=>(r[arm].high-r[arm].low)/minute),.5)}
 }
 
+export function firstPrReport(episodes) {
+  if (!Array.isArray(episodes)) throw Error('Expected the first-pr.episodes.v1 journal array')
+  const groups=new Map()
+  const rows=[]
+  for (const episode of episodes) {
+    const {repo,started,end,issued,outcome,baselineEta}=episode
+    if (typeof repo!=='string' || !Number.isSafeInteger(started) ||
+        end!==undefined && !['existing','opened','censored','unknown'].includes(end)) throw Error('Invalid first PR episode')
+    const row={status:end??'pending'}
+    if (end==='opened' && Number.isSafeInteger(outcome?.at) && outcome.at>started) row.actual=outcome.at
+    if (issued && Number.isSafeInteger(issued.observedAt) && issued.observedAt>=started &&
+        Number.isSafeInteger(issued.eta) && issued.eta>issued.observedAt && end!=='existing' &&
+        (row.actual===undefined || issued.observedAt<row.actual)) {
+      row.candidate={eta:issued.eta,low:issued.etaLow,high:issued.etaHigh}
+      if (Number.isSafeInteger(baselineEta) && baselineEta>issued.observedAt) row.baseline={eta:baselineEta}
+    }
+    rows.push(row)
+    const group=groups.get(repo)??[]
+    group.push(row)
+    groups.set(repo,group)
+  }
+  function metrics(items) {
+    const counts={pending:0,opened:0,existing:0,censored:0,unknown:0}
+    for (const row of items) counts[row.status]++
+    const eligible=items.filter(row=>row.status!=='existing')
+    const paired=eligible.filter(row=>row.candidate && row.baseline)
+    return {observed:items.length,eligible:eligible.length,counts,issued:errors(eligible,'candidate'),
+      pairedWithMedian:{candidate:errors(paired,'candidate'),baseline:errors(paired,'baseline')}}
+  }
+  return {...metrics(rows),byRepository:Object.fromEntries([...groups].map(([repo,items])=>[repo,metrics(items)]))}
+}
+
 export function summarize(rows) {
   const counts={}
   for (const r of rows) counts[r.status]=(counts[r.status]??0)+1

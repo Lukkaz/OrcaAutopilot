@@ -19,10 +19,6 @@ import { collectRepositoryWork, mergedTotal, linkedPulls, repositoryWork, resetR
 import { matchesTasksReturn, type TasksReturnResult } from './tasks-navigation'
 
 type RepositoryRead = {projectId:string; activity?:RepositoryActivity; failure?:string; loading:boolean}
-type ScopedForecastActivity = RepositoryActivity & {
-  firstPrForecasts?: Array<{branch:string;observedAt:number;eta:number;etaLow?:number;etaHigh?:number}>
-  verifiedLinkedPulls?: Array<{projectId:string;workspaceId:string;branch:string;pull:import('./repository-activity').BranchPull}>
-}
 // Reads (including event handlers) always see the newest observation. An atom
 // notification sends a full panel tree, so only publish when its contents change.
 function observations<T>() {
@@ -55,7 +51,7 @@ function samePayload(previous:unknown, next:unknown):boolean {
 }
 function eligibleRepository(p:Project | undefined) { return !!p && p.local && !p.hidden && !p.readOnly && !p.sharedServer && p.kind==='git' }
 function inspectionEntry(p:Project|undefined) {return p?.readOnly || p?.sharedServer ? p : undefined}
-function hasGoalEvidence(activity:ScopedForecastActivity) {
+function hasGoalEvidence(activity:RepositoryActivity) {
   return !!activity.prePrPredictions?.length || !!activity.closedIssues?.length || activity.issues.some(issue=>issue.subIssues || issue.goalEta) ||
     !!activity.firstPrForecasts?.length || !!activity.verifiedLinkedPulls?.length ||
     !!activity.branchEvidence?.issues.length || !!activity.branchEvidence?.pulls.length ||
@@ -244,7 +240,7 @@ function freshnessChanged(from:number, now:number) {
       (eta && (crossed(eta) || crossed(effort.observedAt+5*60_000)))))
   const claimsChanged=(claims:OverviewProject['claims'])=>claims.some(claim=>crossed(claim.expiresAt) ||
     crossed(claim.heartbeatAt) || crossed(claim.heartbeatAt+15*60_000))
-  function issueTimesChanged(activity:ScopedForecastActivity|undefined,projectId:string) {
+  function issueTimesChanged(activity:RepositoryActivity|undefined,projectId:string) {
     if (!activity || !rosterVisible || !hasGoalEvidence(activity)) return false
     const fresh=goalEvidenceFresh(activity,now)
     const expiry=goalEvidenceFresh(activity,from)!==fresh
@@ -272,9 +268,8 @@ function freshnessChanged(from:number, now:number) {
       if (openHeads.has(prediction.branch)) continue
       const evidenceFresh=(at:number)=>prediction.observedAt<=at && at-prediction.observedAt<branchFreshFor
       if (expiry && evidenceFresh(from) || evidenceFresh(from)!==evidenceFresh(now) ||
-          evidenceFresh(now) && windowChanged(prediction)) firstPrHeads.add(prediction.branch)
+          evidenceFresh(now) && windowChanged(prediction)) firstPrHeads.add(JSON.stringify([prediction.projectId,prediction.branch]))
     }
-    const headChanged=(branch:string)=>changedHeads.has(branch) || firstPrHeads.has(branch)
     for (const session of localSessions) {
       if (!session.branch || !selected && session.state!=='working') continue
       const linked=session.linkedIssue
@@ -282,18 +277,18 @@ function freshnessChanged(from:number, now:number) {
       if (linked && changed.has(linked.number)) return true
       if (projectId!==session.projectId && !read(overview)?.projects.some(p=>p.projectId===session.projectId &&
           p.repository.toLowerCase()===repository)) continue
-      const linkedPR=(session as typeof session & {linkedPR?:number}).linkedPR
+      const linkedPR=session.linkedPR
       if (linkedPR===undefined) {
-        if (headChanged(session.branch)) return true
+        if (changedHeads.has(session.branch) || firstPrHeads.has(JSON.stringify([session.projectId,session.branch]))) return true
       } else if (activity.verifiedLinkedPulls?.some(entry=>entry.projectId===session.projectId &&
           entry.workspaceId===session.workspaceId && entry.branch===session.branch && entry.pull.number===linkedPR &&
           !entry.pull.merged && entry.pull.headRefName===session.branch && entry.pull.headRepository?.toLowerCase()===repository &&
           pullChanged(entry.pull))) return true
     }
     function sharedChanged(claims:OverviewProject['claims'],stations:OverviewProject['stations']) {
-      return claims.some(c=>c.expiresAt>now && (changed.has(c.issue) || c.branch && headChanged(c.branch))) ||
+      return claims.some(c=>c.expiresAt>now && (changed.has(c.issue) || c.branch && changedHeads.has(c.branch))) ||
         stations.some(s=>s.name && s.at<=now && now-s.at<branchFreshFor &&
-          s.branches?.some(b=>(selected || !b.state) && (b.issue && changed.has(b.issue) || headChanged(b.branch))))
+          s.branches?.some(b=>(selected || !b.state) && (b.issue && changed.has(b.issue) || changedHeads.has(b.branch))))
     }
     for (const project of read(overview)?.projects ?? []) {
       if ((!selected || selected===project.projectId) && project.repository.toLowerCase()===repository && sharedChanged(project.claims,project.stations)) return true
