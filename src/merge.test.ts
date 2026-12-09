@@ -97,7 +97,7 @@ test('the production tick requires deliberate head-bound approval for a supervis
       }
       return f.run(args)
     }
-    const start=()=>engineFor(orca,'p',repository,undefined,{readAuthority:async()=>live,verifyDesignation:async()=>{}},transport)
+    const start=()=>engineFor(orca,'p',repository,undefined,{availableMemory:()=>1024**3,readAuthority:async()=>live,verifyDesignation:async()=>{}},transport)
     const engine=start()
     await engine.tasks({readOnly:true})
     assert.equal(f.log.length,0)

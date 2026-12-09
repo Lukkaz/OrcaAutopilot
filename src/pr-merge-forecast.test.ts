@@ -116,8 +116,9 @@ test('the ordinary baseline issues a range while CI coverage and review remain e
   assert.equal(unknown.prMergeCi,'unknown')
   assert.equal(unknown.prMergeSteps?.review,'waiting')
   assert.equal(unknown.prMergeSteps?.remaining,undefined)
-  assert.deepEqual(unknown.prMergeForecast,{prOpenedAt:now-10*minute,eta:now+20*minute,
-    etaLow:now+10*minute,etaHigh:now+40*minute,samples:4,censored:0})
+  assert.deepEqual(unknown.prMergeForecast,{prOpenedAt:now-10*minute,eta:now+25*minute,
+    etaLow:now+10*minute,etaHigh:now+40*minute,samples:4})
+  assert.equal(unknown.prMergeForecastCohortShadow?.eta,now+20*minute)
   assert.equal(model(pr,{policy:noRequiredChecks}).prMergeCi,'not-required')
   assert.equal(model({...pr,headRefOid:'b'.repeat(40)}).prMergeForecastReason,'unverified')
   assert.equal(model({...pr,reviewDecision:'CHANGES_REQUESTED'},{review:'CHANGES_REQUESTED'}).prMergeForecastReason,'rework')
@@ -134,6 +135,18 @@ test('exact stacked base supplies independently timed history and a verified par
   assert.equal(model(pr,{merged:history('Topic/20'),peers:[parent]}).prMergeForecastReason,'history')
   const fork={...parent,headRepository:{nameWithOwner:'other/repo'},isCrossRepository:true}
   assert.equal(model(pr,{merged:history('topic/20'),peers:[fork]}).prMergeBasePull,undefined)
+})
+
+test('default-base merge forecasts use the repository median even when exact-history support is sparse',()=>{
+  const past=[merged(5,20,'release'),merged(6,40,'main'),{...merged(7,70,'other'),isCrossRepository:true},
+    merged(8,5),merged(9,15,'release'),{...merged(10,50),mergedAt:iso(now+minute)},
+    {...merged(11,30),repository:{nameWithOwner:'different/repo'}},merged(5,20,'release')]
+  const result=model(open(),{merged:past})
+  assert.equal(result.prMergeForecast?.samples,4)
+  assert.equal(result.prMergeForecast?.eta,now+20*minute)
+  assert.equal(result.prMergeForecastCohortShadow,undefined)
+  assert.equal(model(open(1,10,'stack'),{merged:past}).prMergeForecast,undefined)
+  assert.equal(model({...open(),mergeable:'CONFLICTING'},{merged:past}).prMergeForecast,undefined)
 })
 
 test('non-merges affect only the shadow candidate and sparse points remain unpromoted',()=>{

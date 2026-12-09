@@ -92,7 +92,8 @@ export async function externalCompletion(repository:string, issue:number, claim:
 class ClaimRenewalHeld extends Error {}
 const authorityReads = {readAuthority,verifyDesignation}
 export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: string, checkpoint:()=>void = () => {},
-  {readAuthority,verifyDesignation} = authorityReads, githubCommand:GhRunner = args => command('gh',args)) {
+  {readAuthority,verifyDesignation,availableMemory=freemem}: typeof authorityReads & {availableMemory?:()=>number} = authorityReads,
+  githubCommand:GhRunner = args => command('gh',args)) {
   const prefix = 'engine.v1.' + projectId + '.' + repository.toLowerCase().replace('/','.')
   const get = async <T>(key: string) => (await orca.storage.get(prefix + '.' + key)) as unknown as T | null
   const set = (key: string, value: unknown) => orca.storage.set(prefix + '.' + key, JSON.parse(JSON.stringify(value)) as JsonValue)
@@ -652,7 +653,7 @@ export function engineFor(orca: OrcaWorkerApi, projectId: string, repository: st
         }
       }
       if (!run || run.status==='paused') return
-      if (run.status==='running') await controller.tick(freemem() < 512 * 1024 * 1024)
+      if (run.status==='running') await controller.tick(availableMemory() < 512 * 1024 * 1024)
       const latest=await controller.get()
       if(!latest || latest.config.id!==run.config.id || latest.status==='paused') return
       try { await reportStages(latest) } catch { orca.log('Task stage reporting deferred.') }

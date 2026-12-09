@@ -8,7 +8,7 @@ import type { PipelineRun, PipelineTask } from './pipeline'
 import { stageSample } from './shared-stage'
 
 const start=Date.UTC(2026,11,4), repository='team/repo', head='a'.repeat(40)
-function scheduler(t:TestContext,phase:'complete'|'checks'|'reviewing',throttle=false) {
+function scheduler(t:TestContext,phase:'complete'|'checks'|'reviewing',throttle=false,availableMemory=()=>1024**3) {
   let now=start, receipts=0
   t.mock.method(Date,'now',()=>now)
   const reads={authority:0,intake:0,claim:0,pr:0,checks:0}
@@ -59,7 +59,7 @@ function scheduler(t:TestContext,phase:'complete'|'checks'|'reviewing',throttle=
   }
   return {reads,receipts:()=>receipts,revoke:()=>{claim.state='released'},async tick(seconds:number,expected:PipelineTask['phase']=phase) {
     now=start+seconds*1000
-    await engineFor(orca,'p',repository,undefined,{readAuthority:async()=>{reads.authority++;return live},
+    await engineFor(orca,'p',repository,undefined,{availableMemory,readAuthority:async()=>{reads.authority++;return live},
       verifyDesignation:async()=>{throw new Error('Unexpected designation check')}},github).tick()
     assert.equal((storage.get(prefix+'run') as PipelineRun).tasks[0].phase,expected)
   }}
@@ -73,6 +73,16 @@ for (const [phase,claim,pr] of [['complete',0,0],['checks',3,3],['reviewing',3,2
     assert.equal(f.receipts(),phase==='reviewing' ? 3 : 0)
   })
 }
+
+test('low memory renews ownership and resumes PR polling when memory recovers',async t=>{
+  let bytes=512*1024**2-1
+  const f=scheduler(t,'checks',false,()=>bytes)
+  await f.tick(0)
+  assert.deepEqual(f.reads,{authority:1,intake:1,claim:1,pr:0,checks:0})
+  bytes++
+  await f.tick(30)
+  assert.deepEqual(f.reads,{authority:2,intake:2,claim:2,pr:1,checks:1})
+})
 
 test('rate-limited review diagnostics back off across ticks while the receipt and lease stay live',async t=>{
   const f=scheduler(t,'reviewing',true)

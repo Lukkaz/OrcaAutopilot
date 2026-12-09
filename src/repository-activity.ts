@@ -24,10 +24,10 @@ export type BranchIssue = Pick<RepositoryActivity['issues'][number], 'number'|'s
 export function compactBranchPull(pr:RepositoryActivity['pulls'][number]):BranchPull {
   const {number,head,base,draft,merged,review,checks,issues,headRefName,headRepository,branchIssue,
     goalEligible,goalSteps,goalForecastReason,goalForecast,goalForecastRange,goalChecklist,goalLinkMissing,prMergeForecast,prMergeForecastReason,prMergeForecastShadow,
-    prMergeForecastGateShadow,prMergeSteps,prMergeCi,prMergeBasePull,baseStatus}=pr
+    prMergeForecastCohortShadow,prMergeForecastGateShadow,prMergeSteps,prMergeCi,prMergeBasePull,baseStatus}=pr
   const compact:BranchPull={number,head,base,draft,merged,review,checks,issues,headRefName,headRepository,branchIssue,
     goalEligible,goalSteps,goalForecastReason,goalForecast,goalForecastRange,goalChecklist,goalLinkMissing,prMergeForecast,prMergeForecastReason,prMergeForecastShadow,
-    prMergeForecastGateShadow,prMergeSteps,prMergeCi,prMergeBasePull,baseStatus}
+    prMergeForecastCohortShadow,prMergeForecastGateShadow,prMergeSteps,prMergeCi,prMergeBasePull,baseStatus}
   for (const key of Object.keys(compact) as (keyof BranchPull)[]) {
     if (compact[key]===undefined) delete compact[key]
   }

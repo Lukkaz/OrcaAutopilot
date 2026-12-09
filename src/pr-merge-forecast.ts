@@ -138,6 +138,7 @@ export type PullMergeReason = 'unverified'|'stale'|'blocked'|'rework'|'overdue'|
 export type PullMergeCI = 'unknown'|'not-required'|'pending'|'passed'|'failed'
 export type PullMergeModel = {
   prMergeForecast?:PullMergeEstimate
+  prMergeForecastCohortShadow?:PullMergeEstimate
   prMergeForecastShadow?:PullMergeEstimate
   prMergeForecastGateShadow?:PullMergeEstimate
   prMergeForecastReason?:PullMergeReason
@@ -318,13 +319,38 @@ export function pullMergeModel(raw:unknown, merged:unknown, open:unknown[], clos
     result.prMergeForecastGateShadow={prOpenedAt:opened,eta,etaLow,etaHigh,samples,censored}
   }
   if (age>horizon) return reject('outside-horizon')
+  // Keep the exact-base, intake-matched model available for paired evaluation.
+  // On the default base the repository median performed better in the minute-20 historical replay.
+  const cohortDuration=matches.length>=completed/4 ? completionMedian(matches,waiting) : undefined
+  if (cohortDuration!==undefined && cohortDuration-age<=horizon)
+    result.prMergeForecastCohortShadow=range(cohortDuration,Math.min(...matches),Math.max(...matches),matches.length,waiting.length)
+  if (pr.baseRefName===defaultBase && Array.isArray(merged) && merged.length<=goalHistoryLimit) {
+    const durations:number[]=[]
+    const included=new Set<number>()
+    for (const item of merged) {
+      const peer=row(item)
+      if (peer.state!=='MERGED' || repositoryName(peer.repository)!==repository ||
+          !positiveNumber(peer.number) || peer.number===pr.number || included.has(peer.number)) continue
+      const start=sourceTime(peer.createdAt), end=sourceTime(peer.mergedAt)
+      if (start===undefined || end===undefined || end>observedAt || end-start<=age) continue
+      included.add(peer.number)
+      durations.push(end-start)
+    }
+    if (durations.length>=3) {
+      durations.sort((a,b)=>a-b)
+      const middle=Math.floor(durations.length/2)
+      const duration=Math.round((durations[middle]+durations[Math.floor((durations.length-1)/2)])/2)
+      if (duration-age>horizon) return reject('outside-horizon')
+      return {...result,prMergeForecast:{prOpenedAt:opened,eta:opened+duration,samples:durations.length,
+        etaLow:opened+durations[0],etaHigh:opened+durations[durations.length-1]}}
+    }
+  }
   if (completed>=3 && !matches.length) return reject('overdue')
   if (matches.length<3) return reject('history')
   if (matches.length<completed/4) return reject('uncertain')
-  const duration=completionMedian(matches,waiting)
-  if (duration===undefined) return reject('uncertain')
-  if (duration-age>horizon) return reject('outside-horizon')
-  return {...result,prMergeForecast:range(duration,Math.min(...matches),Math.max(...matches),matches.length,waiting.length)}
+  if (cohortDuration===undefined) return reject('uncertain')
+  if (!result.prMergeForecastCohortShadow) return reject('outside-horizon')
+  return {...result,prMergeForecast:result.prMergeForecastCohortShadow}
 }
 
 type PoolObservation = Outcome & {workflow:string; intake:NonNullable<ReturnType<typeof intake>>}

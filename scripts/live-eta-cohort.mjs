@@ -80,7 +80,7 @@ async function forecast(reader,t,pr,viewer,query,prMergePool) {
     journal:{records:[],save:async rows=>{issueRecord=rows.find(r=>r.pull===t.number && r.opened===t.opened)}}})
   const row=[...activity.pulls,...(activity.branchEvidence?.pulls??[])].find(r=>r.number===t.number && !r.merged)
   return {issue:issueRecord?.issue??row?.branchIssue,merge:timing(row?.prMergeForecast),
-    sparseShadow:timing(row?.prMergeForecastShadow),gateShadow:timing(row?.prMergeForecastGateShadow),
+    cohortShadow:timing(row?.prMergeForecastCohortShadow),sparseShadow:timing(row?.prMergeForecastShadow),gateShadow:timing(row?.prMergeForecastGateShadow),
     issueClosure:timing(issueRecord&&{eta:issueRecord.eta,etaLow:issueRecord.low,etaHigh:issueRecord.high}),
     observedPull:!!row,reason:row?.prMergeForecastReason??(row?'insufficient-history-or-gates':'no-observed-row'),
     issueReason:row?.goalForecastReason,stage:{ci:row?.prMergeCi??row?.goalSteps?.ci,
@@ -158,6 +158,7 @@ async function score(plan) {
           if (observation && observation.observedAt>=t.checkpoint && observation.observedAt<=observation.issuedAt && observation.issuedAt>=t.checkpoint && observation.issuedAt<t.checkpoint+minute && (merge || observation.issue===issue)) {
             row[arm]=observation[endpoint]
             if (arm==='candidate' && merge) {
+              row.cohortShadow=observation.cohortShadow
               row.sparseShadow=observation.sparseShadow
               row.gateShadow=observation.gateShadow
             }
@@ -180,6 +181,7 @@ async function score(plan) {
             const lastEligible=Math.min(end,Date.parse(pr.mergedAt))
             if (lastEligible<=rec.candidate?.issuedAt) {
               delete row.candidate
+              delete row.cohortShadow
               delete row.sparseShadow
               delete row.gateShadow
             }

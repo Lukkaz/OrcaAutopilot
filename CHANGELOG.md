@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.36
+
+- For verified PRs targeting the default branch, merge timing now uses the median duration of past merges in this repository that lasted at least as long as the open PR. It needs three eligible merges. A historical minute-20 replay found lower median and p80 error using this estimate. PRs targeting other base branches retain their separate history.
+- The narrower timing model is recorded alongside the repository median in the prospective trial. The card continues to use current CI and review evidence for blockers and milestone progress.
+
 ## 0.1.35
 
 - Branch cards name the event being estimated. An exact pull request can show both PR merge and issue closure. CI, review, rework and a known base PR explain progress when they hold up a merge.
