@@ -103,6 +103,7 @@ export type NativeSession = {
   state: 'working' | 'waiting' | 'blocked' | 'done'
   terminalId: string | null
   forecast?: TurnForecast
+  forecastRange?: {etaLow:number;etaHigh:number}
   forecastUnavailable?: 'insufficient-history' | 'insufficient-tail'
 }
 

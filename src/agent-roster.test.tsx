@@ -568,6 +568,9 @@ test('the current-turn fallback is session-specific and yields to a fresh first 
     assert.ok(paused.find({text:'Paused · ETA paused'}))
     assert.equal(paused.find({text:/First PR ETA|Current turn ≈/}),null)
   } finally {await paused.unmount()}
+  const partial=await compact([{...p,repositoryActivity:{...repositoryActivity,partial:true,openPullTotal:50}}],[native])
+  try { assert.ok(partial.find({text:'First PR ETA 15 min left'})) }
+  finally { await partial.unmount() }
 })
 
 test('a verified PR selection resolves same-head pulls only for the matching workspace',async()=>{

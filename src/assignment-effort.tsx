@@ -35,6 +35,7 @@ export type BranchEvidence = {
   goal?:BranchGoal
   state?:'waiting'|'blocked'|'last-known'|'paused'
   turn?:TurnForecast
+  turnRange?:NativeSession['forecastRange']
   turnUnavailable?:NativeSession['forecastUnavailable']
 }
 
@@ -63,6 +64,12 @@ export function branchProgress({goal,state}:BranchEvidence={},now:number) {
 
 function timingText(message:string) {
   return <Text size="xs" muted>{message}</Text>
+}
+
+function rangeText(label:string, interval:EtaInterval|undefined, now:number) {
+  const {etaLow,etaHigh}=interval ?? {}
+  if (etaLow && etaHigh && Number.isSafeInteger(etaLow) && Number.isSafeInteger(etaHigh) && etaHigh>now && etaHigh>=etaLow)
+    return timingText(label+' '+roughDuration(Math.max(0,etaLow-now))+'–'+roughDuration(etaHigh-now)+' left')
 }
 
 export function compactEffort(heading:string|undefined, detail:string, wrapDetail:boolean, evidence:BranchEvidence|undefined, now:number) {
@@ -121,8 +128,7 @@ export function compactEffort(heading:string|undefined, detail:string, wrapDetai
         {timingLabel && timingText(timingLabel)}
         {current.map(({target,eta,interval,samples,hint})=><Stack key={target} gap="xs">
           {timingText(target+' ETA '+relativeEta(eta,now))}
-          {interval?.etaLow && interval.etaHigh && interval.etaHigh>now && interval.etaHigh>=interval.etaLow &&
-            timingText('Range '+roughDuration(Math.max(0,interval.etaLow-now))+'–'+roughDuration(interval.etaHigh-now)+' left')}
+          {rangeText('Range',interval,now)}
           {samples && timingText('Based on '+samples+' comparable completions')}
           {hint && timingText(hint)}
         </Stack>)}
@@ -130,6 +136,7 @@ export function compactEffort(heading:string|undefined, detail:string, wrapDetai
         {showPrior && timingText(priorLabel+' · '+(etaStatus(prior.eta,now)==='beyond' ? 'beyond 7 days' :
           prior.eta<=now ? 'expired' : roughDuration(prior.eta-now)+' left'))}
         {approximate && timingText('Current turn ≈ '+relativeEta(approximate.finishAt,now))}
+        {approximate && rangeText('Observed turn range',evidence?.turnRange,now)}
         {approximate && timingText('Based on '+approximate.samples+' comparable turns')}
         {!timingPaused && goal?.mergeHint && timingText(goal.mergeHint)}
         {!timingPaused && !goal?.issueTimingPaused && goal?.timingHint && !hasIssueEta && timingText(goal.timingHint)}

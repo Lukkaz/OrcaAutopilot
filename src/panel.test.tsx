@@ -446,6 +446,70 @@ test('an exact PR head updates the calendar estimate and expires stage evidence 
   } finally {Date.now=clock;await view?.unmount()}
 })
 
+test('unchanged heartbeats tick first PR, scoped merge and native-turn clocks independently',async()=>{
+  const clock=Date.now
+  const at=clock()
+  let now=at
+  Date.now=()=>now
+  let view:Awaited<ReturnType<typeof mount>>|undefined
+  try {
+    const ordinaryActivity=ordinary()
+    const linkedIssue={repository:ordinaryActivity.repository,number:12}
+    const scopedPull={...ordinaryActivity.pulls[0],number:7,headRefName:'delivery',headRepository:ordinaryActivity.repository,
+      branchIssue:12,issues:[12],merged:false,goalForecast:{eta:at+180_000,percentComplete:50,samples:6},
+      prMergeForecast:{prOpenedAt:at-60_000,eta:at+75_000,samples:6,etaLow:at+40_000,etaHigh:at+210_000}}
+    const activity={...ordinaryActivity,pulls:[],observedAt:at,partial:true,openPullTotal:50,
+      firstPrForecasts:[{branch:'feature',eta:at+90_000,observedAt:at,samples:8}],
+      verifiedLinkedPulls:[{projectId:'one',workspaceId:'linked',branch:'delivery',pull:scopedPull}]}
+    const session={projectId:'one',workspaceName:'Work',title:'Work',local:true,state:'working' as const,provider:'codex'}
+    const explicit={linkedPR:7}
+    const directory:ProjectInventory={...inventory,nativeSessions:[
+      {...session,workspaceId:'first',terminalId:'a',branch:'feature'},
+      {...session,...explicit,workspaceId:'linked',terminalId:'b',branch:'delivery',linkedIssue},
+      {...session,workspaceId:'turn',terminalId:'c',branch:'scratch',forecast:{observedAt:at-11*60_000,finishAt:at+90_000,samples:10,percentRemaining:50},
+        forecastRange:{etaLow:at+30_000,etaHigh:at+210_000}}]}
+    view=await mount(panel,{host:mockHost({requests:{
+      'dashboard.get':()=>fresh,'dashboard.inventory':()=>directory,'dashboard.workspaceProject':()=>local.id,
+      'dashboard.repositoryActivity':()=>activity,'dashboard.overview':()=>({observedAt:now,partial:false,projects:[]})
+    }})})
+    assert.ok(view.find({text:'PR merge ETA 2 min left'}))
+    assert.ok(view.find({text:'Issue closure ETA 3 min left'}))
+    assert.ok(view.find({text:'First PR ETA 2 min left'}))
+    assert.ok(view.find({text:'Current turn ≈ 2 min left'}))
+    assert.ok(view.find({text:/^Observed turn range/}))
+    assert.ok(view.find({text:'Range 1 min–4 min left'}))
+    now=at+11_000
+    await view.post('dashboard.inventoryChanged',directory)
+    assert.ok(view.find({text:'Range under 1 min–3 min left'}))
+    assert.ok(view.find({text:'PR merge ETA 2 min left'}))
+    now=at+15_000
+    await view.post('dashboard.inventoryChanged',directory)
+    assert.ok(view.find({text:'PR merge ETA 1 min left'}))
+    assert.ok(view.find({text:'First PR ETA 2 min left'}))
+    now=at+30_000
+    await view.post('dashboard.inventoryChanged',directory)
+    assert.ok(view.find({text:'PR merge ETA 1 min left'}))
+    assert.ok(view.find({text:'Issue closure ETA 3 min left'}))
+    assert.ok(view.find({text:'First PR ETA 1 min left'}))
+    assert.ok(view.find({text:'Current turn ≈ 1 min left'}))
+    now=at+60_000
+    await view.post('dashboard.inventoryChanged',directory)
+    assert.ok(view.find({text:'Current turn · Waiting for agent to finish'}))
+    assert.equal(view.find({text:/^Observed turn range/}),null)
+    now=at+75_000
+    await view.post('dashboard.inventoryChanged',directory)
+    assert.ok(view.find({text:'PR merge estimate expired'}))
+    assert.ok(view.find({text:'First PR ETA 1 min left'}))
+    now=at+90_000
+    await view.post('dashboard.inventoryChanged',directory)
+    assert.ok(view.find({text:'First PR estimate expired'}))
+    now=at+12*60_000
+    await view.post('dashboard.inventoryChanged',directory)
+    assert.equal(view.find({text:'PR merge estimate expired'}),null)
+    assert.equal(view.find({text:'First PR estimate expired'}),null)
+  } finally {Date.now=clock;await view?.unmount()}
+})
+
 test('project picker follows native focus, preserves manual All within the project and leaves its running coordinator in place',async()=>{
   const requests:string[]=[]
   let current='one'

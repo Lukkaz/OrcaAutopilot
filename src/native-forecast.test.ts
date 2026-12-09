@@ -13,9 +13,9 @@ function snapshot(state: NativeSession['state'], start: number, at: number, sess
     provider, title: null, terminalId: 'terminal'}
   return nativeObservation(row, session, provider, base + start, base + at)!
 }
-async function seed(history: NativeTurnHistory) {
+async function seed(history: NativeTurnHistory,durations=[10_000,20_000,30_000,40_000,50_000]) {
   let start = 0
-  for (const duration of [10_000, 20_000, 30_000, 40_000, 50_000]) {
+  for (const duration of durations) {
     const end = start + duration
     await history.observe([snapshot('working', start, end)], () => base + end)
     await history.observe([snapshot('done', end + 1000, end + 1500)], () => base + end + 1500)
@@ -38,6 +38,7 @@ test('only measured same-provider turns supply conditional forecasts after resta
   const other = snapshot('working', start, at, 'another', 'Claude')
   await restarted.observe([current, other], () => base + at)
   assert.deepEqual(current.row.forecast, {samples: 3, observedAt: base + at, finishAt: base + start + 40_000, percentRemaining: 48})
+  assert.equal(current.row.forecastRange,undefined)
   assert.equal(other.row.forecastUnavailable, 'insufficient-history')
   const tail = snapshot('working', start, start + 50_000)
   await restarted.observe([tail], () => tail.observedAt)
@@ -49,6 +50,15 @@ test('only measured same-provider turns supply conditional forecasts after resta
     assert.equal(idle.row.forecast, undefined)
     assert.equal(idle.row.forecastUnavailable, undefined)
   }
+})
+
+test('only a sufficiently large surviving sample supplies empirical bounds outside the peer timer',async()=>{
+  const history=new NativeTurnHistory(memory())
+  const start=await seed(history,Array.from({length:12},(_,index)=>(index+1)*10_000))
+  const current=snapshot('working',start,start+25_000)
+  await history.observe([current],()=>current.observedAt)
+  assert.deepEqual(current.row.forecast,{samples:10,observedAt:base+start+25_000,finishAt:base+start+75_000,percentRemaining:67})
+  assert.deepEqual(current.row.forecastRange,{etaLow:base+start+40_000,etaHigh:base+start+100_000})
 })
 
 test('break continuity on missing observations, stale data, ambiguous endpoints and session replacement', async () => {
