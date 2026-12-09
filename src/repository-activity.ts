@@ -6,7 +6,7 @@ import {checkpointGeneration,type CheckpointGeneration,gateState,observedStepFor
 import { completedGoal, type GoalTimeline, type ForecastReason, goalHistoryLimit, prePrIssueHistory, pullGoalFields, pullGoalModel, type GoalForecastRange, type GoalHistoryEvidence } from './pull-goal.ts'
 import { sourceTime } from './activity-time.ts'
 import { lastPrePrEstimate, forecastFields, scorePrePr, type PrePrRead, type PrePrAccuracy, type PrePrDisplay } from './pre-pr-estimate.ts'
-import { estimatePullMerge, type PullMergeEstimate } from './pr-merge-forecast.ts'
+import { pullMergeModel, type PullMergeModel } from './pr-merge-forecast.ts'
 import { Buffer } from 'node:buffer'
 import type { GhRunner } from './github'
 import { activityQuery } from './policy.ts'
@@ -19,7 +19,7 @@ export type MergedPageResult = {repository:string; pulls:RepositoryActivity['pul
 
 export type BranchPull = Pick<RepositoryActivity['pulls'][number],
   'number'|'head'|'base'|'draft'|'merged'|'review'|'checks'|'issues'|'headRefName'|'headRepository'|
-  'branchIssue'|'goalSteps'|'goalEligible'|'goalForecastReason'|'goalForecast'|'goalForecastRange'|'goalChecklist'|'goalLinkMissing'|'prMergeForecast'|'baseStatus'>
+  'branchIssue'|'goalSteps'|'goalEligible'|'goalForecastReason'|'goalForecast'|'goalForecastRange'|'goalChecklist'|'goalLinkMissing'|'baseStatus'|keyof PullMergeModel>
 export type BranchIssue = Pick<RepositoryActivity['issues'][number], 'number'|'subIssues'|'goalEta'>
 export type RepositoryActivity = {
   checkpointAccuracy?:Accuracy
@@ -51,7 +51,7 @@ export type RepositoryActivity = {
     /** Older snapshots may carry a child-only extrapolation in subIssues.eta. */
     blockedBy?:number[]; blockersPartial?:true
     subIssues?: {completed: number; total: number; eta?: number}}[]
-  pulls: {
+  pulls: (PullMergeModel & {
     updatedAt?: number; number: number; title: string; url: string; author: string; head: string; base: string
     draft: boolean; merged: boolean; review: string; checks: string; issues: number[]
     overlaps?: number[]; pathsPartial?: boolean; reviewers?: string[]; checkNote?: string
@@ -60,7 +60,6 @@ export type RepositoryActivity = {
     branchIssue?:number
     goalChecklist?:{completed:number; total:number}
     goalLinkMissing?:true
-    prMergeForecast?:PullMergeEstimate
     repositoryMedian?:GoalForecastRange
     checkpointModel?:CheckpointGeneration
     originalModelEta?:number
@@ -72,7 +71,7 @@ export type RepositoryActivity = {
     goalForecastRange?:GoalForecastRange
     goalHistoryEvidence?:GoalHistoryEvidence
     baseStatus?: 'conflict' | 'behind' | 'blocked'
-  }[]
+  })[]
 }
 
 const issueLimit = 40, openLimit = 30, mergedLimit = 20, closedLimit = 12, detailLimit = 10
@@ -137,7 +136,7 @@ const repositoryQuery = (fields:string,compact=false) => `query RepositoryActivi
       } pageInfo { hasNextPage }
     }
     closedPulls:pullRequests(first:${compact ? 4 : closedLimit}, states:[CLOSED], orderBy:{field:UPDATED_AT,direction:DESC}) {
-      nodes { ...activityPull } pageInfo { hasNextPage }
+      nodes { ...activityPull closedAt createdAt state isCrossRepository repository { nameWithOwner } goalIssue: closingIssuesReferences(first:1) { totalCount nodes { number } } } pageInfo { hasNextPage }
     }
     open:pullRequests(first:${compact ? 6 : openLimit}, states:[OPEN], orderBy:{field:UPDATED_AT,direction:DESC}) {
       totalCount nodes { ...openActivityPull } pageInfo { hasNextPage endCursor }
@@ -767,10 +766,6 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
       const references=record(raw.closingIssuesReferences)
       if (completeHeads && matches.length===1 && completePage(references,detailLimit) && (references.nodes as Node[]).length===0) {
         pr.goalLinkMissing=true
-        if (!pr.baseStatus && pr.review!=='CHANGES_REQUESTED' && verifiedGoalChecks.has(raw) && Array.isArray(mergedHistory)) {
-          const estimate=estimatePullMerge(raw,mergedHistory,allOpen,repository,result.observedAt)
-          if (estimate) pr.prMergeForecast=estimate
-        }
       }
       if (!completeHeads || matches.length!==1 || !completePage(references,detailLimit) ||
           (references.nodes as Node[]).length!==1 || pr.issues.length!==1) continue
@@ -803,6 +798,19 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
           extra?.rows ?? older,milestones,extra?.merges) : first)
       }
     }
+  }
+  // This endpoint remains an exact PR merge even when a linked issue has no timing.
+  const closedHistory=record(repo.closedPulls).nodes
+  const mergePolicy=gatePolicy(repo.milestoneBase)
+  for (const pr of result.pulls) {
+    const matches=pr.headRefName ? heads.get(pr.headRefName) : undefined
+    if (!completeHeads || matches?.length!==1 || matches[0].number!==pr.number) {
+      pr.prMergeForecastReason='unverified'
+      continue
+    }
+    const merge=pullMergeModel(matches[0],mergedHistory,allOpen,closedHistory,repository,result.base,result.observedAt,
+      pr.base===result.base ? mergePolicy : gatePolicy(undefined),pr)
+    Object.assign(pr,merge)
   }
   for (const row of result.pulls) {
     row.overlaps = []
