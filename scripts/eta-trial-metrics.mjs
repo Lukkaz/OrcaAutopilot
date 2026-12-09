@@ -79,7 +79,7 @@ export function summarize(rows) {
     absoluteErrors:Object.fromEntries(arms.map(arm=>[arm,errors(issued,arm)])),
     pairedWithMedian:{candidate:errors(paired,'candidate'),baseline:errors(paired,'baseline')},
     pairedWithReleased:{candidate:errors(vsReleased,'candidate'),released:errors(vsReleased,'released')},
-    shadowComparisons:Object.fromEntries(['sparseShadow','gateShadow'].map(arm=>{
+    shadowComparisons:Object.fromEntries(['sparseShadow','gateShadow','cohortShadow'].map(arm=>{
       const pairs=issued.filter(r=>Number.isFinite(r[arm]?.eta) && Number.isFinite(r.baseline?.eta))
       return [arm,{candidate:errors(issued,arm),pairedCandidate:errors(pairs,arm),pairedMedian:errors(pairs,'baseline')}]
     })),
