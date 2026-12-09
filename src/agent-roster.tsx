@@ -86,11 +86,10 @@ function issueProgress(project:Project|undefined, issue:number|undefined, now:nu
   const missingTarget=linkedPR!==undefined && !linked ? 'Verify the workspace pull request link' :
     matches.length>1 ? 'Select the pull request for this workspace' :
     partial ? 'Waiting for complete open PR inventory' : 'Next branch milestone: Open a pull request'
-  const firstPrCandidate=!hasPull && linkedPR===undefined && branch ? (activity as typeof activity & {
+  const firstPr=!hasPull && linkedPR===undefined && branch ? (activity as typeof activity & {
     firstPrForecasts?: Array<{branch:string;eta:number;observedAt:number;samples:number;etaLow?:number;etaHigh?:number}>
   }).firstPrForecasts?.find(p=>p.branch===branch && Number.isSafeInteger(p.observedAt) &&
     p.observedAt<=now && now-p.observedAt<branchFreshFor && Number.isSafeInteger(p.samples) && p.samples>=3) : undefined
-  const firstPr=!partial ? firstPrCandidate : undefined
   // Optional fields also allow the roster to read snapshots from earlier workers.
   const merge=observed as (BranchPull & {
     prMergeForecastReason?:string
@@ -337,6 +336,7 @@ function branchRoster(stations:readonly RosterStation[], allProjects:readonly Pr
         provider:session?.provider || task.agent,task,assignment,claimed:!session?.branch,evidence:{
           goal,state:suspended ?? witness?.state ?? (empty ? 'last-known' : session?.state==='waiting' || session?.state==='blocked' ? session.state : undefined),
           turn:session ? session.forecast : peer && witness?.forecast && witness.forecast.observedAt<=peer.at ? witness.forecast : undefined,
+          turnRange:session?.forecastRange,
           turnUnavailable:session ? session.forecastUnavailable : witness?.unavailable}})
     }
   }
@@ -351,7 +351,7 @@ function branchRoster(stations:readonly RosterStation[], allProjects:readonly Pr
     rows.push({key,station:'local',branch:session.branch,projectId:session.projectId,project:projectNames.get(session.projectId) ||
       project?.repository || 'Unknown project',provider:session.provider,claimed:false,
       evidence:{goal,state:session.projectId===pausedProject ? 'paused' : session.state==='working' ? undefined : session.state,
-        turn:session.forecast,turnUnavailable:session.forecastUnavailable}})
+        turn:session.forecast,turnRange:session.forecastRange,turnUnavailable:session.forecastUnavailable}})
   }
   const reportKey=(station:string,repository:string,branch:string,provider?:string)=>
     JSON.stringify([station,repository.toLowerCase(),branch,providerName(provider)?.toLowerCase()])

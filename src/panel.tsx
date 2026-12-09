@@ -10,7 +10,7 @@ import { projectQueue, type ProjectQueueRow } from './project-queue'
 import { projectWorkEvidence } from './project-work-evidence'
 import { projectActivity } from './project-activity'
 import { assignmentRoles } from './assignment-effort'
-import {branchFreshFor} from './forecast-display'
+import {branchFreshFor, etaStatus, freshForecast} from './forecast-display'
 import {pagedSection} from './item-pager'
 import { projectActiveBranches, compactTeamRoster, resetBranchPage, type RosterStation } from './agent-roster'
 import { inspectTimelineAgent, resetTimelineActions, timelineList, timelineRows } from './all-timeline'
@@ -19,6 +19,10 @@ import { collectRepositoryWork, mergedTotal, linkedPulls, repositoryWork, resetR
 import { matchesTasksReturn, type TasksReturnResult } from './tasks-navigation'
 
 type RepositoryRead = {projectId:string; activity?:RepositoryActivity; failure?:string; loading:boolean}
+type ScopedForecastActivity = RepositoryActivity & {
+  firstPrForecasts?: Array<{branch:string;observedAt:number;eta:number;etaLow?:number;etaHigh?:number}>
+  verifiedLinkedPulls?: Array<{projectId:string;workspaceId:string;branch:string;pull:import('./repository-activity').BranchPull}>
+}
 // Reads (including event handlers) always see the newest observation. An atom
 // notification sends a full panel tree, so only publish when its contents change.
 function observations<T>() {
@@ -51,8 +55,9 @@ function samePayload(previous:unknown, next:unknown):boolean {
 }
 function eligibleRepository(p:Project | undefined) { return !!p && p.local && !p.hidden && !p.readOnly && !p.sharedServer && p.kind==='git' }
 function inspectionEntry(p:Project|undefined) {return p?.readOnly || p?.sharedServer ? p : undefined}
-function hasGoalEvidence(activity:RepositoryActivity) {
+function hasGoalEvidence(activity:ScopedForecastActivity) {
   return !!activity.prePrPredictions?.length || !!activity.closedIssues?.length || activity.issues.some(issue=>issue.subIssues || issue.goalEta) ||
+    !!activity.firstPrForecasts?.length || !!activity.verifiedLinkedPulls?.length ||
     !!activity.branchEvidence?.issues.length || !!activity.branchEvidence?.pulls.length ||
     activity.pulls.some(p=>!p.merged && (p.branchIssue || p.headRefName))
 }
@@ -211,20 +216,42 @@ let inventoryVersion = 0
 let lastInventoryAt = 0
 function freshnessChanged(from:number, now:number) {
   const crossed=(at:number)=>from<at && at<=now
+  const selected=read(selectedProject)
+  const inventoryState=read(inventory)
+  const scopes=new Set(inventoryState?.projects.filter(p=>p.local && !p.hidden && p.kind==='git' &&
+    (!selected || p.id===selected)).map(p=>p.id))
+  const localSessions=inventoryState?.nativeSessions?.filter(s=>s.local && s.branch && s.state!=='done' && scopes.has(s.projectId)) ?? []
+  const rosterVisible=!read(drawer)
+  const minuteChanged=(finish:number|undefined)=>{
+    const status=etaStatus(finish,from)
+    return status!==etaStatus(finish,now) || finish!==undefined && status==='current' &&
+      Math.ceil((finish-from)/60_000)!==Math.ceil((finish-now)/60_000)
+  }
+  const rangeChanged=(range:{etaLow?:number;etaHigh?:number}|undefined)=>{
+    const {etaLow,etaHigh}=range ?? {}
+    return !!etaLow && !!etaHigh && etaHigh>=etaLow && etaHigh>from && (crossed(etaHigh) ||
+      Math.round(Math.max(0,etaLow-from)/60_000)!==Math.round(Math.max(0,etaLow-now)/60_000) ||
+      Math.round((etaHigh-from)/60_000)!==Math.round((etaHigh-now)/60_000))
+  }
+  const windowChanged=(window:{eta:number;etaLow?:number;etaHigh?:number}|undefined)=>
+    !!window && (minuteChanged(window.eta) || etaStatus(window.eta,now)==='current' && rangeChanged(window))
+  const turnChanged=(turn:unknown,range?:{etaLow:number;etaHigh:number})=>{
+    const before=freshForecast(turn,from), after=freshForecast(turn,now)
+    return before!==after || !!after && (minuteChanged(after.finishAt) || rangeChanged(range))
+  }
   const tasksChanged=(tasks:DashboardTask[])=>tasks.some(({effort,eta})=>effort &&
     (crossed(effort.observedAt) || crossed(effort.observedAt+15*60_000) ||
       (eta && (crossed(eta) || crossed(effort.observedAt+5*60_000)))))
   const claimsChanged=(claims:OverviewProject['claims'])=>claims.some(claim=>crossed(claim.expiresAt) ||
     crossed(claim.heartbeatAt) || crossed(claim.heartbeatAt+15*60_000))
-  function issueTimesChanged(activity:RepositoryActivity|undefined,projectId:string) {
-    if (!activity || read(drawer) || !hasGoalEvidence(activity)) return false
+  function issueTimesChanged(activity:ScopedForecastActivity|undefined,projectId:string) {
+    if (!activity || !rosterVisible || !hasGoalEvidence(activity)) return false
     const fresh=goalEvidenceFresh(activity,now)
     const expiry=goalEvidenceFresh(activity,from)!==fresh
     if (!expiry && !fresh) return false
     const changed=new Set<number>()
-    const changedHeads=new Map<string,number>()
-    const minuteChanged=(finish:number|undefined)=>finish!==undefined && finish>from &&
-      Math.ceil((finish-from)/60_000)!==Math.ceil((finish-now)/60_000)
+    const changedHeads=new Set<string>()
+    const firstPrHeads=new Set<string>()
     const repository=activity.repository.toLowerCase()
     for (const prediction of activity.prePrPredictions ?? [])
       if (expiry || Math.round((prediction.eta-from)/60_000)!==Math.round((prediction.eta-now)/60_000)) changed.add(prediction.issue)
@@ -233,28 +260,40 @@ function freshnessChanged(from:number, now:number) {
       if (expiry && (issue.subIssues || issue.goalEta) || issue.subIssues?.eta && crossed(issue.subIssues.eta) ||
           minuteChanged(issue.goalEta)) changed.add(issue.number)
     }
-    for (const pr of [...activity.pulls,...(activity.branchEvidence?.pulls ?? [])]) {
-      if (pr.merged || !pr.headRefName || pr.headRepository!==repository) continue
-      const window=pr.goalForecastRange ?? pr.prMergeForecast
-      if (expiry || minuteChanged(pr.goalForecast?.eta) || minuteChanged(window?.eta) ||
-          pr.branchIssue && changed.has(pr.branchIssue)) changedHeads.set(pr.headRefName,pr.branchIssue ?? 0)
+    const pulls=[...activity.pulls,...(activity.branchEvidence?.pulls ?? [])].filter(pr=>!pr.merged &&
+      pr.headRefName && pr.headRepository?.toLowerCase()===repository)
+    const openHeads=new Set(pulls.map(pr=>pr.headRefName))
+    const pullChanged=(pr:typeof pulls[number])=>expiry || windowChanged(pr.goalForecast) ||
+      windowChanged(pr.goalForecastRange) || windowChanged(pr.prMergeForecast) || !!pr.branchIssue && changed.has(pr.branchIssue)
+    for (const pr of pulls) {
+      if (pr.headRefName && pullChanged(pr)) changedHeads.add(pr.headRefName)
     }
-    if (!changed.size && !changedHeads.size) return false
-    function headChanged(branch:string,issue?:number) {
-      const goal=changedHeads.get(branch)
-      return goal!==undefined && (!issue || issue===goal || expiry && goal===0)
+    for (const prediction of activity.firstPrForecasts ?? []) {
+      if (openHeads.has(prediction.branch)) continue
+      const evidenceFresh=(at:number)=>prediction.observedAt<=at && at-prediction.observedAt<branchFreshFor
+      if (expiry && evidenceFresh(from) || evidenceFresh(from)!==evidenceFresh(now) ||
+          evidenceFresh(now) && windowChanged(prediction)) firstPrHeads.add(prediction.branch)
     }
-    for (const session of read(inventory)?.nativeSessions ?? []) {
-      if (!session.local || !session.branch || session.state==='done' || selected && selected!==session.projectId) continue
+    const headChanged=(branch:string)=>changedHeads.has(branch) || firstPrHeads.has(branch)
+    for (const session of localSessions) {
+      if (!session.branch || !selected && session.state!=='working') continue
       const linked=session.linkedIssue
       if (linked && linked.repository.toLowerCase()!==repository) continue
       if (linked && changed.has(linked.number)) return true
-      if ((projectId===session.projectId || read(overview)?.projects.some(p=>p.projectId===session.projectId &&
-          p.repository.toLowerCase()===repository)) && headChanged(session.branch,linked?.number)) return true
+      if (projectId!==session.projectId && !read(overview)?.projects.some(p=>p.projectId===session.projectId &&
+          p.repository.toLowerCase()===repository)) continue
+      const linkedPR=(session as typeof session & {linkedPR?:number}).linkedPR
+      if (linkedPR===undefined) {
+        if (headChanged(session.branch)) return true
+      } else if (activity.verifiedLinkedPulls?.some(entry=>entry.projectId===session.projectId &&
+          entry.workspaceId===session.workspaceId && entry.branch===session.branch && entry.pull.number===linkedPR &&
+          !entry.pull.merged && entry.pull.headRefName===session.branch && entry.pull.headRepository?.toLowerCase()===repository &&
+          pullChanged(entry.pull))) return true
     }
     function sharedChanged(claims:OverviewProject['claims'],stations:OverviewProject['stations']) {
-      return claims.some(c=>changed.has(c.issue) || c.branch && headChanged(c.branch,c.issue)) ||
-        stations.some(s=>s.branches?.some(b=>b.issue && changed.has(b.issue) || headChanged(b.branch,b.issue)))
+      return claims.some(c=>c.expiresAt>now && (changed.has(c.issue) || c.branch && headChanged(c.branch))) ||
+        stations.some(s=>s.name && s.at<=now && now-s.at<branchFreshFor &&
+          s.branches?.some(b=>(selected || !b.state) && (b.issue && changed.has(b.issue) || headChanged(b.branch))))
     }
     for (const project of read(overview)?.projects ?? []) {
       if ((!selected || selected===project.projectId) && project.repository.toLowerCase()===repository && sharedChanged(project.claims,project.stations)) return true
@@ -263,15 +302,21 @@ function freshnessChanged(from:number, now:number) {
       sharedChanged(data.ledger?.claims ?? [],data.presence?.rows ?? [])
   }
   const stationsChanged=(stations:OverviewProject['stations'])=>stations.some(station=>crossed(station.at+30*60_000) ||
-    (station.branches?.length && (crossed(station.at+branchFreshFor) || station.branches.some(b=>b.forecast &&
-      (crossed(b.forecast.finishAt) || crossed(b.forecast.observedAt+branchFreshFor))))))
-  const selected=read(selectedProject)
+    (station.branches?.length && (crossed(station.at+branchFreshFor) || rosterVisible && !!station.name &&
+      station.at<=now && now-station.at<branchFreshFor &&
+      station.branches.some(b=>!b.state && b.forecast && b.forecast.observedAt<=station.at && turnChanged(b.forecast)))))
   const data=read(snapshot)
+  const projects=read(overview)?.projects ?? []
+  if (rosterVisible && localSessions.some(s=>s.state==='working' &&
+      !(data?.status==='Paused' && data.repositoryId===s.projectId) && turnChanged(s.forecast,s.forecastRange))) return true
   if (selected && read(repositoryRead)?.projectId===selected && issueTimesChanged(read(repositoryRead)?.activity,selected)) return true
   if (data && (!selected || data.repositoryId===selected) && (tasksChanged(data.tasks) ||
       claimsChanged(data.ledger?.claims ?? []) || stationsChanged(data.presence?.rows ?? []))) return true
-  return read(overview)?.projects.some(p=>(!selected || p.projectId===selected) &&
-    (tasksChanged(p.tasks) || claimsChanged(p.claims) || stationsChanged(p.stations) || issueTimesChanged(p.repositoryActivity,p.projectId)))
+  const selectedOrigin=projects.find(p=>p.projectId===selected)?.repository.toLowerCase()
+  return projects.some(p=>(!selected || p.projectId===selected) &&
+    (tasksChanged(p.tasks) || claimsChanged(p.claims) || stationsChanged(p.stations)) ||
+    (!selected || p.projectId===selected || p.repository.toLowerCase()===selectedOrigin) &&
+    issueTimesChanged(p.repositoryActivity,p.projectId))
 }
 function inventoryUpdate(value: ProjectInventory) {
   inventoryVersion++

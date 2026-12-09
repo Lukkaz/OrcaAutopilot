@@ -104,7 +104,7 @@ export class NativeTurnHistory {
       const emittedAt = clock()
       if (observedAt > emittedAt || emittedAt - observedAt > maxGap) continue
       const elapsed = observedAt - startedAt
-      const history = this.samples.filter(s => s.provider === provider)
+      const history = this.samples.filter(s => s.provider === provider && s.endedAt <= observedAt)
       const surviving = history.filter(s => s.duration > elapsed)
         .map(s => s.duration).sort((a, b) => a - b)
       if (surviving.length < minimumSamples) {
@@ -116,6 +116,10 @@ export class NativeTurnHistory {
       if (startedAt + duration <= emittedAt) continue
       row.forecast = {percentRemaining: Math.max(1, Math.round(100 * (duration - elapsed) / duration)),
         finishAt: startedAt + duration, observedAt, samples: surviving.length}
+      if (surviving.length>=10) row.forecastRange={
+        etaLow:startedAt+surviving[Math.ceil(surviving.length*0.2)-1],
+        etaHigh:startedAt+surviving[Math.ceil(surviving.length*0.8)-1],
+      }
     }
   }
 }
