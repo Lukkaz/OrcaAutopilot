@@ -66,7 +66,8 @@ function ordinaryReviews(pr:Row) {
 }
 
 const day=86_400_000
-export type PullMergeEstimate = {prOpenedAt:number; eta:number; samples:number; etaLow?:number; etaHigh?:number; censored?:number; nonMerges?:number}
+export type PullMergeEstimate = {prOpenedAt:number; eta:number; samples:number; etaLow?:number; etaHigh?:number; censored?:number; nonMerges?:number; localSamples?:number; donorSamples?:number; donorRepositories?:number;
+  localCensored?:number; donorCensored?:number; localNonMerges?:number; donorNonMerges?:number}
 
 /** Released same-age median retained for comparisons. The caller certifies a
  * complete open window and a unique active head before exposing this estimate.
@@ -156,27 +157,28 @@ type Outcome={duration:number;kind:'merge'|'closed'|'open'}
 
 // Competing-risk incidence from the age landmark. Closed-unmerged peers leave
 // the risk set without adding merge probability. Open peers are censored.
-function shadowQuantiles(outcomes:Outcome[]) {
+function shadowQuantiles(outcomes:(Outcome & {weight?:number})[]) {
   const timeline=new Map<number,{merge:number;closed:number;open:number}>()
-  for (const {duration,kind} of outcomes) {
+  for (const {duration,kind,weight=1} of outcomes) {
     const counts=timeline.get(duration) ?? {merge:0,closed:0,open:0}
-    counts[kind]++
+    counts[kind]+=weight
     timeline.set(duration,counts)
   }
-  let risk=outcomes.length, survives=1, incidence=0
+  let risk=outcomes.reduce((sum,o)=>sum+(o.weight ?? 1),0), survives=1, incidence=0
   const curve:{duration:number;incidence:number}[]=[]
   for (const [duration,counts] of [...timeline].sort(([a],[b])=>a-b)) {
+    if (risk<=0) break
     incidence+=survives*counts.merge/risk
     if (counts.merge) curve.push({duration,incidence})
-    survives*=1-(counts.merge+counts.closed)/risk
+    survives*=Math.max(0,1-(counts.merge+counts.closed)/risk)
     risk-=counts.merge+counts.closed+counts.open
   }
   if (!incidence) return
-  return [0.1,0.5,0.9].map(p=>curve.find(point=>point.incidence>=incidence*p)!.duration)
+  return [0.1,0.5,0.9].map(p=>curve.find(point=>point.incidence+Number.EPSILON>=incidence*p)!.duration)
 }
 
 export function pullMergeModel(raw:unknown, merged:unknown, open:unknown[], closed:unknown, repository:string,
-  defaultBase:string, observedAt:number, policy:GatePolicy, evidence:{checks:string;review:string}):PullMergeModel {
+  defaultBase:string, observedAt:number, policy:GatePolicy, evidence:{checks:string;review:string}, poolContext?:{pool:PullMergePool;account:string}):PullMergeModel {
   const pr=row(raw), result:PullMergeModel={}
   const reject=(reason:PullMergeReason):PullMergeModel=>({...result,prMergeForecastReason:reason})
   const sha=typeof pr.headRefOid==='string' && /^[a-f0-9]{40}$/.test(pr.headRefOid)
@@ -288,7 +290,29 @@ export function pullMergeModel(raw:unknown, merged:unknown, open:unknown[], clos
   const shadow=sampleCount>=2 && shadowQuantiles(bounded)
   if (shadow && shadow[1]-age<=horizon)
     result.prMergeForecastShadow={...range(shadow[1],shadow[0],shadow[2],sampleCount,bounded.filter(o=>o.kind==='open').length),
-      nonMerges:bounded.filter(o=>o.kind==='closed').length}
+      nonMerges:bounded.filter(o=>o.kind==='closed').length,localSamples:sampleCount,donorSamples:0,donorRepositories:0,
+      localCensored:bounded.filter(o=>o.kind==='open').length,donorCensored:0,
+      localNonMerges:bounded.filter(o=>o.kind==='closed').length,donorNonMerges:0}
+  if (poolContext && matches.length<=4) {
+    const key=workflowClass(pr,defaultBase,policy,open.map(row),repository)
+    const donors=key ? donorOutcomes(poolContext,repository,key,kind,observedAt,age) : []
+    const donorRows=donors.flat()
+    const donorSamples=donorRows.filter(o=>o.kind==='merge').length
+    const completingDonors=donors.filter(group=>group.some(o=>o.kind==='merge')).length
+    if (completingDonors>=2 && donorSamples>=3) {
+      const weights=[bounded,...donors].flatMap(group=>group.map(o=>({...o,weight:1/group.length})))
+      const borrowed=shadowQuantiles(weights)
+      if (borrowed && borrowed[1]-age<=horizon) {
+        const donorCensored=donorRows.filter(o=>o.kind==='open').length
+        const donorNonMerges=donorRows.filter(o=>o.kind==='closed').length
+        const localCensored=bounded.filter(o=>o.kind==='open').length
+        const localNonMerges=bounded.filter(o=>o.kind==='closed').length
+        result.prMergeForecastShadow={...range(borrowed[1],borrowed[0],borrowed[2],sampleCount+donorSamples,localCensored+donorCensored),
+          nonMerges:localNonMerges+donorNonMerges,localSamples:sampleCount,donorSamples,donorRepositories:donors.length,
+          localCensored,donorCensored,localNonMerges,donorNonMerges}
+      }
+    }
+  }
   if (milestone?.range) {
     const {eta,etaLow,etaHigh,samples,censored}=milestone.range
     result.prMergeForecastGateShadow={prOpenedAt:opened,eta,etaLow,etaHigh,samples,censored}
@@ -301,4 +325,98 @@ export function pullMergeModel(raw:unknown, merged:unknown, open:unknown[], clos
   if (duration===undefined) return reject('uncertain')
   if (duration-age>horizon) return reject('outside-horizon')
   return {...result,prMergeForecast:range(duration,Math.min(...matches),Math.max(...matches),matches.length,waiting.length)}
+}
+
+type PoolObservation = Outcome & {workflow:string; intake:NonNullable<ReturnType<typeof intake>>}
+type DonorSnapshot = {at:number; observations:PoolObservation[]}
+export type PullMergePool = Map<string,Map<string,DonorSnapshot>>
+export function createPullMergePool():PullMergePool {return new Map()}
+
+type MergeSnapshot = {
+  account:string; repository:string; defaultBase:string; observedAt:number; policy:GatePolicy
+  merged:unknown; open:unknown[]; closed:unknown
+}
+const accountKey=(value:string)=>typeof value==='string' && /^[\w=+/-]{1,128}$/.test(value)
+
+// Known policy provides a repository workflow class. Where the policy could not
+// be read, use only observable check/review evidence on the verified head.
+function workflowClass(pr:Row,defaultBase:string,policy:GatePolicy,open:Row[],repository:string) {
+  const {baseRefName}=pr
+  if (!validRef(baseRefName)) return
+  const stacked=baseRefName!==defaultBase && open.filter(p=>p.headRefName===baseRefName && p.state==='OPEN' &&
+    p.mergedAt===null && p.isCrossRepository===false && repositoryName(p.headRepository)===repository &&
+    repositoryName(p.repository)===repository && positiveNumber(p.number)).length===1
+  const baseClass=baseRefName===defaultBase ? 'default' : stacked ? 'stacked' : 'alternate'
+  if (baseClass==='default' && policy.known)
+    return [baseClass,'policy',policy.checks.length>0,policy.approvals>0 || policy.specialReview].join('/')
+  const nodes=row(pr.commits).nodes
+  const commit=row(Array.isArray(nodes) && nodes.length===1 && row(nodes[0]).commit)
+  if (typeof pr.headRefOid!=='string' || !/^[a-f0-9]{40}$/.test(pr.headRefOid) || commit.oid!==pr.headRefOid) return
+  const checkClass=commit.statusCheckRollup===null ? 'empty' : ordinaryChecks(pr) ? 'observed' : undefined
+  const reviewClass=pr.reviewDecision===null ? 'none-observed' :
+    ['APPROVED','REVIEW_REQUIRED','CHANGES_REQUESTED'].includes(String(pr.reviewDecision)) ? 'observed' : undefined
+  if (checkClass && reviewClass) return [baseClass,'observed',checkClass,reviewClass].join('/')
+}
+
+export function observePullMergePool(pool:PullMergePool,snapshot:MergeSnapshot) {
+  const {account,repository,defaultBase,observedAt,policy}=snapshot
+  if (!accountKey(account) || repositoryName({nameWithOwner:repository})!==repository || !validRef(defaultBase) ||
+      !Number.isSafeInteger(observedAt) || !Array.isArray(snapshot.open) || snapshot.open.length>600 ||
+      !Array.isArray(snapshot.merged) || snapshot.merged.length>goalHistoryLimit) return
+  const prior=pool.get(account)?.get(repository)
+  if (prior && prior.at>=observedAt) return
+  const peers=snapshot.open.map(row)
+  const classes=new Map<string,Set<string>>()
+  const identified=(pr:Row)=>pr.isCrossRepository===false && repositoryName(pr.repository)===repository
+  for (const pr of peers) {
+    if (!identified(pr) || repositoryName(pr.headRepository)!==repository || pr.state!=='OPEN' ||
+        pr.mergedAt!==null || !positiveNumber(pr.number) || !validRef(pr.baseRefName)) continue
+    const key=workflowClass(pr,defaultBase,policy,peers,repository)
+    if (!key) continue
+    const keys=classes.get(pr.baseRefName) ?? new Set<string>()
+    keys.add(key)
+    classes.set(pr.baseRefName,keys)
+  }
+  if (policy.known) classes.set(defaultBase,new Set([['default','policy',policy.checks.length>0,
+    policy.approvals>0 || policy.specialReview].join('/')]))
+  const observations:PoolObservation[]=[], seen=new Set<number>()
+  const closed=Array.isArray(snapshot.closed) && snapshot.closed.length<=goalHistoryLimit ? snapshot.closed : []
+  for (const [items,state] of [[snapshot.merged,'MERGED'],[closed,'CLOSED'],[peers,'OPEN']] as const) {
+    for (const raw of items) {
+      const pr=row(raw), kind=intake(pr)
+      if (!identified(pr) || !kind || pr.state!==state || !positiveNumber(pr.number) || !validRef(pr.baseRefName) ||
+          state!=='MERGED' && pr.mergedAt!==null || state==='OPEN' && repositoryName(pr.headRepository)!==repository) continue
+      if (seen.has(pr.number)) return
+      seen.add(pr.number)
+      const possible=classes.get(pr.baseRefName)
+      const workflow=state==='OPEN' ? workflowClass(pr,defaultBase,policy,peers,repository) :
+        possible?.size===1 ? possible.values().next().value : undefined
+      if (!workflow) continue
+      const start=sourceTime(pr.createdAt)
+      const end=state==='OPEN' ? observedAt : sourceTime(state==='MERGED' ? pr.mergedAt : pr.closedAt)
+      if (start===undefined || end===undefined || end<start || end>observedAt || observedAt-end>30*day ||
+          end===start && state!=='OPEN') continue
+      observations.push({workflow,intake:kind,duration:end-start,
+        kind:state==='MERGED' ? 'merge' : state==='CLOSED' ? 'closed' : 'open'})
+    }
+  }
+  const repositories=pool.get(account) ?? new Map<string,DonorSnapshot>()
+  repositories.delete(repository)
+  repositories.set(repository,{at:observedAt,observations})
+  if (repositories.size>20) repositories.delete(repositories.keys().next().value!)
+  pool.delete(account)
+  pool.set(account,repositories)
+  if (pool.size>4) pool.delete(pool.keys().next().value!)
+}
+
+function donorOutcomes(context:{pool:PullMergePool;account:string}, repository:string, workflow:string,
+  intake:PoolObservation['intake'], cutoff:number, age:number) {
+  const donors:Outcome[][]=[]
+  for (const [name,snapshot] of context.pool.get(context.account) ?? []) {
+    if (name===repository || snapshot.at>=cutoff || cutoff-snapshot.at>horizon) continue
+    const matches=snapshot.observations.filter(o=>o.workflow===workflow && o.intake===intake &&
+      (o.kind==='open' ? o.duration>=age : o.duration>age) && o.duration<=age+30*day)
+    if (matches.length) donors.push(matches)
+  }
+  return donors
 }
