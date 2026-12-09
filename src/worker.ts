@@ -547,7 +547,8 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         const selections=[...linked.values()]
         const activity=await cacheActivity(JSON.stringify([updated,activityVersion,branches,branchNames,selections]),fresh,
           ()=>budget.run(()=>readActivity(branches,branchNames,selections)))
-        const firstPrForecasts=await firstPr?.forecasts(repo,identity.nodeId,identity.account,projectIds)
+        await firstPr?.localProjectionReady()
+        const firstPrForecasts=firstPr?.forecasts(repo,identity.nodeId,identity.account,projectIds)
         const result=firstPrForecasts?.length ? {...activity,firstPrForecasts} : activity
         if (!result.verifiedLinkedPulls || lastInventory===inventory && !inventoryDirty) return result
         // Do not publish a selection removed by a newer inventory while this read was in flight.
@@ -1139,7 +1140,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       return activity
     })
     if (origin.source==='checkout') return result
-    const {verifiedLinkedPulls,...registered}=result
+    const {verifiedLinkedPulls,firstPrForecasts,...registered}=result
     return {...registered,registeredOrigin:true as const}
   }
   async function readIssuePage(input:IssuePageRequest) {
@@ -1631,7 +1632,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     // Only a visible panel answers. No workspace enumeration is needed to wake one.
     if (!closed) orca.panels.post('dashboard.inventoryWake',null)
   }, 30_000)
-  return { poll, async discoverySettled() { await cache?.pending; await Promise.all([...reports.values()].map(entry=>entry.pending)); await tail }, async close() { closed = true; clearInterval(timer); agentStatus?.dispose(); await collection?.close(); await firstPr?.settled(); await Promise.all([...reports.values()].map(entry=>entry.pending)); await tail } }
+  return { poll, async discoverySettled() { await cache?.pending; await Promise.all([...reports.values()].map(entry=>entry.pending)); await tail; await firstPr?.settled() }, async close() { closed = true; clearInterval(timer); agentStatus?.dispose(); await collection?.close(); await firstPr?.settled(); await Promise.all([...reports.values()].map(entry=>entry.pending)); await tail } }
 }
 
 let current: ReturnType<typeof register> | undefined

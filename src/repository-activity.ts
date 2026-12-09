@@ -37,7 +37,7 @@ export type LinkedPullRequest = {projectId:string; workspaceId:string; branch:st
 export type LinkedPullRead = {repositoryId:string; viewerId:string; selections:readonly LinkedPullRequest[]}
 export type VerifiedLinkedPull = Omit<LinkedPullRequest,'number'> & {pull:BranchPull}
 export type RepositoryActivity = {
-  firstPrForecasts?:import('./first-pr-episodes.ts').FirstPrForecast[]
+  firstPrForecasts?:import('./first-pr-episodes.ts').FirstPrProjection[]
   checkpointAccuracy?:Accuracy
   prePrPredictions?: PrePrDisplay[]
   prePrAccuracy?: PrePrAccuracy
