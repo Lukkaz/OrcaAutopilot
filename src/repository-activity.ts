@@ -21,6 +21,19 @@ export type BranchPull = Pick<RepositoryActivity['pulls'][number],
   'number'|'head'|'base'|'draft'|'merged'|'review'|'checks'|'issues'|'headRefName'|'headRepository'|
   'branchIssue'|'goalSteps'|'goalEligible'|'goalForecastReason'|'goalForecast'|'goalForecastRange'|'goalChecklist'|'goalLinkMissing'|'prMergeForecast'|'baseStatus'>
 export type BranchIssue = Pick<RepositoryActivity['issues'][number], 'number'|'subIssues'|'goalEta'>
+export function compactBranchPull(pr:RepositoryActivity['pulls'][number]):BranchPull {
+  const {number,head,base,draft,merged,review,checks,issues,headRefName,headRepository,branchIssue,
+    goalEligible,goalSteps,goalForecastReason,goalForecast,goalForecastRange,goalChecklist,goalLinkMissing,prMergeForecast,baseStatus}=pr
+  const compact:BranchPull={number,head,base,draft,merged,review,checks,issues,headRefName,headRepository,branchIssue,
+    goalEligible,goalSteps,goalForecastReason,goalForecast,goalForecastRange,goalChecklist,goalLinkMissing,prMergeForecast,baseStatus}
+  for (const key of Object.keys(compact) as (keyof BranchPull)[]) {
+    if (compact[key]===undefined) delete compact[key]
+  }
+  return compact
+}
+export type LinkedPullRequest = {projectId:string; workspaceId:string; branch:string; number:number}
+export type LinkedPullRead = {repositoryId:string; viewerId:string; selections:readonly LinkedPullRequest[]}
+export type VerifiedLinkedPull = Omit<LinkedPullRequest,'number'> & {pull:BranchPull}
 export type RepositoryActivity = {
   checkpointAccuracy?:Accuracy
   prePrPredictions?: PrePrDisplay[]
@@ -28,6 +41,7 @@ export type RepositoryActivity = {
   prePrTrackingUnavailable?:true
   /** Roster evidence for rows outside the overview's recent activity window. */
   branchEvidence?: {pulls:BranchPull[]; issues:BranchIssue[]}
+  verifiedLinkedPulls?: VerifiedLinkedPull[]
   repository: string
   registeredOrigin?: true
   base: string
@@ -270,8 +284,48 @@ async function queryRepository(repository:string, document:string, gh:GhRunner, 
   return reply
 }
 
+type LinkedPullDetail = {selection:LinkedPullRequest; raw:Node}
+
+async function readLinkedPullDetails(repository:string, read:LinkedPullRead, gh:GhRunner):Promise<LinkedPullDetail[]> {
+  const groups=new Map<string,LinkedPullRequest[]>()
+  for (const row of read.selections) {
+    if (!row.projectId || !row.workspaceId || !branch(row.branch) || !positive(row.number) || row.number>2_147_483_647) continue
+    const key=JSON.stringify([row.projectId,row.workspaceId])
+    const prior=groups.get(key) ?? []
+    if (!prior.some(s=>s.number===row.number && s.branch===row.branch)) prior.push(row)
+    groups.set(key,prior)
+  }
+  const selections=[...groups.values()].filter(group=>group.length===1).map(([row])=>row)
+  const numbers=[...new Set(selections.map(row=>row.number))].slice(0,24)
+  const details:LinkedPullDetail[]=[]
+  for (let start=0;start<numbers.length;start+=6) {
+    const batch=numbers.slice(start,start+6)
+    const fields=batch.map(n=>'p'+n+':pullRequest(number:'+n+'){repository{id} headRepository{id} ...openActivityPull}').join(' ')
+    const document='query LinkedOpenPulls($owner:String!,$name:String!){viewer{id} repository(owner:$owner,name:$name){id nameWithOwner '+fields+'}}\n'+openFragments
+    const reply=await queryRepository(repository,document,gh).catch(()=>undefined)
+    if (reply?.data?.viewer?.id!==read.viewerId || reply?.data?.repository?.id!==read.repositoryId) continue
+    const errors:{path?:unknown[]}[]=Array.isArray(reply.errors) ? reply.errors : []
+    const repo=reply.data.repository
+    for (const number of batch) {
+      const alias='p'+number
+      if (errors.some(e=>!Array.isArray(e?.path) || e.path[0]!=='repository' || e.path.length<2 ||
+          e.path[1]===alias && (e.path.length<3 || ['number','state','repository','headRepository','headRefName',
+            'headRefOid','mergedAt','isCrossRepository'].includes(String(e.path[2]))))) continue
+      const raw=record(repo[alias])
+      if (raw.number!==number || raw.state!=='OPEN' || raw.mergedAt!==null || raw.isCrossRepository!==false ||
+          record(raw.repository).id!==read.repositoryId || record(raw.headRepository).id!==read.repositoryId ||
+          String(record(raw.headRepository).nameWithOwner).toLowerCase()!==repository) continue
+      for (const selection of selections) {
+        if (selection.number===number && selection.branch===raw.headRefName) details.push({selection,raw})
+      }
+    }
+  }
+  return details
+}
+
 /** Observational only. A label or closing reference carries no dispatch authority. */
-export async function readRepositoryActivity(repository: string, gh: GhRunner = activityQuery, tracking?:PrePrRead): Promise<RepositoryActivity> {
+export async function readRepositoryActivity(repository: string, gh: GhRunner = activityQuery, tracking?:PrePrRead,
+  links?:LinkedPullRead): Promise<RepositoryActivity> {
   repository=canonicalRepository(repository)
   const pending=[...new Set(tracking?.journal?.records.filter(r=>!r.closed).map(r=>r.pull))]
   const offset=pending.length ? (Math.floor(Date.now()/60_000)%pending.length) : 0
@@ -298,13 +352,16 @@ export async function readRepositoryActivity(repository: string, gh: GhRunner = 
   }) : undefined
   const names=new Set([...(tracking?.branchNames ?? []),...(tracking?.branches ?? []).map(b=>b.branch),
     ...(tracking?.records ?? []).filter(r=>!r.closedAt).map(r=>r.branch)])
+  const linked=links?.selections.length && nodeId(links.repositoryId) && nodeId(links.viewerId) &&
+    reply.data.repository.id===links.repositoryId && reply.data.viewer?.id===links.viewerId
+    ? await readLinkedPullDetails(repository,links,gh) : []
   let inventory:OpenInventory|undefined
   if (!tracking || reply.data.repository.id===tracking.repositoryId && reply.data.viewer?.id===tracking.viewerId) {
     inventory=await readOpenInventory(reply,names,openFragments,(doc,after)=>queryRepository(repository,doc,gh,after))
     const cache=tracking?.archive ? tracking.archive.milestones ??= new Map() : new Map()
     await enrichMilestones(reply,doc=>queryRepository(repository,doc,gh),cache,inventory?.details)
   }
-  let activity=projectActivity(repository,{...reply,errors},undefined,[],undefined,inventory,names)
+  let activity=projectActivity(repository,{...reply,errors},undefined,[],undefined,inventory,names,linked)
   if (!tracking) {
     for (const pr of activity.pulls) delete pr.repositoryMedian
     return activity
@@ -348,7 +405,8 @@ export async function readRepositoryActivity(repository: string, gh: GhRunner = 
       archive.cursor=archiveKey
       archive.at=activity.observedAt
     }
-    if (archive.rows?.length || archive.checkpoint?.rows.length) activity=projectActivity(repository,{...reply,errors},undefined,archive.rows,archive.checkpoint,inventory,names)
+    if (archive.rows?.length || archive.checkpoint?.rows.length)
+      activity=projectActivity(repository,{...reply,errors},undefined,archive.rows,archive.checkpoint,inventory,names,linked)
   }
   const observations=new Map()
   for (const {issue} of [...tracking.branches,...tracking.records]) {
@@ -442,7 +500,8 @@ export async function readRepositoryMergedPage(input:IssuePageRequest, gh:GhRunn
   return {repository,pulls,mergedPage}
 }
 
-function projectActivity(repository:string, reply:Awaited<ReturnType<typeof queryRepository>>, window?:'issues'|'merged',older:GoalTimeline[]=[],checkpoint?:CheckpointHistory,inventory?:OpenInventory,tracked:ReadonlySet<string>=new Set()):RepositoryActivity {
+function projectActivity(repository:string, reply:Awaited<ReturnType<typeof queryRepository>>, window?:'issues'|'merged',older:GoalTimeline[]=[],checkpoint?:CheckpointHistory,inventory?:OpenInventory,tracked:ReadonlySet<string>=new Set(),
+  linked:LinkedPullDetail[]=[]):RepositoryActivity {
   const repo=reply.data.repository
   const errors:{path?:unknown}[]=Array.isArray(reply.errors) ? reply.errors : []
   const queueError=(error:{path?:unknown})=>Array.isArray(error?.path) &&
@@ -758,51 +817,63 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
     heads.set(pr.headRefName,matches)
   }
   const mergedHistory=record(repo.goalHistory).nodes
-  for (const [name,matches] of heads) {
-    for (const raw of matches) {
-      const pr=byNumber.get(raw.number as number)
-      if (!pr) continue
-      pr.headRepository=repository
-      pr.headRefName=name
-      const references=record(raw.closingIssuesReferences)
-      if (completeHeads && matches.length===1 && completePage(references,detailLimit) && (references.nodes as Node[]).length===0) {
-        pr.goalLinkMissing=true
-        if (!pr.baseStatus && pr.review!=='CHANGES_REQUESTED' && verifiedGoalChecks.has(raw) && Array.isArray(mergedHistory)) {
-          const estimate=estimatePullMerge(raw,mergedHistory,allOpen,repository,result.observedAt)
-          if (estimate) pr.prMergeForecast=estimate
-        }
-      }
-      if (!completeHeads || matches.length!==1 || !completePage(references,detailLimit) ||
-          (references.nodes as Node[]).length!==1 || pr.issues.length!==1) continue
-      pr.branchIssue=pr.issues[0]
-      const parentLink=record(raw.goalIssue)
-      const parent=parentLink.totalCount===1 && Array.isArray(parentLink.nodes) && parentLink.nodes.length===1
-        ? record(parentLink.nodes[0]) : undefined
-      if (parent?.state==='OPEN' && parent.number===pr.branchIssue &&
-          String(record(parent.repository).nameWithOwner).toLowerCase()===repository) {
-        const {completed,total}=record(parent.subIssuesSummary)
-        if (positive(total) && typeof completed==='number' && Number.isSafeInteger(completed) && completed>=0 && completed<=total)
-          pr.goalChecklist={completed,total}
-      }
-      const eligible=base===pr.base && raw.mergeable==='MERGEABLE' &&
-        ['CLEAN','DRAFT','UNSTABLE'].includes(String(raw.mergeStateStatus)) &&
-        ['NONE','APPROVED','COMMENTED'].includes(pr.review) && !pr.baseStatus && verifiedGoalChecks.has(raw)
-      if (eligible) pr.goalEligible=true
-      const observed=positive(record(raw.commits).totalCount) || !!raw.milestoneCommits
-      const stageOnly=observed && !eligible && base===pr.base && raw.mergeable==='MERGEABLE' && pr.baseStatus!=='conflict' &&
-        pr.baseStatus!=='behind' && (pr.baseStatus!=='blocked' || pr.review==='REVIEW_REQUIRED' ||
-          pr.review==='CHANGES_REQUESTED' || pr.checks==='PENDING' || pr.checks==='FAILURE')
-      const milestones=observed ? {policy:gatePolicy(repo.milestoneBase),live:true,stageOnly} : undefined
-      const goalNodes=record(raw.goalIssue).nodes
-      if (Array.isArray(mergedHistory) && (eligible || stageOnly) && Array.isArray(goalNodes) &&
-          goalNodes.length===1 && record(goalNodes[0]).number===pr.branchIssue) {
-        const first=pullGoalModel(repository,pr.base,raw,mergedHistory,result.observedAt,true,allOpen,[],milestones)
-        const extra=(eligible || first.goalForecastRange) && pr.createdAt && checkpointAge(result.observedAt-pr.createdAt) ? checkpoint : undefined
-        const expand=extra || older.length && (first.goalForecastReason==='history' || first.goalForecastReason==='uncertain')
-        Object.assign(pr,expand ? pullGoalModel(repository,pr.base,raw,mergedHistory,result.observedAt,true,allOpen,
-          extra?.rows ?? older,milestones,extra?.merges) : first)
+  function bindHead(pr:RepositoryActivity['pulls'][number],raw:Node,name:string,identified:boolean) {
+    pr.headRepository=repository
+    pr.headRefName=name
+    const references=record(raw.closingIssuesReferences)
+    if (identified && completePage(references,detailLimit) && (references.nodes as Node[]).length===0) {
+      pr.goalLinkMissing=true
+      if (completeHeads && !pr.baseStatus && pr.review!=='CHANGES_REQUESTED' && verifiedGoalChecks.has(raw) && Array.isArray(mergedHistory)) {
+        const estimate=estimatePullMerge(raw,mergedHistory,allOpen,repository,result.observedAt)
+        if (estimate) pr.prMergeForecast=estimate
       }
     }
+    if (!identified || !completePage(references,detailLimit) ||
+        (references.nodes as Node[]).length!==1 || pr.issues.length!==1) return
+    pr.branchIssue=pr.issues[0]
+    const parentLink=record(raw.goalIssue)
+    const parent=parentLink.totalCount===1 && Array.isArray(parentLink.nodes) && parentLink.nodes.length===1
+      ? record(parentLink.nodes[0]) : undefined
+    if (parent?.state==='OPEN' && parent.number===pr.branchIssue &&
+        String(record(parent.repository).nameWithOwner).toLowerCase()===repository) {
+      const {completed,total}=record(parent.subIssuesSummary)
+      if (positive(total) && typeof completed==='number' && Number.isSafeInteger(completed) && completed>=0 && completed<=total)
+        pr.goalChecklist={completed,total}
+    }
+    const eligible=base===pr.base && raw.mergeable==='MERGEABLE' &&
+      ['CLEAN','DRAFT','UNSTABLE'].includes(String(raw.mergeStateStatus)) &&
+      ['NONE','APPROVED','COMMENTED'].includes(pr.review) && !pr.baseStatus && verifiedGoalChecks.has(raw)
+    if (eligible) pr.goalEligible=true
+    const observed=positive(record(raw.commits).totalCount) || !!raw.milestoneCommits
+    const stageOnly=observed && !eligible && base===pr.base && raw.mergeable==='MERGEABLE' && pr.baseStatus!=='conflict' &&
+      pr.baseStatus!=='behind' && (pr.baseStatus!=='blocked' || pr.review==='REVIEW_REQUIRED' ||
+        pr.review==='CHANGES_REQUESTED' || pr.checks==='PENDING' || pr.checks==='FAILURE')
+    const milestones=observed ? {policy:gatePolicy(repo.milestoneBase),live:true,stageOnly} : undefined
+    const goalNodes=record(raw.goalIssue).nodes
+    if (completeHeads && Array.isArray(mergedHistory) && (eligible || stageOnly) && Array.isArray(goalNodes) &&
+        goalNodes.length===1 && record(goalNodes[0]).number===pr.branchIssue) {
+      const first=pullGoalModel(repository,pr.base,raw,mergedHistory,result.observedAt,true,allOpen,[],milestones)
+      const extra=(eligible || first.goalForecastRange) && pr.createdAt && checkpointAge(result.observedAt-pr.createdAt) ? checkpoint : undefined
+      const expand=extra || older.length && (first.goalForecastReason==='history' || first.goalForecastReason==='uncertain')
+      Object.assign(pr,expand ? pullGoalModel(repository,pr.base,raw,mergedHistory,result.observedAt,true,allOpen,
+        extra?.rows ?? older,milestones,extra?.merges) : first)
+    }
+  }
+  for (const [name,matches] of heads) for (const raw of matches) {
+    const pr=byNumber.get(raw.number as number)
+    if (pr) bindHead(pr,raw,name,completeHeads && matches.length===1)
+  }
+  let linkedBudget=16*1024
+  for (const {selection,raw} of linked) {
+    const pr=pull(raw,false)
+    if (!pr) continue
+    const {projectId,workspaceId,branch:name}=selection
+    bindHead(pr,raw,name,true)
+    const selected={projectId,workspaceId,branch:name,pull:compactBranchPull(pr)}
+    linkedBudget-=Buffer.byteLength(JSON.stringify(selected))+1
+    if (linkedBudget<0) break
+    result.verifiedLinkedPulls ??= []
+    result.verifiedLinkedPulls.push(selected)
   }
   for (const row of result.pulls) {
     row.overlaps = []

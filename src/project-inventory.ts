@@ -94,6 +94,9 @@ export async function readWorkspaceProject(orca:OrcaWorkerApi, workspaceId?:stri
 const histories = new WeakMap<OrcaWorkerApi, NativeTurnHistory>()
 const activeReads = new WeakMap<OrcaWorkerApi, {full?:Promise<ProjectInventory>; local?:Promise<ProjectInventory>}>()
 const localCoverage = new WeakMap<ProjectInventory, Set<string>>()
+const pullRepositories = new WeakMap<NativeSession,string>()
+
+export function linkedPullRepository(session:NativeSession) { return pullRepositories.get(session) }
 
 export function projectPresenceInventory(inventory: ProjectInventory, projectId: string) {
   let complete = localCoverage.get(inventory)?.has(projectId) === true
@@ -176,7 +179,8 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
     }
   }
   const jobs: {project: ProjectInventory['projects'][number]; workspaceId: string; workspaceName: string;
-    branch?: string; local: boolean | null; forecastEligible: boolean; linkedIssue?: NativeSession['linkedIssue']}[] = []
+    branch?: string; local: boolean | null; forecastEligible: boolean; linkedIssue?: NativeSession['linkedIssue'];
+    readPull?:()=>Promise<NativeSession['linkedIssue']>}[] = []
   const owners = workspaceOwners(listing.workspaces)
   const workspaceIds = new Set<string>()
   const duplicateWorkspaces = new Set<string>()
@@ -213,9 +217,11 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
           (!workspace.hostId || workspace.hostId==='local')) uncertain.add(project.id)
       continue
     }
-    jobs.push({project, workspaceId: workspace.id, workspaceName: label(workspace.name, 120) || 'Workspace',
-      ...(workspace.kind==='worktree' ? displayBranch(workspace.branch) : {}),
+    const {branch}=workspace.kind==='worktree' ? displayBranch(workspace.branch) : {}
+    jobs.push({project, workspaceId: workspace.id, workspaceName: label(workspace.name, 120) || 'Workspace', branch,
       forecastEligible,
+      readPull: forecastEligible && branch && !listing.truncated && !directory.truncated && bindIssue?.pull
+        ? ()=>bindIssue.pull!(workspace,branch) : undefined,
       linkedIssue: listing.truncated ? undefined : bindIssue?.(workspace), local: workspace.hostId ? workspace.hostId === 'local' : null})
   }
 
@@ -234,7 +240,7 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
   let next = 0
   async function countAgents() {
     while (next < jobs.length) {
-      const {project, workspaceId, workspaceName, branch, local, forecastEligible, linkedIssue} = jobs[next++]
+      const {project, workspaceId, workspaceName, branch, local, forecastEligible, linkedIssue, readPull} = jobs[next++]
       if (local===null) uncertain.add(project.id)
       try {
         const result = await orca.host.call('agents.list', {workspaceId})
@@ -252,6 +258,7 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
         let working = 0
         let waiting = 0
         let active: NativeSession | undefined
+        const activeRows:NativeSession[]=[]
         for (const agent of result.agents) {
           const duplicateTerminal = agent.terminalId && terminals.has(agent.terminalId) ? agent.terminalId : null
           const duplicateSession = agent.sessionId && sessions.has(agent.sessionId) ? agent.sessionId : null
@@ -295,7 +302,10 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
             provider: label(agent.agent, 80) || 'Unknown', state: agent.state, terminalId: agent.terminalId || null
           }
           nativeSessions.push(row)
-          if (row.state !== 'done') active = row
+          if (row.state !== 'done') {
+            active = row
+            if (readPull) activeRows.push(row)
+          }
           if (history && forecastEligible && agent.sessionId && !truncated && !duplicateWorkspaces.has(workspaceId)) {
             const observation = nativeObservation(row, agent.sessionId, agent.agent, agent.stateStartedAt, observedAt)
             if (observation) candidates.push({sessionId: agent.sessionId, observation})
@@ -304,6 +314,13 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
         if (truncated) throw new Error('Incomplete agent list')
         if (linkedIssue && active && working + waiting === 1 && !duplicateWorkspaces.has(workspaceId) &&
             !repeatedSessions.size && !repeatedTerminals.size) active.linkedIssue = linkedIssue
+        if (readPull && activeRows.length && !duplicateWorkspaces.has(workspaceId) && !repeatedSessions.size && !repeatedTerminals.size) {
+          const selection=await readPull().catch(()=>undefined)
+          if (selection) for (const row of activeRows) {
+            row.linkedPR=selection.number
+            pullRepositories.set(row,selection.repository)
+          }
+        }
         for (const {sessionId, observation} of candidates) {
           const {row} = observation
           if (!repeatedSessions.has(sessionId) && !(row.terminalId && repeatedTerminals.has(row.terminalId))) {

@@ -96,6 +96,7 @@ export type NativeSession = {
   workspaceName: string
   dispatchedTask?:true
   linkedIssue?: {repository:string;number:number}
+  linkedPR?: number
   branch?: string
   title: string | null
   local: boolean | null
