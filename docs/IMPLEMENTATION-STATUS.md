@@ -1,5 +1,18 @@
 # Implementation status
 
+## Default-base PR merge timing
+
+At `845dbbb`, the default-base merge estimate uses the simple same-age repository median after verifying the current PR, gates and at least three past merges. The exact-base risk-adjusted model, sparse competing-risk model and CI/review model remain available for prospective comparison. A stacked PR still uses its matching base. All forecasts are conditional on the PR merging.
+
+A Windows Node 26.12.1 replay of timestamped December 5 public GitHub responses ran the production reader using evidence saved at minute 20. The first panel supplied 12 verifiable checkpoints out of 19. On the six resolved pairs also covered by 0.1.35, median absolute error fell from 181.7 to 61.3 minutes and p80 from 520.2 to 126.8 minutes. Three of six were within an hour for each version.
+
+| Historical panel | Verifiable | Estimates | Merges scored | Median absolute error | p80 | Within one hour |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Dashboard responses | 12/19 | 8 | 7 | 112.6 min | 143.9 min | 3/7 |
+| Separate PRs with matching head and gate observations just before the checkpoint | 11/18 | 7 | 6 | 185.9 min | 332.2 min | 2/6 |
+
+As of December 9 at 21:20 UTC, one estimated PR from the first panel remained open and one from the second closed without merging. All the displayed points in these two panels equalled the simple median. The first panel informed the estimator change. The second panel's outcomes were examined after the change was frozen. Neither is a live issuance by the new release.
+
 ## Branch forecasts and minute-20 evaluation
 
 On December 9, 2026, a native `orca plugin test` mount on Windows with Orca 1.4.299 and Node 26.12.1 compared the released `300d6c9` panel and `ccf5790` against the same captured local inventory. Eight working cards were visible and one was waiting. The release showed zero numeric estimates on the working cards. The updated panel showed eight current-turn estimates and kept the waiting card paused. Six working cards reported opening a PR as their next branch milestone and two showed a base PR dependency. Neither panel issued a first-PR, merge or issue-closure time in this local snapshot. Atlas had three open PRs and no active branch card.
