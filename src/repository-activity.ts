@@ -6,7 +6,7 @@ import {checkpointGeneration,type CheckpointGeneration,gateState,observedStepFor
 import { completedGoal, type GoalTimeline, type ForecastReason, goalHistoryLimit, prePrIssueHistory, pullGoalFields, pullGoalModel, type GoalForecastRange, type GoalHistoryEvidence } from './pull-goal.ts'
 import { sourceTime } from './activity-time.ts'
 import { lastPrePrEstimate, forecastFields, scorePrePr, type PrePrRead, type PrePrAccuracy, type PrePrDisplay } from './pre-pr-estimate.ts'
-import { pullMergeModel, type PullMergeModel } from './pr-merge-forecast.ts'
+import { createPullMergePool, observePullMergePool, pullMergeModel, type PullMergeModel, type PullMergePool } from './pr-merge-forecast.ts'
 import { Buffer } from 'node:buffer'
 import type { GhRunner } from './github'
 import { activityQuery } from './policy.ts'
@@ -286,6 +286,8 @@ async function queryRepository(repository:string, document:string, gh:GhRunner, 
   return reply
 }
 
+const repositoryMergePool=createPullMergePool()
+
 type LinkedPullDetail = {selection:LinkedPullRequest; raw:Node}
 
 async function readLinkedPullDetails(repository:string, read:LinkedPullRead, gh:GhRunner):Promise<LinkedPullDetail[]> {
@@ -326,7 +328,7 @@ async function readLinkedPullDetails(repository:string, read:LinkedPullRead, gh:
 }
 
 /** Observational only. A label or closing reference carries no dispatch authority. */
-export async function readRepositoryActivity(repository: string, gh: GhRunner = activityQuery, tracking?:PrePrRead,
+export async function readRepositoryActivity(repository: string, gh: GhRunner = activityQuery, tracking?:PrePrRead & {prMergePool?:PullMergePool},
   links?:LinkedPullRead): Promise<RepositoryActivity> {
   repository=canonicalRepository(repository)
   const pending=[...new Set(tracking?.journal?.records.filter(r=>!r.closed).map(r=>r.pull))]
@@ -363,7 +365,18 @@ export async function readRepositoryActivity(repository: string, gh: GhRunner = 
     const cache=tracking?.archive ? tracking.archive.milestones ??= new Map() : new Map()
     await enrichMilestones(reply,doc=>queryRepository(repository,doc,gh),cache,inventory?.details)
   }
-  let activity=projectActivity(repository,{...reply,errors},undefined,[],undefined,inventory,names,linked)
+  const source=reply.data.repository, account=reply.data.viewer?.id
+  const mergeContext=nodeId(account) && nodeId(source.id) && (!tracking ||
+    source.id===tracking.repositoryId && account===tracking.viewerId) ? {pool:tracking?.prMergePool ?? repositoryMergePool,account} : undefined
+  let activity=projectActivity(repository,{...reply,errors},undefined,[],undefined,inventory,names,linked,mergeContext)
+  const open=inventory?.peers ?? source.open?.nodes
+  if (mergeContext && activity.base && Array.isArray(open) && (inventory ||
+      source.open?.pageInfo?.hasNextPage===false && source.open.totalCount===open.length) &&
+      !errors?.some((e:{path?:unknown[]})=>e.path?.[1]!=='mergeQueue')) {
+    observePullMergePool(mergeContext.pool,{account:mergeContext.account,repository,defaultBase:activity.base,
+      observedAt:activity.observedAt,policy:gatePolicy(source.milestoneBase),open,
+      merged:source.goalHistory?.nodes,closed:source.closedPulls?.nodes})
+  }
   if (!tracking) {
     for (const pr of activity.pulls) delete pr.repositoryMedian
     return activity
@@ -408,7 +421,7 @@ export async function readRepositoryActivity(repository: string, gh: GhRunner = 
       archive.at=activity.observedAt
     }
     if (archive.rows?.length || archive.checkpoint?.rows.length)
-      activity=projectActivity(repository,{...reply,errors},undefined,archive.rows,archive.checkpoint,inventory,names,linked)
+      activity=projectActivity(repository,{...reply,errors},undefined,archive.rows,archive.checkpoint,inventory,names,linked,mergeContext)
   }
   const observations=new Map()
   for (const {issue} of [...tracking.branches,...tracking.records]) {
@@ -503,7 +516,7 @@ export async function readRepositoryMergedPage(input:IssuePageRequest, gh:GhRunn
 }
 
 function projectActivity(repository:string, reply:Awaited<ReturnType<typeof queryRepository>>, window?:'issues'|'merged',older:GoalTimeline[]=[],checkpoint?:CheckpointHistory,inventory?:OpenInventory,tracked:ReadonlySet<string>=new Set(),
-  linked:LinkedPullDetail[]=[]):RepositoryActivity {
+  linked:LinkedPullDetail[]=[],mergeContext?:{pool:PullMergePool;account:string}):RepositoryActivity {
   const repo=reply.data.repository
   const errors:{path?:unknown}[]=Array.isArray(reply.errors) ? reply.errors : []
   const queueError=(error:{path?:unknown})=>Array.isArray(error?.path) &&
@@ -823,7 +836,7 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
   const mergePolicy=gatePolicy(repo.milestoneBase)
   function bindMerge(pr:RepositoryActivity['pulls'][number],raw:Node) {
     Object.assign(pr,pullMergeModel(raw,mergedHistory,allOpen,closedHistory,repository,result.base,result.observedAt,
-      pr.base===result.base ? mergePolicy : gatePolicy(undefined),pr))
+      pr.base===result.base ? mergePolicy : gatePolicy(undefined),pr,mergeContext))
   }
   function bindHead(pr:RepositoryActivity['pulls'][number],raw:Node,name:string,identified:boolean) {
     pr.headRepository=repository

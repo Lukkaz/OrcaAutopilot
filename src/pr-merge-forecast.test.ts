@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { estimatePullMerge, pullMergeModel } from './pr-merge-forecast.ts'
+import { createPullMergePool, estimatePullMerge, observePullMergePool, pullMergeModel, type PullMergePool } from './pr-merge-forecast.ts'
 import {gatePolicy} from './pr-milestones.ts'
 
 const minute=60_000, now=Date.UTC(2026,11,4,20)
@@ -159,4 +159,56 @@ test('outside-horizon, stale evidence and elapsed comparable merges have distinc
   assert.equal(model(open(1,90)).prMergeForecastReason,'overdue')
   assert.equal(model(open(1,8*1440)).prMergeForecastReason,'outside-horizon')
   assert.equal(model({...open(1,8*1440),updatedAt:iso(now-2*1440*minute)}).prMergeForecastReason,'stale')
+})
+
+function donor(pool:PullMergePool, repository:string, durations:number[], options:{
+  account?:string; at?:number; base?:string; addRisk?:boolean; policy?:typeof unknownPolicy
+}={}) {
+  const at=options.at ?? now-minute, base=options.base ?? 'main'
+  const source={nameWithOwner:repository}
+  const mergedNodes=durations.map((duration,i)=>({...merged(10+i,duration,base),repository:source}))
+  const peer={...open(1,options.addRisk ? 40 : 2,base),repository:source,headRepository:source,
+    commits:noRollup,reviewDecision:null}
+  const closed={...merged(90,45,base),repository:source,state:'CLOSED',mergedAt:null,closedAt:iso(now-1395*minute)}
+  observePullMergePool(pool,{account:options.account ?? 'viewer',repository,defaultBase:'main',observedAt:at,
+    policy:options.policy ?? unknownPolicy,merged:mergedNodes,open:[peer],closed:options.addRisk ? [closed] : []})
+}
+function withPool(pool:PullMergePool, row={...open(),commits:noRollup,reviewDecision:null}, account='viewer') {
+  return pullMergeModel(row,[],[row],[],ref.nameWithOwner,'main',now,unknownPolicy,{checks:'UNKNOWN',review:'NONE'},{pool,account})
+}
+
+test('zero-local merges can borrow from two same-workflow repositories without promoting the candidate',()=>{
+  const pool=createPullMergePool()
+  donor(pool,'team/voluminous',Array(25).fill(200))
+  assert.equal(withPool(pool).prMergeForecastShadow,undefined)
+  donor(pool,'team/lighter',[30,30])
+  const result=withPool(pool)
+  assert.equal(result.prMergeForecast,undefined)
+  assert.equal(result.prMergeForecastReason,'history')
+  assert.equal(result.prMergeForecastShadow?.eta,now+20*minute)
+  assert.deepEqual([result.prMergeForecastShadow?.localSamples,result.prMergeForecastShadow?.donorSamples,
+    result.prMergeForecastShadow?.donorRepositories],[0,27,2])
+  donor(pool,'team/risk-only',[],{addRisk:true})
+  const shadow=withPool(pool).prMergeForecastShadow
+  assert.deepEqual([shadow?.donorRepositories,shadow?.donorCensored,shadow?.donorNonMerges],[3,1,1])
+})
+
+test('donor retries, account, base, workflow, and source cutoff preserve isolated support',()=>{
+  const pool=createPullMergePool()
+  donor(pool,'team/a',[30,30])
+  donor(pool,'team/a',[50,50])
+  donor(pool,'team/a',[75,75],{at:now-2*minute})
+  donor(pool,'team/other-account',[30,30],{account:'different'})
+  donor(pool,'team/on-cutoff',[30,30],{at:now})
+  donor(pool,'team/after-cutoff',[30,30],{at:now+minute})
+  donor(pool,'team/future-outcomes',[1500,1500])
+  donor(pool,'team/alternate',[30,30],{base:'release'})
+  donor(pool,'team/other-workflow',[30,30],{policy:noRequiredChecks})
+  donor(pool,'team/stale-donor',[30,30],{at:now-8*1440*minute})
+  donor(pool,'team/repo',[30,30])
+  assert.equal(withPool(pool).prMergeForecastShadow,undefined)
+  donor(pool,'team/b',[40,40])
+  assert.equal(withPool(pool).prMergeForecastShadow?.donorSamples,4)
+  assert.equal(withPool(pool).prMergeForecastShadow?.eta,now+20*minute)
+  assert.equal(withPool(pool,undefined,'different').prMergeForecastShadow,undefined)
 })

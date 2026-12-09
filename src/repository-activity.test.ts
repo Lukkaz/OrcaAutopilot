@@ -2,6 +2,7 @@ import { Buffer } from 'node:buffer'
 import { test } from 'node:test'
 import { assert } from 'orca/testing'
 import { readRepositoryActivity, readRepositoryMergedPage, readRepositoryIssuePage } from './repository-activity'
+import { createPullMergePool } from './pr-merge-forecast.ts'
 
 const head = 'a'.repeat(40)
 const page = (nodes: unknown[], hasNextPage = false) => ({nodes, pageInfo: {hasNextPage}})
@@ -735,4 +736,42 @@ test('unverifiable native totals and merged cursors stay unknown while valid zer
   for (const bad of [{...list,edges:null}, {...page([{...pull,mergedAt:updatedAt}],true),totalCount:8,edges:[{cursor:'old'}]}]) {
     await assert.rejects(readRepositoryMergedPage(request,server(bad)),/verify the next/)
   }
+})
+
+test('ordinary repository reads seed an isolated PR merge pool without extra queries',async t=>{
+  const start=Date.UTC(2026,11,9,12), minute=60_000, at=(offset:number)=>new Date(start+offset*minute).toISOString()
+  let clock=start
+  t.mock.method(Date,'now',()=>clock)
+  const pool=createPullMergePool()
+  let calls=0
+  const observe=async(name:string,repositoryId:string,viewerId:string,durations:number[])=>{
+    const repository={nameWithOwner:name}
+    const goalIssue={totalCount:0,nodes:[]}
+    const active={...pull,number:12,repository,goalIssue,baseRefName:'main',headRefName:'topic',headRepository:repository,
+      state:'OPEN',isCrossRepository:false,createdAt:at(-10),updatedAt:at(-1),isDraft:false,mergeable:'MERGEABLE',
+      mergeStateStatus:'CLEAN',reviewDecision:null,commits:{nodes:[{commit:{oid:head,statusCheckRollup:null}}]},
+      closingIssuesReferences:page([])}
+    const history=durations.map((duration,i)=>({number:100+i,repository,baseRefName:'main',state:'MERGED',
+      isCrossRepository:false,goalIssue,createdAt:at(-1440),mergedAt:at(-1440+duration)}))
+    return readRepositoryActivity(name,async()=>{
+      calls++
+      return JSON.stringify({data:{viewer:{id:viewerId},repository:{...repo,id:repositoryId,nameWithOwner:name,
+        open:{...page([active]),totalCount:1},goalHistory:{nodes:history}}}})
+    },{repositoryId,viewerId,branches:[],records:[],save:async()=>{},prMergePool:pool})
+  }
+  await observe('team/donor-a','DA','Viewer',[30,40])
+  await observe('team/foreign','DF','OtherViewer',[20,25])
+  clock+=minute
+  const one=await observe('team/recipient','R','Viewer',[])
+  assert.equal(one.pulls[0].prMergeForecastShadow,undefined)
+  await observe('team/donor-b','DB','Viewer',[55,60])
+  const tiedCutoff=await observe('team/recipient','R','Viewer',[])
+  assert.equal(tiedCutoff.pulls[0].prMergeForecastShadow,undefined)
+  clock+=minute
+  const result=(await observe('team/recipient','R','Viewer',[])).pulls[0]
+  assert.equal(result.prMergeForecast,undefined)
+  assert.equal(result.prMergeForecastReason,'history')
+  assert.equal(result.prMergeForecastShadow?.donorSamples,4)
+  assert.equal(result.prMergeForecastShadow?.donorRepositories,2)
+  assert.equal(calls,6)
 })
