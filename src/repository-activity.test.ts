@@ -78,7 +78,7 @@ test('uses one host-pinned read with independent PR feeds and literal observatio
   assert.equal(activity.pulls.length, 3)
   assert.equal(activity.pulls[2].number,14)
   assert.deepEqual(activity.pulls[0], {updatedAt:Date.parse(updatedAt), number: 12, title: pull.title, author: 'bob', head, base: 'release', draft: true, merged: false,
-    review: 'REVIEW_REQUIRED', checks: 'SUCCESS', issues: [7], url: 'https://github.com/team/repo/pull/12', overlaps: [], pathsPartial: false})
+    review: 'REVIEW_REQUIRED', checks: 'SUCCESS', issues: [7], url: 'https://github.com/team/repo/pull/12', overlaps: [], pathsPartial: false, prMergeForecastReason:'unverified'})
   assert.equal(activity.pulls[1].merged, true)
   assert.equal(activity.pulls[1].base, 'release')
 })
@@ -313,7 +313,7 @@ test('only an unambiguous same-repository open head can identify a branch issue'
   }
 })
 
-test('the repository scan projects a pending unlinked PR merge estimate and drops it when a closing issue appears',async()=>{
+test('the repository scan keeps conditional merge timing separate from issue closure and exposes PR-specific rejection reasons',async()=>{
   const now=Date.now(), minute=60_000, at=(minutesAgo:number)=>new Date(now-minutesAgo*minute).toISOString()
   const ref={nameWithOwner:'team/repo'}, noIssue={nodes:[],totalCount:0}
   const current={...pull,repository:ref,baseRefName:'main',headRefName:'topic',headRepository:ref,state:'OPEN',
@@ -328,6 +328,19 @@ test('the repository scan projects a pending unlinked PR merge estimate and drop
   assert.equal(observed.pulls[0].goalForecast,undefined)
   const linked=await read({goalHistory:{nodes:history},open:page([{...current,closingIssuesReferences:page([{number:7,repository:ref}])}])})
   assert.equal(linked.pulls[0].prMergeForecast,undefined)
+  assert.equal(linked.pulls[0].prMergeForecastReason,'unverified')
+  const closingIssue={number:7,repository:ref}
+  const linkedIntake={nodes:[closingIssue],totalCount:1}
+  const noCI={...current,commits:{nodes:[{commit:{oid:head,statusCheckRollup:null}}]}}
+  const fallback=await read({goalHistory:{nodes:history.map(pr=>({...pr,goalIssue:linkedIntake}))},
+    open:page([{...noCI,goalIssue:linkedIntake,closingIssuesReferences:page([closingIssue])}])})
+  const pr=fallback.pulls[0]
+  assert.equal(pr.branchIssue,7)
+  assert.equal(pr.prMergeCi,'unknown')
+  assert.equal(pr.prMergeForecast?.samples,4)
+  assert.equal(pr.goalForecast,undefined)
+  assert.equal(pr.goalForecastRange,undefined)
+  assert.ok(pr.prMergeForecast!.etaLow!<pr.prMergeForecast!.etaHigh!)
 })
 
 test('a sole closing parent outside the issue page supplies its verified checklist',async()=>{
