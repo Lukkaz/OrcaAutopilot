@@ -1,8 +1,9 @@
 import {pagedSection} from './item-pager'
 import { atom, Box, Heading, Image, read, Row, set, Stack, Text, type Tone } from 'orca'
 import { assignmentRoles, branchProgress, compactEffort, type BranchEvidence, type BranchGoal } from './assignment-effort'
-import {branchFreshFor} from './forecast-display'
+import {branchFreshFor, etaStatus} from './forecast-display'
 import type { DashboardTask, NativeSession, OverviewProject, Ownership, ProjectInventory, StationBranch } from './protocol'
+import type {BranchPull} from './repository-activity'
 
 type BranchReport = StationBranch & {projectId:string;at?:number}
 export type RosterStation = { key:string; title:string; detail:string; state:string; tone:Tone; observedAt?:number; assigned?:number;
@@ -57,28 +58,59 @@ function agentIdentity(station:string, repository:string, agentKey:string) {
   return JSON.stringify([station,repository,agentKey])
 }
 
-function issueProgress(project:Project|undefined, issue:number|undefined, now:number, branch?:string):BranchGoal|undefined {
+function issueProgress(project:Project|undefined, issue:number|undefined, now:number, branch?:string, session?:NativeSession):BranchGoal|undefined {
   const activity=project?.repositoryActivity
   if (!project || !activity || activity.repository.toLowerCase()!==project.repository.toLowerCase() ||
-      project.repositoryActivityStatus==='unavailable' || !Number.isSafeInteger(activity.observedAt)) return
+      project.repositoryActivityStatus==='unavailable' || !Number.isSafeInteger(activity.observedAt))
+    return {issue,timingHint:'Waiting for repository evidence'}
   if (activity.observedAt>now || now-activity.observedAt>=branchFreshFor)
     return {issue,timingHint:'Repository observation is stale'}
-  const pulls=activity.branchEvidence ? [...activity.pulls,...activity.branchEvidence.pulls] : activity.pulls
+  const pulls=new Map([...(activity.branchEvidence?.pulls ?? []),...activity.pulls].map(p=>[p.number,p]))
   const repository=project.repository.toLowerCase()
-  const matches=branch ? pulls.filter(p=>!p.merged && p.headRepository===repository && p.headRefName===branch) : []
-  const pr=matches.length===1 && matches[0].branchIssue &&
-    (!issue || issue===matches[0].branchIssue && matches[0].issues.includes(issue)) ? matches[0] : undefined
-  const hasPull=matches.length>0
+  const exact=(p:BranchPull)=>!!branch && !p.merged && p.headRepository?.toLowerCase()===repository && p.headRefName===branch
+  const openPulls=[...pulls.values()].filter(p=>!p.merged)
+  const matches=openPulls.filter(exact)
+  const linkedPR=(session as (NativeSession & {linkedPR?:number})|undefined)?.linkedPR
+  // The worker certifies explicit workspace links through a scoped GitHub read.
+  const linked=(activity as typeof activity & {
+    verifiedLinkedPulls?: {projectId:string;workspaceId:string;branch:string;pull:BranchPull}[]
+  }).verifiedLinkedPulls?.find(entry=>session && entry.projectId===session.projectId &&
+    entry.workspaceId===session.workspaceId && entry.branch===branch && entry.pull.number===linkedPR && exact(entry.pull))
+  const observed=linkedPR===undefined ? matches.length===1 ? matches[0] : undefined : linked?.pull
+  const pr=observed?.branchIssue && (!issue || issue===observed.branchIssue && observed.issues.includes(issue)) ? observed : undefined
+  const hasPull=!!observed || matches.length>0
+  const partial=activity.unavailableGroups?.includes('open') ||
+    openPulls.some(p=>p.headRefName===branch && !p.headRepository) ||
+    (activity.openPullTotal!==undefined ? activity.openPullTotal>openPulls.length :
+      activity.partial || project.repositoryActivityStatus==='partial')
+  const missingTarget=linkedPR!==undefined && !linked ? 'Verify the workspace pull request link' :
+    matches.length>1 ? 'Select the pull request for this workspace' :
+    partial ? 'Waiting for complete open PR inventory' : 'Next branch milestone: Open a pull request'
+  const firstPrCandidate=!hasPull && linkedPR===undefined && branch ? (activity as typeof activity & {
+    firstPrForecasts?: Array<{branch:string;eta:number;observedAt:number;samples:number;etaLow?:number;etaHigh?:number}>
+  }).firstPrForecasts?.find(p=>p.branch===branch && Number.isSafeInteger(p.observedAt) &&
+    p.observedAt<=now && now-p.observedAt<branchFreshFor && Number.isSafeInteger(p.samples) && p.samples>=3) : undefined
+  const firstPr=!partial ? firstPrCandidate : undefined
+  // Optional fields also allow the roster to read snapshots from earlier workers.
+  const merge=observed as (BranchPull & {
+    prMergeForecastReason?:string
+    prMergeCi?:string
+    prMergeSteps?:BranchGoal['steps']
+    prMergeBasePull?:number
+  }) | undefined
+  const mergeWindow=merge?.prMergeForecast
+  const ci=merge?.prMergeCi
+  const ciCaption=ci==='not-required' ? 'No required CI' : ci==='unknown' ? 'CI status unknown' :
+    ci==='passed' ? 'CI passed' : ci==='failed' ? 'CI failed' : undefined
+  const stage=observed ? observed.baseStatus==='conflict' ? 'Merge conflict' : observed.checks==='FAILURE' ? 'Checks failed' :
+    observed.review==='CHANGES_REQUESTED' ? 'Changes requested' : ci==='pending' || observed.checks==='PENDING' ? 'Waiting for CI' :
+    observed.draft ? 'Draft PR' : mergeWindow && ciCaption ? ciCaption : observed.review==='APPROVED' ? 'Approved' :
+    observed.review==='REVIEW_REQUIRED' ? 'Awaiting review' : 'PR open' : undefined
+  const mergeHint=merge && !mergeWindow && (!pr || merge.prMergeForecastReason || merge.base!==activity.base) ?
+    mergeTimingHint(merge,activity.base,merge.prMergeForecastReason,ci,merge.prMergeBasePull) : undefined
   issue ??= pr?.branchIssue
-  if (!issue) {
-    if (matches.length===1 && matches[0].goalLinkMissing) {
-      const observed=matches[0]
-      return {hasPull,pull:observed.number,mergeWindow:observed.prMergeForecast,timingHint:observed.base!==activity.base ?
-        'PR merge timing depends on the base branch.' : 'PR merge ETA needs more comparable history.'}
-    }
-    if (hasPull) return {hasPull}
-    return
-  }
+  if (!issue) return {hasPull,pull:observed?.number,mergeWindow,mergeHint,firstPr,stage,steps:merge?.prMergeSteps,
+    timingHint:!observed && !firstPr ? missingTarget : undefined}
   const row=activity.issues.find(item=>item.number===issue) ?? activity.branchEvidence?.issues.find(item=>item.number===issue)
   const closed=activity.closedIssues?.find(item=>item.number===issue)
   if (closed) return row ? undefined : {issue,closed:true,completedGoal:closed.completedGoal}
@@ -87,26 +119,50 @@ function issueProgress(project:Project|undefined, issue:number|undefined, now:nu
     counts.total>0 && counts.completed>=0 && counts.completed<=counts.total ? counts : undefined
   const prior=activity.prePrPredictions?.find(p=>p.branch===branch && p.issue===issue && (!hasPull || p.eta>now))
   const task=project.tasks.find(t=>t.issue==='#'+issue)
+  const turnTimingPaused=!!task && (task.state.startsWith('Paused / ') || !!task.effortState || task.dependencies.length>0)
   const gated=(checklist && checklist.completed===checklist.total) || task && (project.policy?.mode!=='automatic' ||
-    !assignmentRoles.has(task.state) || task.effortState || task.dependencies.length>0)
+    !assignmentRoles.has(task.state) || turnTimingPaused)
   const estimate=pr?.goalForecast
   const forecast=!gated && estimate && Number.isSafeInteger(estimate.percentComplete) &&
     estimate.percentComplete>=0 && estimate.percentComplete<100 && Number.isSafeInteger(estimate.samples) && estimate.samples>=3 &&
-    Number.isSafeInteger(estimate.eta) && estimate.eta>now && estimate.eta-now<=7*86400_000 ? estimate : undefined
-  const window=!gated && !forecast ? pr?.goalForecastRange : undefined
-  const stage=pr ? pr.baseStatus==='conflict' ? 'Merge conflict' : pr.checks==='FAILURE' ? 'Checks failed' :
-    pr.review==='CHANGES_REQUESTED' ? 'Changes requested' : pr.checks==='PENDING' ? 'Waiting for CI' :
-    pr.draft ? 'Draft PR' : pr.review==='APPROVED' ? 'Approved' : pr.review==='REVIEW_REQUIRED' ? 'Awaiting review' : 'PR open' : undefined
+    etaStatus(estimate.eta,now)!=='missing' ? estimate : undefined
+  const liveForecast=forecast && etaStatus(forecast.eta,now)==='current' ? forecast : undefined
+  const window=!gated && !liveForecast ? pr?.goalForecastRange : undefined
   const reasons={history:'Limited completion history',uncertain:'Timing varies across similar PRs',
     stale:'Last PR activity is too old',unverified:'Issue closure link unverified'}
   const previous=!gated && (!hasPull || pr?.goalEligible && (pr.goalForecastReason==='history' || pr.goalForecastReason==='uncertain')) ? prior : undefined
-  const timingHint=pr && pr.base!==activity.base ? 'ETA depends on the base branch merging.' :
-    gated ? 'Issue estimate paused' : pr?.goalForecastReason ? reasons[pr.goalForecastReason] :
-    pr?.goalEligible && (estimate || window) ? 'Estimate expired' :
-    pr?.goalEligible && !checklist ? 'Issue timing unavailable' : undefined
-  return {issue,checklist,hasPull,window,timingHint,stage,steps:pr?.goalSteps,prior:previous,
-    interval:!gated ? forecast ?? window : undefined,forecastRemaining:forecast ? 100-forecast.percentComplete : undefined, samples:forecast?.samples,
-    eta:gated ? undefined : forecast?.eta ?? (checklist && (!hasPull || pr?.goalEligible) ? row?.goalEta : undefined)}
+  const timingHint=pr?.goalForecastReason ? reasons[pr.goalForecastReason] :
+    observed && !pr ? 'Verify the pull request closes this issue' :
+    !observed && !firstPr ? missingTarget :
+    pr ? 'Waiting for issue closure evidence' : undefined
+  return {issue,checklist,hasPull,pull:observed?.number,mergeWindow,mergeHint,firstPr,window,timingHint,stage,
+    issueTimingPaused:!!gated,turnTimingPaused,steps:pr?.goalSteps,prior:previous,
+    interval:!gated ? liveForecast ?? window ?? forecast : undefined,
+    forecastRemaining:liveForecast ? 100-liveForecast.percentComplete : undefined,samples:(liveForecast ?? (window ? undefined : forecast))?.samples,
+    eta:gated ? undefined : liveForecast?.eta ?? window?.eta ?? forecast?.eta ??
+      (checklist && (!hasPull || pr?.goalEligible) ? row?.goalEta : undefined)}
+}
+
+function mergeTimingHint(pull:BranchPull,base:string,reason?:string,ci?:string,basePull?:number) {
+  if (basePull) return 'PR merge depends on PR #'+basePull
+  if (pull.base!==base) return 'PR merge depends on base branch '+pull.base
+  if (pull.draft) return 'Mark the pull request ready for review'
+  if (pull.baseStatus==='conflict') return 'Resolve the merge conflict'
+  if (pull.review==='CHANGES_REQUESTED') return 'Address requested changes'
+  if (ci==='failed' || pull.checks==='FAILURE') return 'Resolve failing checks'
+  switch (reason) {
+    case 'stale': return 'Waiting for fresh PR activity'
+    case 'overdue': return 'PR merge estimate expired'
+    case 'outside-horizon': return 'PR merge estimate beyond 7 days'
+    case 'uncertain': return 'Merge timing varies across similar PRs'
+    case 'blocked': return 'Resolve the PR merge blocker'
+    case 'rework': return 'Waiting for a revised PR head'
+  }
+  if (ci==='unknown' || !ci && (pull.checks==='UNKNOWN' || !pull.checks)) return 'Waiting for CI evidence on this head'
+  if (ci==='not-required') return reason==='history' ? 'No required CI. PR merge needs comparable history.' : 'No required CI on this base'
+  if (!ci && pull.checks==='NONE') return 'No CI checks reported for this head'
+  if (reason==='unverified') return 'Confirm the PR head and merge requirements'
+  return 'PR merge ETA needs more comparable history'
 }
 
 function withRepositoryActivity(projects:readonly Project[], now:number) {
@@ -227,7 +283,7 @@ function branchRoster(stations:readonly RosterStation[], allProjects:readonly Pr
     const paused=(project.projectId===pausedProject && claim?.installation===project.localInstallation) || task.state.startsWith('Paused / ')
     if (identity && receipt && (!claim || task.execution===claim.execution) && (paused || (claim && claim.expiresAt<=now))) linked.add(identity)
     const phase=task.state.replace(/^Paused \/ /,'')
-    const goal=issueProgress(project,claim?.issue,now,session?.branch || claim?.branch)
+    const goal=issueProgress(project,claim?.issue,now,session?.branch || claim?.branch,session)
     if (goal?.closed) continue
     const suspended=paused ? 'paused' : task.effortState
     if (identity && suspended && !projectId && claim?.execution===task.execution) linked.add(identity)
@@ -279,7 +335,9 @@ function branchRoster(stations:readonly RosterStation[], allProjects:readonly Pr
       if (peer) supersededReports.add(peer)
       rows.push({key,station,branch,projectId:project.projectId,project:projectNames.get(project.projectId) || project.repository,
         provider:session?.provider || task.agent,task,assignment,claimed:!session?.branch,evidence:{
-          goal,state:suspended ?? witness?.state ?? (empty ? 'last-known' : session?.state==='waiting' || session?.state==='blocked' ? session.state : undefined)}})
+          goal,state:suspended ?? witness?.state ?? (empty ? 'last-known' : session?.state==='waiting' || session?.state==='blocked' ? session.state : undefined),
+          turn:session ? session.forecast : peer && witness?.forecast && witness.forecast.observedAt<=peer.at ? witness.forecast : undefined,
+          turnUnavailable:session ? session.forecastUnavailable : witness?.unavailable}})
     }
   }
   for (const [key,session] of nativeAgents) {
@@ -287,12 +345,13 @@ function branchRoster(stations:readonly RosterStation[], allProjects:readonly Pr
     const project=byProject.get(session.projectId)
     const issue=session.linkedIssue
     const linkedTask=issue && issue.repository.toLowerCase()===project?.repository.toLowerCase()
-    const goal=issueProgress(project,linkedTask ? issue.number : undefined,now,session.branch) ??
+    const goal=issueProgress(project,linkedTask ? issue.number : undefined,now,session.branch,session) ??
       (linkedTask ? {issue:issue.number} : undefined)
     if (goal?.closed || (!projectId && session.state!=='working') || linked.has(key)) continue
     rows.push({key,station:'local',branch:session.branch,projectId:session.projectId,project:projectNames.get(session.projectId) ||
       project?.repository || 'Unknown project',provider:session.provider,claimed:false,
-      evidence:{goal,...(session.state==='working' ? {} : {state:session.state})}})
+      evidence:{goal,state:session.projectId===pausedProject ? 'paused' : session.state==='working' ? undefined : session.state,
+        turn:session.forecast,turnUnavailable:session.forecastUnavailable}})
   }
   const reportKey=(station:string,repository:string,branch:string,provider?:string)=>
     JSON.stringify([station,repository.toLowerCase(),branch,providerName(provider)?.toLowerCase()])
@@ -324,7 +383,9 @@ function branchRoster(stations:readonly RosterStation[], allProjects:readonly Pr
     }
     rows.push({key:key ?? JSON.stringify([group,issue]),station,projectId:project.projectId,
       project:projectNames.get(project.projectId) || project.repository,branch:report.branch,provider:report.provider,
-      claimed:false,evidence:{goal,state:report.state}})
+      claimed:false,evidence:{goal,state:report.state,
+        turn:report.forecast && report.forecast.observedAt<=observed.at ? report.forecast : undefined,
+        turnUnavailable:report.unavailable}})
   }
   rows.sort((a,b)=>Number(b.station==='local')-Number(a.station==='local') ||
     a.station.localeCompare(b.station) || a.project.localeCompare(b.project) || a.branch.localeCompare(b.branch) ||

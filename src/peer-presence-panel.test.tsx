@@ -26,7 +26,8 @@ function fixture(localIndex:number, action?:(input:DashboardAction)=>DashboardSn
   const shared:OverviewProject={projectId:project.id,repository:target.fullName,observationOnly:true,localInstallation:local.id,
     sources:{tasks:'current',claims:'current',stations:'current'},
     stations:machines.map(m=>({id:m.id,name:m.id===local.id?'Previous local name':m.name,at:now,assigned:1,
-      branches:[{branch:m.branch,provider:m.provider,dispatchedTask:true}]})),
+      branches:[{branch:m.branch,provider:m.provider,dispatchedTask:true,
+        forecast:{observedAt:now,finishAt:now+80_000,percentRemaining:42,samples:5}}]})),
     tasks:[{id:'task-8',issue:'#8',title:'Tune playback',stage:'active',state:'IMPLEMENTING',role:'author',
       agent:'codex',execution:'run-8',effort:{completedUnits:6,remainingUnits:4,percentRemaining:40,observedAt:now},
       validation:'',actions:[],dependencies:[],activity:[],retries:0}],
@@ -61,7 +62,9 @@ test('both workstations see each other’s native branches and verified peer est
         }
         assert.equal(view.find({text:'Previous local name'}),null)
         assert.equal(view.find({type:'Progress',label:'#8 whole issue, 89% remaining, 1 of 9 sub-issues closed'})?.props.value,89)
-        assert.equal(view.findAll({type:'Text',text:'ETA unavailable'}).length,3)
+        assert.equal(view.findAll({type:'Text',text:'Current turn ≈ 2 min left'}).length,1)
+        assert.ok(view.findAll({type:'Text',text:'Next branch milestone: Open a pull request'}).length>=2)
+        assert.equal(view.findAll({type:'Progress'}).length,1)
         assert.equal(!!view.find(share),selected)
       }
       assert.deepEqual(actions,[])
