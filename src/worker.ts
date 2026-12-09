@@ -6,14 +6,15 @@ import { readTeamProgress } from './team-progress'
 import { observedTasks, projectStations, readOverview, teamSources, type StationRead, type TeamProgress } from './overview'
 import { inspectStudio } from './studio'
 import type { ProjectInventory } from './protocol'
-import { nativeRuntimeCheckout, projectPresenceInventory, readNativeDirectory, readProjectInventory, readWorkspaceProject } from './project-inventory'
+import { linkedPullRepository, nativeRuntimeCheckout, projectPresenceInventory, readNativeDirectory, readProjectInventory, readWorkspaceProject } from './project-inventory'
 import { createSharedProjectReader, sharedProjectRoutes } from './shared-project-directory'
 import {readLinkedIssueBinder} from './linked-issue-progress'
 import {createCollectionScheduler} from './collection-scheduler'
 import {readIssued} from './pr-forecast-journal'
 import {pendingLimit, readPrePrRecords, type GoalBranch, type PrePrRead} from './pre-pr-estimate'
 import {branchFreshFor,freshForecast} from './forecast-display'
-import { readRepositoryActivity, readRepositoryIssuePage, readRepositoryMergedPage, type IssuePageRequest, type RepositoryActivity } from './repository-activity'
+import { readRepositoryActivity, readRepositoryIssuePage, readRepositoryMergedPage, type IssuePageRequest,
+  type LinkedPullRead, type LinkedPullRequest, type RepositoryActivity } from './repository-activity'
 import { checkoutOrigin, githubOrigin, observeOrigin, type ObservedOrigin } from './project-origin'
 export { githubOrigin } from './project-origin'
 import { currentNames, maxPresenceAgents, presenceChangeInterval, presenceInterval, type PresencePublication, syncPresence, validPresenceBranch } from './presence'
@@ -156,7 +157,7 @@ type Adapters = {
   hostNames?: ()=>Promise<ReadonlyMap<string,string>>
   readLinks?:typeof readLinkedIssueBinder
   collector?:typeof createCollectionScheduler
-  repositoryActivity?: (repo:string,tracking?:PrePrRead)=>Promise<RepositoryActivity>
+  repositoryActivity?: (repo:string,tracking?:PrePrRead,links?:LinkedPullRead)=>Promise<RepositoryActivity>
   mergedPage?: typeof readRepositoryMergedPage
   issuePage?: typeof readRepositoryIssuePage
   sharedProgress?: (repo:string) => Promise<TeamProgress>
@@ -236,7 +237,7 @@ const defaults: Adapters = {
   sharedProjectReader:createSharedProjectReader,
   readLinks:readLinkedIssueBinder, collector:createCollectionScheduler,
   hostNames: workstationNames,
-  repositoryActivity: (repo,tracking) => readRepositoryActivity(repo,undefined,tracking),
+  repositoryActivity: (repo,tracking,links) => readRepositoryActivity(repo,undefined,tracking,links),
   issuePage: readRepositoryIssuePage,
   mergedPage: readRepositoryMergedPage,
   sharedProgress: repo => readTeamProgress(repo,args=>command('gh',args)),
@@ -468,20 +469,21 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     },()=>minute)
     const archive:NonNullable<PrePrRead['archive']>={}
     const cacheActivity=observationSlot<RepositoryActivity>(value=>value.partial || value.prePrPredictions?.length || value.pulls.some(p=>!p.merged) ? minute : 5*minute)
-    async function readActivity(branches:GoalBranch[],branchNames:string[]) {
+    async function readActivity(branches:GoalBranch[],branchNames:string[],selections:LinkedPullRequest[]) {
       if (!adapters.repositoryActivity) throw new Error('Repository activity is unavailable.')
       const key='branch.predictions.v1.'+createHash('sha256').update(JSON.stringify([identity.nodeId,identity.account])).digest('hex')
       const read=adapters.repositoryActivity
+      const linked=selections.length ? {selections,repositoryId:identity.nodeId,viewerId:identity.account} : undefined
       const run=async ()=>{
         let records
         try { records=readPrePrRecords(await orca.storage.get(key)) }
-        catch { return {...await read(repo),prePrTrackingUnavailable:true as const} }
+        catch { return {...await read(repo,undefined,linked),prePrTrackingUnavailable:true as const} }
         let issued
         try { issued=readIssued(await orca.storage.get(key+'.pr')) }
-        catch { return {...await read(repo),prePrTrackingUnavailable:true as const} }
+        catch { return {...await read(repo,undefined,linked),prePrTrackingUnavailable:true as const} }
         return read(repo,{branches,branchNames,records,archive,repositoryId:identity.nodeId,viewerId:identity.account,
           journal:{records:issued,save:async rows=>{await orca.storage.set(key+'.pr',rows)}},
-          save:async rows=>{await orca.storage.set(key,rows)}})
+          save:async rows=>{await orca.storage.set(key,rows)}},linked)
       }
       const pending=(forecastWrites.get(key) ?? Promise.resolve()).then(run)
       const tail=pending.catch(()=>{})
@@ -508,15 +510,16 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         return budget.run(()=>readyTasks(repo,policy,info.viewer))
       }),progress:()=>coordination==='absent' ? Promise.resolve<TeamProgress>({tasks:[],partial:false,ledger:{claims:[],partial:false}}) : progress(coordination,fresh),
       claims:()=>coordination==='absent' ? Promise.resolve({claims:[],partial:false}) : claims(coordination,fresh),
-      stations:readStations,activity:async (projectIds:readonly string[])=>{
+      stations:readStations,activity:async (projectIds:readonly string[]):Promise<RepositoryActivity>=>{
         const refreshInventory=(adapters.readLinks || firstPr && canShareAgentInventory()) &&
-          (inventoryDirty || !lastInventory || Date.now()-lastInventoryAt>=minute)
+          (readingInventory || inventoryDirty || !lastInventory || Date.now()-lastInventoryAt>=minute)
         const [inventory,peers]=await Promise.all([
           refreshInventory ? (readingInventory ?? localInventory()).catch(()=>undefined) : lastInventory,
           version.stations && version.stations!=='absent' ? readStations().then(value=>value.rows).catch(()=>[]) : []
         ])
         const candidates=new Map<string,Set<number>>()
         const names=new Set<string>()
+        const linked=new Map<string,LinkedPullRequest>()
         function add(branch:string|undefined, issue:number|undefined) {
           if (!branch || branch.length>255) return
           names.add(branch)
@@ -526,6 +529,9 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
           candidates.set(branch,issues)
         }
         for (const s of inventory?.nativeSessions ?? []) {
+          if (projectIds.includes(s.projectId) && s.local===true && s.state!=='done' && s.branch && s.linkedPR &&
+              linkedPullRepository(s)===repo)
+            linked.set(JSON.stringify([s.projectId,s.workspaceId]),{projectId:s.projectId,workspaceId:s.workspaceId,branch:s.branch,number:s.linkedPR})
           if (projectIds.includes(s.projectId) && s.local && s.state==='working' && (!s.linkedIssue || s.linkedIssue.repository.toLowerCase()===repo))
             add(s.branch,s.linkedIssue?.number)
         }
@@ -538,9 +544,18 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
           if (issues.size===1 && branches.length<pendingLimit) branches.push({issue:[...issues][0],branch})
         }
         const branchNames=[...names].sort()
-        const activity=await cacheActivity(JSON.stringify([updated,activityVersion,branches,branchNames]),fresh,()=>budget.run(()=>readActivity(branches,branchNames)))
+        const selections=[...linked.values()]
+        const activity=await cacheActivity(JSON.stringify([updated,activityVersion,branches,branchNames,selections]),fresh,
+          ()=>budget.run(()=>readActivity(branches,branchNames,selections)))
         const firstPrForecasts=await firstPr?.forecasts(repo,identity.nodeId,identity.account,projectIds)
-        return firstPrForecasts?.length ? {...activity,firstPrForecasts} : activity
+        const result=firstPrForecasts?.length ? {...activity,firstPrForecasts} : activity
+        if (!result.verifiedLinkedPulls || lastInventory===inventory && !inventoryDirty) return result
+        // Do not publish a selection removed by a newer inventory while this read was in flight.
+        const {verifiedLinkedPulls,...rest}=result
+        const current=inventoryDirty ? [] : verifiedLinkedPulls.filter(({projectId,workspaceId,branch,pull})=>
+          lastInventory?.nativeSessions?.some(s=>s.projectId===projectId && s.workspaceId===workspaceId &&
+            s.branch===branch && s.linkedPR===pull.number && linkedPullRepository(s)===repo))
+        return current.length ? {...rest,verifiedLinkedPulls:current} : rest
       }}
     }}
   }
@@ -1123,7 +1138,9 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       if (!await stillCurrent(repo,binding,'activity')) throw new Error('GitHub account or repository changed.')
       return activity
     })
-    return origin.source==='registration' ? {...result,registeredOrigin:true as const} : result
+    if (origin.source==='checkout') return result
+    const {verifiedLinkedPulls,...registered}=result
+    return {...registered,registeredOrigin:true as const}
   }
   async function readIssuePage(input:IssuePageRequest) {
     if (!input || typeof input.repository!=='string' || !input.repository || !adapters.issuePage)
@@ -1284,6 +1301,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
   const sharedDirectory=adapters.sharedProjectReader?.()
   orca.panels.handle('dashboard.inventory', async input => {
     lastPanelRead=Date.now()
+    if (input?.refresh===true) linksExpire=0
     if (!sharedDirectory || !orca.grantedCapabilities.includes('workspace:read')) return inventory()
     const [native,shared]=await Promise.all([inventory(),sharedDirectory(input?.refresh===true)])
     if (!shared.projects.length && !shared.partial) return native

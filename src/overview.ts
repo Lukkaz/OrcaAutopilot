@@ -4,7 +4,7 @@ import { Buffer } from 'node:buffer'
 import { reportedProgress } from './effort'
 import type { AutomationMode, DashboardTask, Overview, OverviewProject, Ownership, Station } from './protocol'
 import { display, projectPull, taskIdentity } from './worker-observability'
-import type { BranchIssue, BranchPull, RepositoryActivity } from './repository-activity'
+import { compactBranchPull, type BranchIssue, type BranchPull, type RepositoryActivity } from './repository-activity'
 import type { ObservedOrigin } from './project-origin'
 
 type Directory = { truncated: boolean; projects: { id:string; kind:string; hostId:string|null; hidden?:boolean; path:string }[] }
@@ -232,6 +232,15 @@ function fillTimeline(row:OverviewProject, tasks:DashboardTask[], activity:Repos
     if (size(result)+32<=budget) {
       row.repositoryActivity=result
       budget-=size(result)+32
+      let selectionBudget=Math.floor(budget/3)-32
+      for (const selection of activity.verifiedLinkedPulls ?? []) {
+        const bytes=size(selection)
+        if (bytes>selectionBudget) { result.partial=true; break }
+        result.verifiedLinkedPulls ??= []
+        result.verifiedLinkedPulls.push(selection)
+        selectionBudget-=bytes
+        budget-=bytes
+      }
       for (const forecast of activity.firstPrForecasts ?? []) {
         const bytes=size(forecast)+24
         if (bytes>budget/2) {result.partial=true; break}
@@ -263,10 +272,7 @@ function fillTimeline(row:OverviewProject, tasks:DashboardTask[], activity:Repos
       }
       for (const pr of activity.pulls) {
         if (pr.merged || !pr.headRefName || pr.headRepository!==row.repository) continue
-        const {number,head,base,draft,merged,review,checks,issues,headRefName,headRepository,branchIssue,
-          goalEligible,goalSteps,goalForecastReason,goalForecast,goalForecastRange,goalChecklist,goalLinkMissing,prMergeForecast,prMergeForecastReason,prMergeForecastShadow,prMergeForecastGateShadow,prMergeSteps,prMergeCi,prMergeBasePull,baseStatus}=pr
-        reserve(pr,{number,head,base,draft,merged,review,checks,issues,headRefName,headRepository,branchIssue,
-          goalEligible,goalSteps,goalForecastReason,goalForecast,goalForecastRange,goalChecklist,goalLinkMissing,prMergeForecast,prMergeForecastReason,prMergeForecastShadow,prMergeForecastGateShadow,prMergeSteps,prMergeCi,prMergeBasePull,baseStatus},compactPulls)
+        reserve(pr,compactBranchPull(pr),compactPulls)
       }
       for (const issue of activity.issues) {
         if (issue.subIssues || issue.goalEta) reserve(issue,{number:issue.number,subIssues:issue.subIssues,goalEta:issue.goalEta},compactIssues)
@@ -417,7 +423,15 @@ export async function readOverview(profiles:Profile[],directory:Directory,read:R
     if (!github) continue
     const valid=group.filter(binding=>binding.row.repository===repo)
     for (const {row} of valid) row.repositoryActivityStatus=github.repositoryActivityStatus
-    if (valid.length && github.repositoryActivity) valid[0].row.repositoryActivity=github.repositoryActivity
+    if (valid.length && github.repositoryActivity) {
+      const activity=github.repositoryActivity
+      if (activity.verifiedLinkedPulls) {
+        const checkouts=new Set(valid.filter(({row})=>!row.registeredOrigin).map(({row})=>row.projectId))
+        activity.verifiedLinkedPulls=activity.verifiedLinkedPulls.filter(selection=>checkouts.has(selection.projectId))
+        if (!activity.verifiedLinkedPulls.length) delete activity.verifiedLinkedPulls
+      }
+      valid[0].row.repositoryActivity=activity
+    }
   }
   return overview
 }
