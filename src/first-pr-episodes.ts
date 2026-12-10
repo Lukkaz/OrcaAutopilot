@@ -6,7 +6,7 @@ export const journalLimit=192
 export const activeLimit=48
 
 export type FirstPrForecast={branch:string; eta:number; observedAt:number; samples:number; etaLow?:number; etaHigh?:number}
-export type FirstPrProjection=FirstPrForecast & {projectId:string}
+export type FirstPrProjection=FirstPrForecast & {projectId:string; startedAt?:number}
 export type RefGeneration={root:string; token:string; born:number; oid:string}
 export type FirstPrEpisode={
   repo:string; branch:string; ref:RefGeneration; started:number; localAt:number; after?:number

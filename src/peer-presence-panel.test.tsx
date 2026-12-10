@@ -64,7 +64,8 @@ test('both workstations see each other’s native branches and verified peer est
         assert.equal(view.find({type:'Progress',label:'#8 whole issue, 89% remaining, 1 of 9 sub-issues closed'})?.props.value,89)
         assert.equal(view.findAll({type:'Text',text:'Current turn ≈ 2 min left'}).length,1)
         assert.ok(view.findAll({type:'Text',text:'Next branch milestone: Open a pull request'}).length>=2)
-        assert.equal(view.findAll({type:'Progress'}).length,1)
+        assert.ok(view.find({type:'Progress',label:/^Current turn, \d+% of estimated time elapsed$/}))
+        assert.equal(view.findAll({type:'Progress'}).length,2)
         assert.equal(!!view.find(share),selected)
       }
       assert.deepEqual(actions,[])

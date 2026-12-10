@@ -138,7 +138,7 @@ test('inventory enrolls once, persists zero events, scores the prior issued poin
     const issuance=rows()[0].issued!
     assert.equal(issuance.samples,4)
     assert.equal(rows()[0].baselineEta,start+4.5*minute)
-    assert.deepEqual(tracker.forecasts(repo,repositoryId,viewerId,['p']),[{...issuance,projectId:'p'}])
+    assert.deepEqual(tracker.forecasts(repo,repositoryId,viewerId,['p']),[{...issuance,projectId:'p',startedAt:start}])
     assert.deepEqual(await tracker.forecasts(repo,repositoryId,viewerId,['other']),[])
     assert.deepEqual(await tracker.forecasts(repo,repositoryId,'other',['p']),[])
 
@@ -151,6 +151,7 @@ test('inventory enrolls once, persists zero events, scores the prior issued poin
     assert.equal(rows()[0].confirmed,now)
     assert.equal(rows()[0].issued?.eta,issuance.eta)
     assert.equal(rows()[0].latest?.samples,5)
+    assert.equal(tracker.forecasts(repo,repositoryId,viewerId,['p'])[0]?.startedAt,start)
     assert.equal(rows()[0].baselineEta,start+4.5*minute)
     working=false
     const negative=now
@@ -333,6 +334,7 @@ test('mounted worker exposes the learned first-PR point on the project and compa
       assert.equal(observed.firstPrForecasts?.[0]?.branch,'feature')
       assert.equal(observed.firstPrForecasts?.[0]?.samples,4)
       assert.equal(observed.firstPrForecasts?.[0]?.projectId,'p')
+      assert.ok((observed.firstPrForecasts?.[0]?.startedAt ?? 0)>=now)
       const all=await worker.request('dashboard.overview')
       assert.deepEqual(all.projects.find(p=>p.projectId==='p')?.repositoryActivity?.firstPrForecasts,observed.firstPrForecasts)
     } finally {release(); await worker.deactivate()}

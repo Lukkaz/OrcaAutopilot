@@ -30,7 +30,7 @@ export class FirstPrTracker {
   private localReady?:Promise<void>
   private attempts=new Map<string,number>()
   private finalMisses=new Map<string,number>()
-  private projected:{repo:string; repositoryId:string; viewerId:string; projects:Set<string>; forecast:FirstPrForecast}[]=[]
+  private projected:{repo:string; repositoryId:string; viewerId:string; projects:Set<string>; forecast:FirstPrForecast & {startedAt:number}}[]=[]
   private bases=new Map<string,string>()
   private projectOffset=0
   private workspaceOffset=0
@@ -186,7 +186,8 @@ export class FirstPrTracker {
       this.projected=rows.flatMap(row=>{
         const candidate=working.get(branchKey(row))
         return !row.end && now-row.started<horizon && row.latest && row.repositoryId && row.viewerId && candidate && sameGeneration(candidate.ref,row.ref) ?
-          [{repo:row.repo,repositoryId:row.repositoryId,viewerId:row.viewerId,projects:candidate.projects,forecast:row.latest}] : []
+          [{repo:row.repo,repositoryId:row.repositoryId,viewerId:row.viewerId,projects:candidate.projects,
+            forecast:{...row.latest,startedAt:row.started}}] : []
       })
     }
     publish()

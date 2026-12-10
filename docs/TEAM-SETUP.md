@@ -45,6 +45,8 @@ Register a local checkout of the same GitHub repository on both computers. On pr
 
 Before a PR opens, Autopilot can learn from locally observed working branches with a verifiable Git ref history. Its **First PR ETA** measures from the first observed work to opening a PR. It needs at least three comparable prior openings and accounts for branches still being followed. **Current turn** uses the median remaining duration from past turns by the same provider that lasted this long. With at least ten comparable turns, the card also shows their observed 20th–80th percentile range. When evidence is insufficient, the card shows the observed stage or next milestone.
 
+If the branch has no checklist or measured milestone percentage, a **Current turn** or **First PR** bar shows how much of that estimate has elapsed. The fill updates as time passes and can move back when a forecast gets longer. A stacked PR keeps its base dependency visible alongside the bar. If it has no usable timer or measurable progress, its bar shows a waiting state.
+
 One repository scan reads up to 30 open PRs, 40 recently updated open issues and 12 recently updated closed issues. It uses up to 60 recently merged PRs for timing, while the pipeline’s initial merged window contains up to 20. The dashboard carries compact branch evidence separately from its recent timeline so an older active PR can keep its progress.
 
 Merged-branch cleanup runs on each installed machine using its own Git checkout and GitHub account. It enrolls eligible repositories automatically. [Cleanup rules](BRANCH-CLEANUP.md)

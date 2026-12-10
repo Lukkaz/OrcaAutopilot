@@ -459,7 +459,7 @@ test('unchanged heartbeats tick first PR, scoped merge and native-turn clocks in
       branchIssue:12,issues:[12],merged:false,goalForecast:{eta:at+180_000,percentComplete:50,samples:6},
       prMergeForecast:{prOpenedAt:at-60_000,eta:at+75_000,samples:6,etaLow:at+40_000,etaHigh:at+210_000}}
     const activity={...ordinaryActivity,pulls:[],observedAt:at,partial:true,openPullTotal:50,
-      firstPrForecasts:[{projectId:'one',branch:'feature',eta:at+90_000,observedAt:at,samples:8}],
+      firstPrForecasts:[{projectId:'one',branch:'feature',startedAt:at-90_000,eta:at+90_000,observedAt:at,samples:8}],
       verifiedLinkedPulls:[{projectId:'one',workspaceId:'linked',branch:'delivery',pull:scopedPull}]}
     const session={projectId:'one',workspaceName:'Work',title:'Work',local:true,state:'working' as const,provider:'codex'}
     const explicit={linkedPR:7}
@@ -478,6 +478,8 @@ test('unchanged heartbeats tick first PR, scoped merge and native-turn clocks in
     assert.ok(view.find({text:'Current turn ≈ 2 min left'}))
     assert.ok(view.find({text:/^Observed turn range/}))
     assert.ok(view.find({text:'Range 1 min–4 min left'}))
+    assert.equal(view.find({type:'Progress',label:/current turn/i})?.props.value,94)
+    assert.equal(view.find({type:'Progress',label:/first PR/i})?.props.value,50)
     now=at+11_000
     await view.post('dashboard.inventoryChanged',directory)
     assert.ok(view.find({text:'Range under 1 min–3 min left'}))
@@ -492,8 +494,10 @@ test('unchanged heartbeats tick first PR, scoped merge and native-turn clocks in
     assert.ok(view.find({text:'Issue closure ETA 3 min left'}))
     assert.ok(view.find({text:'First PR ETA 1 min left'}))
     assert.ok(view.find({text:'Current turn ≈ 1 min left'}))
+    assert.equal(view.find({type:'Progress',label:/current turn/i})?.props.value,96)
     now=at+60_000
     await view.post('dashboard.inventoryChanged',directory)
+    assert.equal(view.find({type:'Progress',label:/current turn/i}),null)
     assert.ok(view.find({text:'Current turn · Waiting for agent to finish'}))
     assert.equal(view.find({text:/^Observed turn range/}),null)
     now=at+75_000
@@ -508,6 +512,36 @@ test('unchanged heartbeats tick first PR, scoped merge and native-turn clocks in
     assert.equal(view.find({text:'PR merge estimate expired'}),null)
     assert.equal(view.find({text:'First PR estimate expired'}),null)
   } finally {Date.now=clock;await view?.unmount()}
+})
+
+test('branch bars tick on an unchanged clock minute without another repository read',async()=>{
+  const clock=Date.now
+  const at=clock()
+  for (const target of ['First PR','Current turn']) {
+    let now=at,reads=0
+    Date.now=()=>now
+    let view:Awaited<ReturnType<typeof mount>>|undefined
+    try {
+      const activity=ordinary()
+      const session={projectId:'one',workspaceId:'work',workspaceName:'Work',title:'Work',local:true,
+        terminalId:'term',state:'working' as const,provider:'codex',branch:'scratch'}
+      const directory:ProjectInventory={...inventory,nativeSessions:[session]}
+      if (target==='First PR') activity.firstPrForecasts=[{projectId:'one',branch:'scratch',startedAt:at-90_000,
+        observedAt:at,eta:at+90_000,samples:8}]
+      else directory.nativeSessions![0].forecast={observedAt:at,finishAt:at+90_000,samples:8,percentRemaining:60}
+      view=await mount(panel,{host:mockHost({requests:{
+        'dashboard.get':()=>fresh,'dashboard.inventory':()=>directory,'dashboard.workspaceProject':()=>local.id,
+        'dashboard.repositoryActivity':()=>{reads++;return activity},'dashboard.overview':()=>({observedAt:at,partial:false,projects:[]})
+      }})})
+      const bar={type:'Progress' as const,label:new RegExp(target,'i')}
+      assert.equal(view.find(bar)?.props.value,target==='First PR' ? 50 : 40,target)
+      now+=10_000
+      await view.post('dashboard.inventoryChanged',directory)
+      assert.equal(view.find(bar)?.props.value,target==='First PR' ? 56 : 47,target)
+      assert.ok(view.find({text:new RegExp('^'+target+'.*2 min left$')}))
+      assert.equal(reads,1)
+    } finally {Date.now=clock;await view?.unmount()}
+  }
 })
 
 test('project picker follows native focus, preserves manual All within the project and leaves its running coordinator in place',async()=>{
