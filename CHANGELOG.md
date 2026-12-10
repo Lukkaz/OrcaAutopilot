@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.39
+
+- Branch cards show one ETA or status beside the branch progress bar. Hover over the track for CI, review, dependencies, forecast ranges, sample counts and other available estimates. Keyboard users can expand the same details.
+- Linked issue checklists and PR milestones now label their percentages with the measure that supplied the bar.
+
 ## 0.1.38
 
 - The Live task pipeline keeps its verified rows when an issue, pull request or default-branch commit changes during a read. The next refresh picks up the new work. Both the selected project and All still recheck the GitHub account, repository, access and local checkout before returning rows.

@@ -1,10 +1,21 @@
 import {Stack} from 'orca'
 import {assert,mount,test,type TreeSnapshot} from 'orca/testing'
+import {branchBars,branchDetails} from './branch-progress-test-helpers'
 import {compactTeamRoster,projectActiveBranches,resetBranchPage,type RosterStation} from './agent-roster'
 import type {DashboardTask,OverviewProject,Ownership,ProjectInventory} from './protocol'
 import type {NativeSession} from './protocol'
 
 const station: RosterStation={key:'local',title:'Studio-Mac',state:'Connected',tone:'success',detail:''}
+const evidenceStatus=/^(Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused)$/
+function visibleCaptions(view:Awaited<ReturnType<typeof mount>>, match:string|RegExp) {
+  const summaries=view.findAll({type:'Markdown'}).flatMap(node=>{
+    const summary=/^<details><summary title="[^"]*">([^<]+)<\/summary>/.exec(String(node.props.content))?.[1]
+    return summary && summary!=='&nbsp;' ? [summary] : []
+  })
+  const text=view.findAll({type:'Text',text:match}).map(node=>node.text)
+  return text.concat(summaries.filter(summary=>typeof match==='string' ? summary===match : match.test(summary)))
+}
+
 function project(projectId:string, tasks:DashboardTask[], claims:Ownership[], overrides:Partial<OverviewProject>={}):OverviewProject {
   return {projectId,repository:'studio/'+projectId,tasks,claims,localInstallation:'mine',stations:[],
     sources:{tasks:'current',claims:'current',stations:'current'},...overrides}
@@ -43,7 +54,7 @@ test('All shows separate ETA rows for native agents on one branch and hides sess
   assert.ok(v.find({text:'Atlas · Codex 1'}))
   assert.ok(v.find({text:'Atlas · Codex 2'}))
   assert.equal(v.find({text:'hidden-private-branch'}),null)
-  assert.equal(v.findAll({text:/^(Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused)$/}).length,2)
+  assert.equal(visibleCaptions(v,evidenceStatus).length,2)
   await v.unmount()
 })
 
@@ -53,7 +64,7 @@ test('a partial ledger still shows confirmed local branch activity without attac
   run.sources.claims='partial'
   const v=await compact([run],[session('atlas','w',{branch:'observed'})])
   assert.ok(v.find({text:'observed'}))
-  assert.ok(v.find({text:/^(Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused)$/}))
+  assert.ok(visibleCaptions(v,evidenceStatus).length)
   assert.equal(v.find({type:'Progress'}),null)
   await v.unmount()
 })
@@ -70,8 +81,8 @@ test('All shows the whole issue checklist when the review assignment reports com
   assert.ok(v.find({text:'user/author-8'}))
   assert.equal(v.findAll({type:'Progress'}).length,1)
   assert.equal(v.find({type:'Progress'})?.props.value,89)
-  assert.ok(v.find({text:'89%'}))
-  assert.equal(v.findAll({text:/^(Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused)$/}).length,2)
+  assert.ok(v.find({type:'Text',text:'89% left'}))
+  assert.equal(visibleCaptions(v,evidenceStatus).length,2)
   assert.equal(v.find({text:/story\/issue-8/}),null)
   await v.unmount()
 })
@@ -112,7 +123,7 @@ test('All labels owner-reported execution branches, requires current matching ro
   assert.equal(v.find({text:'Historical'}),null)
   assert.equal(v.find({text:'Studio-Mac'}),null)
   assert.ok(v.find({text:'story/1'}))
-  assert.equal(v.findAll({text:/^(Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused)$/}).length,3)
+  assert.equal(visibleCaptions(v,evidenceStatus).length,3)
   assert.equal(v.findAll({type:'Progress'}).length,1)
   assert.equal(v.find({text:'story/4'}),null)
   assert.equal(v.find({text:'Previous items',type:'Button'})?.props.disabled,true)
@@ -196,7 +207,7 @@ test('selected keeps unlinked waiting and blocked agents while All shows only th
     assert.ok(selected.find({text:'Codex · Build-PC'}))
     assert.ok(selected.find({text:'Waiting · ETA paused'}))
     assert.ok(selected.find({text:'Blocked · ETA paused'}))
-    assert.equal(selected.findAll({text:/^(Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused)$/}).length,1)
+    assert.equal(visibleCaptions(selected,evidenceStatus).length,1)
   } finally { await selected.unmount() }
   const all=await compact([p],[waiting,working],[peer],undefined,localStation)
   try {
@@ -217,7 +228,7 @@ test('a newer claim heartbeat does not duplicate or reactivate an agent with fre
     const selected=await selectedBranches([p],[],{stations:[peer]})
     try {
       assert.equal(selected.findAll({text:'Waiting · ETA paused'}).length,1)
-      assert.equal(selected.findAll({text:/^(Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused)$/}).length,0)
+      assert.equal(visibleCaptions(selected,evidenceStatus).length,0)
     } finally { await selected.unmount() }
   }
 })
@@ -295,7 +306,7 @@ test('selected project pairs a reviewer with the exact native worktree, shows ea
   assert.ok(v.find({text:'Codex · Studio-Mac'}))
   assert.equal(v.find({type:'Progress',label:/^#8 whole issue/})?.props.value,25)
   assert.equal(v.find({type:'Progress',label:/^#12 whole issue/})?.props.value,25)
-  assert.equal(v.findAll({text:/^(Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused)$/}).length,3)
+  assert.equal(visibleCaptions(v,evidenceStatus).length,3)
   assert.equal(v.find({text:/Tools provider|tools\/private|story\/issue-8/}),null)
   assert.deepEqual(v.errors,[])
   await v.unmount()
@@ -310,7 +321,7 @@ test('selected project keeps working branches visible without stale, malformed o
     claim(2,'peer',{branch:'peer/stale'}),claim(3,'peer',{branch:'peer/invalid'})])
   const v=await selectedBranches([atlas],[session('atlas','local',{branch:'local/reassigned'})])
   for (const branch of ['local/reassigned','peer/stale','peer/invalid']) assert.ok(v.find({type:'Text',text:branch}))
-  assert.equal(v.findAll({text:/^(Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused)$/}).length,3)
+  assert.equal(visibleCaptions(v,evidenceStatus).length,3)
   assert.equal(v.find({type:'Progress'}),null)
   assert.equal(v.find({text:/% remaining|Previous execution/}),null)
   await v.unmount()
@@ -451,7 +462,7 @@ test('All requires a named connected workstation for each branch while selected 
   const selected=await selectedBranches([project('atlas',tasks.slice(0,2),atlas.claims.slice(0,2),{repositoryActivity:activity([1,2])})],[local],{stations})
   for (const branch of ['topic/local','lease/only','stale/station']) assert.ok(selected.find({text:branch}))
   assert.equal(selected.findAll({type:'Progress'}).length,2)
-  assert.equal(selected.findAll({text:/^(Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused)$/}).length,3)
+  assert.equal(visibleCaptions(selected,evidenceStatus).length,3)
   assert.ok(selected.find({text:'Codex'}))
   assert.equal(selected.find({text:/Mira|Old-PC|Workstation|01234567/i}),null)
   await selected.unmount()
@@ -470,7 +481,7 @@ test('external branch reports are project and station scoped and never duplicate
   const selected=await selectedBranches([atlas,project('tools',[],[])],[local],{stations})
   assert.ok(selected.find({text:'Codex · Build-PC'}))
   assert.ok(selected.find({text:'Codex · Studio-Mac'}))
-  assert.equal(selected.findAll({text:/^(Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused)$/}).length,2)
+  assert.equal(visibleCaptions(selected,evidenceStatus).length,2)
   assert.equal(selected.find({type:'Progress'}),null)
   assert.equal(selected.find({text:/tools\/private|local\/duplicate|self\/report|expired|lease-only/}),null)
   await selected.unmount()
@@ -479,7 +490,7 @@ test('external branch reports are project and station scoped and never duplicate
   const all=await compact([managed],[],[{...peer,assigned:1,branchReports:[...peer.branchReports!,{...report,branch:'ordinary'}]}])
   assert.ok(all.find({text:'Build-PC'}))
   assert.ok(all.find({text:'ordinary'}))
-  assert.equal(all.findAll({text:/^(Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused)$/}).length,2)
+  assert.equal(visibleCaptions(all,evidenceStatus).length,2)
   assert.equal(all.findAll({type:'Progress'}).length,1)
   await all.unmount()
 })
@@ -508,7 +519,9 @@ test('independent sessions use only matching whole-issue evidence and pause the 
   const active=session('atlas','w',{branch:'index',linkedIssue:{repository:'studio/atlas',number:9},forecast})
   const view=await selectedBranches([p],[active])
   assert.equal(view.find({type:'Progress'})?.props.value,25)
-  assert.ok(view.find({text:'Current turn ≈ 2 min left'}))
+  assert.ok(view.find({type:'Text',text:'Next branch milestone: Open a pull request'}))
+  assert.equal(visibleCaptions(view,'Current turn ≈ 2 min left').length,0)
+  assert.ok(branchBars(view)[0].details.includes('Current turn ≈ 2 min left'))
   await view.unmount()
   const waiting=await selectedBranches([p],[{...active,state:'waiting'}])
   assert.equal(waiting.find({type:'Progress'})?.props.value,25)
@@ -535,8 +548,9 @@ test('expired native forecasts and newer-than-history running turns never acquir
     {projectId:'atlas',at:now-13*60_000,branch:'old',provider:'codex'}]}
   const view=await selectedBranches([project('atlas',[],[])],[session('atlas','w',{branch:'long',forecastUnavailable:'insufficient-tail',
     forecast:{observedAt:now-120_000,finishAt:now-60_000,samples:3,percentRemaining:10}})],{stations:[peer]})
-  assert.ok(view.find({text:/^(Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused)$/}))
-  assert.ok(view.find({text:'Few comparable turns lasted this long'}))
+  assert.ok(visibleCaptions(view,evidenceStatus).length)
+  assert.equal(view.find({type:'Text',text:'Few comparable turns lasted this long'}),null)
+  assert.ok(branchDetails(view).some(details=>details.includes('Few comparable turns lasted this long')))
   assert.equal(view.find({text:/Current turn ≈/}),null)
   assert.equal(view.find({text:'old'}),null)
   assert.equal(view.find({type:'Progress'}),null)
@@ -556,14 +570,22 @@ test('the current-turn fallback is session-specific and yields to a fresh first 
   for (const view of [await compact([p],[native],stations),await selectedBranches([p],[native],{stations})]) {
     try {
       assert.ok(view.find({text:'First PR ETA 15 min left'}))
-      assert.ok(view.find({text:'Range 6 min–55 min left'}))
-      assert.ok(view.find({text:'Based on 7 observed branches'}))
+      const first=branchBars(view).find(bar=>bar.label==='First PR, 75% of estimated time elapsed')
+      assert.equal(first?.value,75)
+      for (const text of ['Range 6 min–55 min left','Based on 7 observed branches']) {
+        assert.equal(view.find({type:'Text',text}),null)
+        assert.ok(first?.details.includes(text),text)
+      }
       assert.equal(view.findAll({text:'Current turn ≈ 2 min left'}).length,1)
-      assert.equal(view.findAll({text:'Current turn · Waiting for agent to finish'}).length,1)
-      assert.equal(view.findAll({text:'Next branch milestone: Open a pull request'}).length,2)
+      assert.equal(visibleCaptions(view,'Next branch milestone: Open a pull request').length,1)
+      assert.ok(view.find({type:'Text',text:'peer-untimed'}))
+      assert.equal(view.find({type:'Text',text:'Current turn · Waiting for agent to finish'}),null)
+      assert.ok(branchDetails(view).some(details=>details.includes('Current turn · Waiting for agent to finish')))
+      const turn=branchBars(view).find(bar=>/^Current turn, \d+% of estimated time elapsed$/.test(bar.label))
+      assert.ok(turn &&
+        turn.details.includes('Next branch milestone: Open a pull request') &&
+        turn.details.includes('Based on 5 comparable turns'))
       assert.equal(view.findAll({type:'Progress'}).length,2)
-      assert.equal(view.find({type:'Progress',label:'First PR, 75% of estimated time elapsed'})?.props.value,75)
-      assert.ok(view.find({type:'Progress',label:/^Current turn, \d+% of estimated time elapsed$/}))
     } finally {await view.unmount()}
   }
   const paused=await selectedBranches([p],[native],{paused:'atlas',stations:[station]})
@@ -600,22 +622,32 @@ test('Apex stacked branches have one correctly scoped bar per row in Project and
   for (const selected of [false,true]) {
     const view=selected ? await selectedBranches([p],runs,{localStation}) : await compact([p],runs,[station],undefined,localStation)
     try {
-      assert.equal(view.findAll({text:'Observed CI unknown'}).length,3)
-      assert.equal(view.findAll({text:'PR merge depends on base branch m0-setup'}).length,3)
+      assert.equal(view.findAll({type:'Text',text:'Observed CI unknown'}).length,0)
+      assert.equal(view.findAll({type:'Text',text:'Waiting on base'}).length,1)
+      assert.equal(view.find({type:'Text',text:/base branch m0-setup/}),null)
       assert.equal(view.findAll({text:selected ? 'Claude Code · Apex' : 'Atlas · Claude Code'}).length,3)
       assert.ok(view.find({text:'Current turn ≈ 22 min left'}))
       assert.ok(view.find({text:'Current turn ≈ 43 min left'}))
-      assert.ok(view.find({text:'Current turn · 40%'}))
-      assert.ok(view.find({text:'Current turn · 25%'}))
-      assert.ok(view.find({text:'Based on 39 comparable turns'}))
-      assert.ok(view.find({text:'Based on 29 comparable turns'}))
+      assert.ok(view.find({type:'Text',text:'40%'}))
+      assert.ok(view.find({type:'Text',text:'25%'}))
+      assert.equal(view.find({type:'Text',text:/^Based on .* comparable turns$|^Observed turn range/}),null)
       const headings=view.findAll({type:'Text',text:/^Lukkaz\//}).map(n=>n.text)
-      const bars=view.findAll({type:'Progress'})
-      assert.deepEqual(headings.map((name,i)=>[name,bars[i]?.label,bars[i]?.props.value]),[
+      const bars=branchBars(view)
+      assert.deepEqual(headings.map((name,i)=>[name,bars[i]?.label,bars[i]?.value]),[
         [crew,'Waiting for base branch m0-setup',undefined],
         [mo,'Current turn, 40% of estimated time elapsed',40],
         [sight,'Current turn, 25% of estimated time elapsed',25]])
       assert.equal(bars.length,3)
+      for (const [index,bar] of bars.entries()) {
+        assert.ok(bar.details.includes('Observed CI unknown'))
+        assert.ok(bar.details.includes('PR merge depends on base branch m0-setup'))
+        const turnDetails=bar.details.filter(text=>/^Based on .* comparable turns$|^Observed turn range/.test(text))
+        assert.deepEqual(turnDetails,[
+          [],
+          ['Observed turn range 1 min–1 hr 2 minutes left','Based on 39 comparable turns'],
+          ['Observed turn range 9 min–1 hr 6 minutes left','Based on 29 comparable turns']
+        ][index])
+      }
       assert.deepEqual(view.errors,[])
     } finally {await view.unmount()}
   }
@@ -637,8 +669,8 @@ test('a verified PR selection resolves same-head pulls only for the matching wor
     try {
       assert.equal(view.findAll({text:'PR merge ETA 10 min left'}).length,1)
       assert.equal(view.find({text:'PR merge ETA 5 min left'}),null)
-      assert.ok(view.find({text:'Verify the workspace pull request link'}))
-      assert.ok(view.find({text:'Select the pull request for this workspace'}))
+      assert.ok(visibleCaptions(view,'Verify the workspace pull request link').length)
+      assert.ok(visibleCaptions(view,'Select the pull request for this workspace').length)
     } finally {await view.unmount()}
   }
 })
@@ -664,15 +696,23 @@ test('missing heads, incomplete inventory, and dated PR forecasts receive differ
     [{...activity([]),pulls:[{...base,prMergeForecast:{prOpenedAt:now-60*minute,eta:now+8*24*60*minute,samples:5}}]},'PR merge estimate beyond 7 days'],
   ] satisfies [NonNullable<OverviewProject['repositoryActivity']>,string][]
   for (const [repositoryActivity,text] of cases) {
-    const view=await selectedBranches([project('atlas',[],[],{repositoryActivity})],[run])
-    try {
-      assert.ok(view.find({text}),text)
-      const bar=view.find({type:'Progress'})
-      if (text.startsWith('PR merge depends on ')) {
-        assert.ok(bar,text)
-        assert.equal(bar.props.value,undefined)
-      } else assert.equal(bar,null)
-    } finally {await view.unmount()}
+    const p=project('atlas',[],[],{repositoryActivity})
+    for (const view of [await compact([p],[run]),await selectedBranches([p],[run])]) {
+      try {
+        assert.ok(view.find({type:'Text',text:'feature'}))
+        const bar=view.find({type:'Progress'})
+        if (text.startsWith('PR merge depends on ')) {
+          assert.ok(view.find({type:'Text',text:'Waiting on base'}),text)
+          assert.equal(view.find({type:'Text',text}),null)
+          assert.ok(branchBars(view).some(bar=>bar.details.includes(text)),text)
+          assert.ok(bar,text)
+          assert.equal(bar.props.value,undefined)
+        } else {
+          assert.equal(visibleCaptions(view,text).length,1,text)
+          assert.equal(bar,null)
+        }
+      } finally {await view.unmount()}
+    }
   }
 })
 
@@ -769,8 +809,10 @@ test('both branch views render earned CI and review progress independently of th
   for (const view of [await compact([p],[run]),await selectedBranches([p],[run])]) {
     try {
       assert.equal(view.find({type:'Progress',label:/PR milestones/})?.props.value,50)
-      assert.ok(view.find({text:'50% complete'}))
-      assert.ok(view.find({text:/Required CI passed.*Required review pending/}))
+      assert.ok(view.find({type:'Text',text:'50%'}))
+      const gates=/Required CI passed.*Required review pending/
+      assert.equal(view.find({type:'Text',text:gates}),null)
+      assert.ok(branchBars(view).find(bar=>bar.value===50)?.details.some(text=>gates.test(text)))
     } finally {await view.unmount()}
   }
   const linked={...pr,goalSteps:undefined,prMergeSteps:pr.goalSteps}
@@ -778,6 +820,22 @@ test('both branch views render earned CI and review progress independently of th
   try {
     assert.equal(view.find({type:'Progress',label:/PR #50 milestones/})?.props.value,50)
   } finally {await view.unmount()}
+  for (const completed of [1,4]) {
+    const measured={...pr,goalSteps:{...pr.goalSteps,remaining:25}}
+    const repositoryActivity={...activity([9],completed,4),branchEvidence:{issues:[],pulls:[measured]}}
+    const projectWithChecklist=project('atlas',[],[],{repositoryActivity})
+    for (const v of [await compact([projectWithChecklist],[run]),await selectedBranches([projectWithChecklist],[run])]) {
+      try {
+        const [bar]=branchBars(v)
+        const label=completed===1 ? /^#9 whole issue, 75% remaining, 1 of 4 sub-issues closed$/ : /^#9 PR milestones, 75% complete/
+        assert.match(bar.label,label)
+        assert.equal(bar.value,75)
+        assert.ok(v.find({type:'Text',text:completed===1 ? '75% left' : '75%'}))
+        assert.ok(bar.details.some(text=>/Required CI passed.*Required review pending/.test(text)))
+        assert.equal(v.find({type:'Text',text:'Complete'}),null)
+      } finally {await v.unmount()}
+    }
+  }
 })
 
 test('both rosters show one whole-issue median until it expires or the agent waits',async()=>{
@@ -792,20 +850,31 @@ test('both rosters show one whole-issue median until it expires or the agent wai
       assert.equal(v.find({type:'Progress',label:/6 completed issues/})?.props.value,40)
       const detail=v.find({text:'Branch progress'}) ? '#9 · Codex · '+station.title : 'Atlas · Codex · #9'
       const eta='Issue closure ETA 40 min left'
-      const labels=['40%',detail,eta]
+      const labels=['40% left',detail,eta]
       const order=v.findAll({}).filter(node=>node.type==='Progress' || node.type==='Text' && labels.includes(node.text))
-      assert.deepEqual(order.map(node=>node.type==='Progress' ? 'bar' : node.text),['40%','bar',detail,eta])
-      assert.ok(v.find({text:'Approved'}))
-      assert.ok(v.find({text:/^Range /}))
-      assert.ok(v.find({text:'If this commit merges'}))
+      assert.deepEqual(order.map(node=>node.type==='Progress' ? 'bar' : node.text),['40% left','bar',detail,eta])
+      const details=branchBars(v).find(bar=>bar.value===40)?.details ?? []
+      for (const text of ['Approved','Range 15 min–1 hr left','If this commit merges','Based on 6 comparable completions']) {
+        assert.equal(v.find({type:'Text',text}),null)
+        assert.ok(details.includes(text),text)
+      }
     } finally {await v.unmount()}
   }
-  const stale=await selectedBranches([{...p,repositoryActivity:{...p.repositoryActivity!,observedAt:now-13*minute}}],[run])
-  try {assert.equal(stale.find({type:'Progress'}),null)} finally {await stale.unmount()}
+  const staleProject={...p,repositoryActivity:{...p.repositoryActivity!,observedAt:now-13*minute}}
+  for (const stale of [await compact([staleProject],[run]),await selectedBranches([staleProject],[run])]) {
+    try {
+      assert.ok(stale.find({type:'Text',text:'delivery'}))
+      assert.equal(visibleCaptions(stale,'Repository observation is stale').length,1)
+      assert.equal(stale.find({type:'Progress'}),null)
+      assert.equal(stale.find({type:'Text',text:/40%|Issue closure ETA/}),null)
+      assert.ok(!branchDetails(stale).flat().some(text=>/Issue closure ETA|comparable completions/.test(text)))
+    } finally {await stale.unmount()}
+  }
   const waiting=await selectedBranches([p],[{...run,state:'waiting'}])
   try {
     assert.equal(waiting.find({type:'Progress'}),null)
     assert.ok(waiting.find({text:'Waiting · ETA paused'}))
+    assert.ok(!branchDetails(waiting).flat().some(text=>/Issue closure ETA|comparable completions/.test(text)))
   } finally {await waiting.unmount()}
   const expired={...pr,goalForecastRange:{...pr.goalForecastRange,eta:now-minute}}
   const old=await compact([{...p,repositoryActivity:{...activity([]),pulls:[],branchEvidence:{pulls:[expired],issues:[]}}}],[run])
@@ -828,7 +897,7 @@ test('both rosters put working branches with a bar first across stations and pag
     try {
       const names=v.findAll({type:'Text'}).map(node=>node.text).filter(name=>['a','b','c','d','y','z','00-paused'].includes(name))
       assert.deepEqual(names.slice(0,2),['y','z'])
-      assert.equal(v.findAll({text:'25%'}).length>=2,true)
+      assert.ok(v.findAll({type:'Text',text:'25% left'}).length>=2)
       await v.press({text:'Next items'})
       assert.equal(v.find({text:'y'}),null)
       assert.equal(v.find({text:'z'}),null)
@@ -848,16 +917,36 @@ test('an exact PR without a closing issue has its own merge clock and never supp
   for (const v of [await compact([p],[run]),await selectedBranches([p],[run])]) {
     try {
       assert.ok(v.find({text:'PR merge ETA 20 min left'}))
-      assert.ok(v.find({text:'25%'}))
+      assert.ok(v.find({type:'Text',text:'25% left'}))
       assert.equal(v.find({type:'Progress',label:/PR #51 time to merge/})?.props.value,25)
     } finally {await v.unmount()}
   }
   const linked=await selectedBranches([p],[{...run,linkedIssue:{repository:p.repository,number:9}}])
   try {
-    assert.ok(linked.find({text:'75%'}))
-    assert.ok(linked.find({text:'PR merge ETA 20 min left'}))
-    assert.equal(linked.find({type:'Progress',label:/PR #51 time to merge/}),null)
+    assert.ok(linked.find({type:'Text',text:'75% left'}))
+    assert.ok(linked.find({type:'Text',text:'Verify the pull request closes this issue'}))
+    assert.equal(linked.find({type:'Text',text:'PR merge ETA 20 min left'}),null)
+    const [bar]=branchBars(linked)
+    assert.match(bar.label,/^#9 whole issue, 75% remaining, 1 of 4 sub-issues closed$/)
+    assert.ok(bar.details.includes('PR merge ETA 20 min left'))
+    assert.ok(bar.details.includes('If the PR merges'))
   } finally {await linked.unmount()}
+  p.repositoryActivity!.pulls[0]={...pr,branchIssue:9,issues:[9],goalEligible:true,goalLinkMissing:undefined,
+    goalForecast:{eta:now+35*minute,percentComplete:65,etaLow:now+25*minute,etaHigh:now+45*minute,samples:8}}
+  for (const view of [await compact([p],[run]),await selectedBranches([p],[run])]) {
+    try {
+      assert.ok(view.find({type:'Text',text:'release/fix'}))
+      assert.ok(view.find({type:'Text',text:'75% left'}))
+      assert.ok(view.find({type:'Text',text:'Issue closure ETA 35 min left'}))
+      assert.equal(view.find({type:'Text',text:'PR merge ETA 20 min left'}),null)
+      const [bar]=branchBars(view)
+      assert.match(bar.label,/^#9 whole issue/)
+      assert.equal(bar.value,75)
+      assert.ok(bar.details.includes('PR merge ETA 20 min left'))
+      assert.ok(bar.details.includes('Range 25 min–45 min left'))
+      assert.ok(bar.details.includes('Based on 8 comparable completions'))
+    } finally {await view.unmount()}
+  }
 })
 
 test('PR branches precede issue-only work and agents without an assignment or PR',async()=>{
@@ -872,7 +961,7 @@ test('PR branches precede issue-only work and agents without an assignment or PR
   for (const v of [await compact([p],runs),await selectedBranches([p],runs)]) {
     try {
       assert.deepEqual(v.findAll({type:'Text',text:/^(a-issue|scratch|z-release)$/}).map(n=>n.text),['z-release','a-issue','scratch'])
-      assert.equal(v.findAll({text:/^(Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused)$/}).length,2)
+      assert.equal(visibleCaptions(v,evidenceStatus).length,2)
       assert.ok(v.find({text:'PR merge ETA 2 hr 8 minutes left'}))
       assert.ok(v.find({type:'Text',text:/#9/}))
       assert.ok(v.find({type:'Progress',label:/#9 whole issue/}))
@@ -899,7 +988,9 @@ test('both views use draft PRs to identify branch issues and show pending CI sep
         assert.ok(view.find({text:selected ? issue+' · Codex · '+station.title : 'Atlas · Codex · '+issue}))
       }
       assert.equal(view.find({type:'Text',text:/PR #|Draft|CI running/}),null)
-      assert.equal(view.findAll({text:'Waiting for CI'}).length,3)
+      assert.equal(visibleCaptions(view,'Waiting for issue closure evidence').length,3)
+      assert.equal(view.find({type:'Text',text:'Waiting for CI'}),null)
+      assert.equal(branchDetails(view).filter(details=>details.includes('Waiting for CI')).length,3)
       assert.equal(view.find({type:'Progress'}),null)
     } finally { await view.unmount() }
   }
@@ -915,14 +1006,14 @@ test('both views use draft PRs to identify branch issues and show pending CI sep
   data.pulls[0].goalForecast={percentComplete:11,eta:now+18*60_000,etaLow:now+4*60_000,etaHigh:now+190*60_000,samples:6}
   const modeled=await selectedBranches([projectRow],runs,{stations})
   try {
-    assert.ok(modeled.find({text:'89%'}))
+    assert.ok(modeled.find({type:'Text',text:'89% left'}))
     assert.ok(modeled.find({text:'Issue closure ETA 18 min left'}))
     assert.equal(modeled.find({type:'Progress',label:/estimated calendar time from issue creation to closure, based on 6 completed issues$/})?.props.value,89)
   } finally { await modeled.unmount() }
   data.pulls[0].goalForecast.percentComplete=0
   const starting=await compact([projectRow],runs,stations)
   try {
-    assert.ok(starting.find({text:'100%'}))
+    assert.ok(starting.find({type:'Text',text:'100% left'}))
     assert.ok(starting.find({text:'Issue closure ETA 18 min left'}))
   } finally { await starting.unmount() }
   data.pulls[0].goalForecast=undefined
@@ -931,7 +1022,7 @@ test('both views use draft PRs to identify branch issues and show pending CI sep
   data.issues[0].goalEta=now+14*60_000
   const measured=await compact([projectRow],runs,stations)
   try {
-    assert.ok(measured.find({text:'33%'}))
+    assert.ok(measured.find({type:'Text',text:'33% left'}))
     assert.ok(measured.find({text:'Issue closure ETA 14 min left'}))
   } finally { await measured.unmount() }
 })

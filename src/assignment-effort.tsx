@@ -1,4 +1,5 @@
-import { Box, Progress, Row, Stack, Text } from 'orca'
+import { Box, Row, Stack, Text } from 'orca'
+import { branchHover } from './branch-hover'
 import { estimatedTimeRemaining, etaStatus, freshForecast, relativeEta, roughDuration, turnPercentRemaining } from './forecast-display'
 import type {NativeSession, TurnForecast} from './protocol'
 import type {GoalForecastRange} from './pull-goal'
@@ -47,125 +48,159 @@ function displayedTurn({goal,state,turn}:BranchEvidence,now:number) {
   if (!targets.some(eta=>etaStatus(eta,now)==='current')) return freshForecast(turn,now)
 }
 
-type BranchProgress = {remaining?:number; timeTarget?:'First PR'|'Current turn'|'PR merge'}
+type BranchProgress = {remaining:number; basis:'complete'|'checklist'|'milestones'|'issue'|'merge'|'First PR'|'Current turn'}
 
-export function branchProgress(evidence:BranchEvidence={},now:number):BranchProgress {
+export function branchProgress(evidence:BranchEvidence={},now:number):BranchProgress|undefined {
   const {goal,state}=evidence
-  if (goal?.completedGoal) return {remaining:0}
+  if (goal?.completedGoal) return {remaining:0,basis:'complete'}
   const counts=goal?.checklist
   // Closing every child leaves parent acceptance outstanding until GitHub confirms completion.
   if (counts && !goal?.closed && counts.completed<counts.total) {
     const share=100*(counts.total-counts.completed)/counts.total
-    return {remaining:counts.completed===0 ? 100 : Math.max(1,Math.min(99,Math.round(share)))}
+    return {remaining:counts.completed===0 ? 100 : Math.max(1,Math.min(99,Math.round(share))),basis:'checklist'}
   }
-  if (goal?.steps?.remaining!==undefined && state!=='last-known') return {remaining:goal.steps.remaining}
-  if (state || goal?.closed || goal?.turnTimingPaused) return {}
-  if (goal?.forecastRemaining!==undefined) return {remaining:goal.forecastRemaining}
+  if (goal?.steps?.remaining!==undefined && !goal.closed && state!=='last-known') return {remaining:goal.steps.remaining,basis:'milestones'}
+  if (state || goal?.closed || goal?.turnTimingPaused) return
+  if (goal?.forecastRemaining!==undefined) return {remaining:goal.forecastRemaining,basis:'issue'}
   const issue=goal?.window
   if (issue) {
     const remaining=estimatedTimeRemaining(issue.issueStartedAt,issue.eta,issue.samples,now)
-    if (remaining!==undefined) return {remaining}
+    if (remaining!==undefined) return {remaining,basis:'issue'}
   }
   const merge=goal?.mergeWindow
   if (merge) {
     const remaining=estimatedTimeRemaining(merge.prOpenedAt,merge.eta,merge.samples,now)
-    if (remaining!==undefined) return goal.issue ? {remaining,timeTarget:'PR merge'} : {remaining}
+    if (remaining!==undefined) return {remaining,basis:'merge'}
   }
   const first=goal?.firstPr
   if (first) {
     const remaining=estimatedTimeRemaining(first.startedAt,first.eta,first.samples,now)
-    if (remaining!==undefined) return {remaining,timeTarget:'First PR'}
+    if (remaining!==undefined) return {remaining,basis:'First PR'}
   }
   const turn=displayedTurn(evidence,now)
-  return turn ? {remaining:turnPercentRemaining(turn,now),timeTarget:'Current turn'} : {}
-}
-
-function timingText(message:string) {
-  return <Text size="xs" muted>{message}</Text>
+  if (turn) return {remaining:turnPercentRemaining(turn,now),basis:'Current turn'}
 }
 
 function rangeText(label:string, interval:EtaInterval|undefined, now:number) {
   const {etaLow,etaHigh}=interval ?? {}
   if (etaLow && etaHigh && Number.isSafeInteger(etaLow) && Number.isSafeInteger(etaHigh) && etaHigh>now && etaHigh>=etaLow)
-    return timingText(label+' '+roughDuration(Math.max(0,etaLow-now))+'–'+roughDuration(etaHigh-now)+' left')
+    return label+' '+roughDuration(Math.max(0,etaLow-now))+'–'+roughDuration(etaHigh-now)+' left'
+}
+
+function describeBar(progress:BranchProgress,goal?:BranchGoal) {
+  const {remaining,basis}=progress
+  const completed=100-remaining
+  switch (basis) {
+    case 'complete':
+      return {value:100,percentage:'100%',label:'#'+goal?.issue+' issue complete'}
+    case 'milestones': {
+      const merge=goal?.pull && (!goal.issue || goal.mergeSteps)
+      const target=merge ? 'PR #'+goal.pull : '#'+goal?.issue+' PR'
+      const method=goal?.steps?.basis==='history' ? 'weighted by prior '+(merge ? 'PR merge' : 'issue closure')+' times' :
+        'based on completed required steps'
+      return {value:completed,percentage:completed+'%',label:target+' milestones, '+completed+'% complete, '+method}
+    }
+    case 'Current turn':
+    case 'First PR':
+      return {value:completed,percentage:completed+'%',label:basis+', '+completed+'% of estimated time elapsed'}
+    case 'merge':
+      return {value:remaining,percentage:remaining+'% left',label:'PR #'+goal?.pull+' time to merge, estimated '+remaining+'% remaining'}
+    default: {
+      const counts=goal?.checklist
+      const samples=goal?.samples ?? goal?.window?.samples
+      let label='#'+goal?.issue+' whole issue, '+remaining+'% remaining'
+      if (basis==='checklist' && counts) label+=', '+counts.completed+' of '+counts.total+' sub-issues closed'
+      else if (samples) label+=', estimated calendar time from issue creation to closure, based on '+samples+' completed issues'
+      return {value:remaining,percentage:remaining+'% left',label}
+    }
+  }
 }
 
 export function compactEffort(heading:string|undefined, detail:string, wrapDetail:boolean, evidence:BranchEvidence|undefined, now:number) {
   const {goal,state,turnUnavailable}=evidence ?? {}
-  const {remaining,timeTarget}=branchProgress(evidence,now)
-  const counts=goal?.checklist
-  const prMerge=!!goal?.pull && (!goal.issue || goal.mergeSteps)
+  const progress=branchProgress(evidence,now)
+  const bar=progress && describeBar(progress,goal)
   const paused={blocked:'Blocked',waiting:'Waiting',paused:'Paused','last-known':'Last reported'}
-  const prior=goal?.prior
-  const issueEta=goal?.eta ?? goal?.window?.eta
+  const timingPaused=state || goal?.closed || goal?.turnTimingPaused
+  const status=goal?.completedGoal ? 'Complete' : goal?.closed ? 'Closed' : state ? paused[state]+' · ETA paused' :
+    goal?.issueTimingPaused ? 'Issue estimate paused' : undefined
+  const steps=goal?.steps
+  const stepText={passed:'passed',waiting:'pending',rework:'needs rework',unknown:'unknown'}
+  const gates=steps && [steps.ci && ((steps.requiredCI ? 'Required CI ' : 'Observed CI ')+stepText[steps.ci]+(steps.requiredCI && steps.totalChecks ? ' ('+steps.passedChecks+'/'+steps.totalChecks+')' : '')),
+    steps.review && ((steps.requiredReview ? 'Required review ' : 'Observed review ')+stepText[steps.review])].filter(Boolean).join(' · ')
   const estimates=[
-    {target:'Issue closure',eta:issueEta,interval:goal?.interval,samples:goal?.samples ?? goal?.window?.samples,
+    {target:'Issue closure',eta:goal?.eta ?? goal?.window?.eta,interval:goal?.interval,samples:goal?.samples ?? goal?.window?.samples,
       hint:goal?.window?.cohort==='green-head' ? 'If this commit merges' : undefined},
     {target:'PR merge',eta:goal?.mergeWindow?.eta,interval:goal?.mergeWindow,
       samples:goal?.mergeWindow?.samples,hint:'If the PR merges'},
     {target:'First PR',eta:goal?.firstPr?.eta,interval:goal?.firstPr,samples:goal?.firstPr?.samples},
   ]
-  const timingPaused=state || goal?.closed || goal?.turnTimingPaused
-  const current=timingPaused ? [] : estimates.flatMap(estimate=>
-    estimate.eta!==undefined && etaStatus(estimate.eta,now)==='current' ? [{...estimate,eta:estimate.eta}] : [])
-  const approximate=evidence && displayedTurn(evidence,now)
-  const priorLabel=goal?.hasPull ? 'Earlier issue closure estimate' : prior?.revised ? 'Updated issue closure estimate' :
-    prior?.basis==='initial' ? 'Issue closure planning default' : 'Issue closure estimate'
-  const hasIssueEta=current.some(({target})=>target==='Issue closure')
-  const showPrior=!timingPaused && !goal?.issueTimingPaused && prior &&
-    etaStatus(prior.eta,now)!=='missing' && !hasIssueEta
-  const older=timingPaused ? [] : estimates.filter(({eta})=>['expired','beyond'].includes(etaStatus(eta,now)))
-  const timingLabel=goal?.completedGoal ? 'Complete' : goal?.closed ? 'Closed' : state ? paused[state]+' · ETA paused' :
-    goal?.issueTimingPaused ? 'Issue estimate paused' : undefined
-  const showNext=!timingPaused && !goal?.issueTimingPaused && !current.length && !older.length && !showPrior
-  const samples=goal?.samples ?? goal?.window?.samples
-  let label='#'+goal?.issue+' whole issue, '+remaining+'% remaining'
-  if (prMerge) label='PR #'+goal?.pull+' time to merge, estimated '+remaining+'% remaining'
-  else if (counts && !goal?.completedGoal) label+=', '+counts.completed+' of '+counts.total+' sub-issues closed'
-  else if (goal?.steps?.remaining!==undefined) label+=', PR milestones through issue closure'
-  else if (samples) label+=', estimated calendar time from issue creation to closure, based on '+samples+' completed issues'
-  const steps=goal?.steps
-  const stepText={passed:'passed',waiting:'pending',rework:'needs rework',unknown:'unknown'}
-  const gates=steps && [steps.ci && ((steps.requiredCI ? 'Required CI ' : 'Observed CI ')+stepText[steps.ci]+(steps.requiredCI && steps.totalChecks ? ' ('+steps.passedChecks+'/'+steps.totalChecks+')' : '')),
-    steps.review && ((steps.requiredReview ? 'Required review ' : 'Observed review ')+stepText[steps.review])].filter(Boolean).join(' · ')
-  const milestoneBar=steps?.remaining!==undefined && !counts && !goal?.closed && state!=='last-known'
-  const completionBar=milestoneBar || !!goal?.completedGoal
-  const value=(completionBar || timeTarget) && remaining!==undefined ? 100-remaining : remaining
-  if (milestoneBar) label=(prMerge ? 'PR #'+goal?.pull : '#'+goal?.issue+' PR')+' milestones, '+value+'% complete, '+(
-    steps.basis==='history' ? 'weighted by prior '+(prMerge ? 'PR merge' : 'issue closure')+' times' : 'based on completed required steps')
-  if (goal?.completedGoal) label='#'+goal.issue+' issue complete'
-  if (timeTarget) label=timeTarget+', '+value+'% of estimated time elapsed'
-  const percentage=timeTarget ? timeTarget+' · '+value+'%' : value+(completionBar ? '% complete' : '%')
+  const lines:(string|undefined)[]=[status,gates || undefined,!state ? goal?.stage : undefined]
+  if (goal?.checklist && progress?.basis!=='checklist')
+    lines.push(goal.checklist.completed+' of '+goal.checklist.total+' sub-issues closed')
+  const current=new Map<string,string>()
+  let expired:string|undefined
+  let priorText:string|undefined
+  let next:string|undefined
+  let mergeHint:string|undefined
+  let issueHint:string|undefined
+  if (!timingPaused) {
+    for (const {target,eta,interval,samples,hint} of estimates) {
+      const freshness=etaStatus(eta,now)
+      if (eta!==undefined && freshness==='current') {
+        const caption=target+' ETA '+relativeEta(eta,now)
+        current.set(target,caption)
+        lines.push(caption,rangeText('Range',interval,now),
+          samples ? 'Based on '+samples+(target==='First PR' ? ' observed branches' : ' comparable completions') : undefined,hint)
+      } else if (freshness==='expired' || freshness==='beyond') {
+        const caption=target+(freshness==='expired' ? ' estimate expired' : ' estimate beyond 7 days')
+        expired ??= caption
+        lines.push(caption)
+      }
+    }
+    const prior=goal?.prior
+    if (!goal?.issueTimingPaused && prior && etaStatus(prior.eta,now)!=='missing' && !current.has('Issue closure')) {
+      const label=goal?.hasPull ? 'Earlier issue closure estimate' : prior.revised ? 'Updated issue closure estimate' :
+        prior.basis==='initial' ? 'Issue closure planning default' : 'Issue closure estimate'
+      priorText=label+' · '+(etaStatus(prior.eta,now)==='beyond' ? 'beyond 7 days' :
+        prior.eta<=now ? 'expired' : roughDuration(prior.eta-now)+' left')
+      lines.push(priorText)
+    }
+    const turn=evidence && displayedTurn(evidence,now)
+    if (turn) {
+      const caption='Current turn ≈ '+relativeEta(turn.finishAt,now)
+      current.set('Current turn',caption)
+      lines.push(caption,rangeText('Observed turn range',evidence?.turnRange,now),'Based on '+turn.samples+' comparable turns')
+    }
+    mergeHint=goal?.mergeHint
+    if (!goal?.issueTimingPaused && !current.has('Issue closure')) issueHint=goal?.timingHint
+    lines.push(mergeHint,issueHint)
+    if (!goal?.issueTimingPaused && !current.size && !priorText && !expired) {
+      if (!goal?.issue && !goal?.pull) next='Current turn · Waiting for agent to finish'
+      else if (goal.issue && !issueHint && !mergeHint) next='Waiting for issue closure evidence'
+      lines.push(next,turnUnavailable==='insufficient-tail' ? 'Few comparable turns lasted this long' :
+        turnUnavailable ? 'Limited current-turn history' : undefined)
+    }
+  }
+  const target=progress?.basis==='merge' || progress?.basis==='milestones' && goal?.mergeSteps ? 'PR merge' :
+    progress?.basis==='Current turn' || progress?.basis==='First PR' ? progress.basis : 'Issue closure'
+  const waiting=!timingPaused && goal?.mergeDependency ? 'Waiting for '+goal.mergeDependency : undefined
+  const issueStatus=progress?.basis==='checklist' && current.size>0 ? issueHint : undefined
+  const primary=current.get(target) ?? issueStatus ?? current.values().next().value ?? status ?? expired ?? priorText ??
+    (waiting ? 'Waiting on base' : mergeHint) ?? issueHint ?? next ?? goal?.stage
+  const barLabel=bar?.label ?? waiting
+  const details=[...new Set(lines.filter((line):line is string=>!!line))]
   return <Stack gap="xs">
-    {(heading || remaining!==undefined) && <Row gap="xs" align="center" justify={heading ? 'between' : 'end'}>
+    <Row gap="xs" align="center" justify={heading ? 'between' : 'end'}>
       {heading && <Box grow minWidth={0}><Text size="sm" weight="medium" truncate>{heading}</Text></Box>}
-      {remaining!==undefined && <Box shrink={false}><Text size="xs" muted>{percentage}</Text></Box>}
-    </Row>}
-    {remaining!==undefined && <Progress label={label} labelHidden value={value}/>}
-    {remaining===undefined && !timingPaused && goal?.mergeDependency && <Progress label={'Waiting for '+goal.mergeDependency} labelHidden/>}
+      {bar && <Box shrink={false}><Text size="xs" muted>{bar.percentage}</Text></Box>}
+    </Row>
+    {barLabel && branchHover(barLabel,details,bar?.value)}
     <Row gap="sm" align="start" justify="between">
-      <Box grow minWidth={0}><Stack gap="xs"><Text size="xs" muted truncate={!wrapDetail}>{detail}</Text>{(gates || !state && goal?.stage) && <Text size="xs" muted>{gates || goal?.stage}</Text>}</Stack></Box>
-      <Box align="end" shrink={false} maxWidth="60%">
-        {timingLabel && timingText(timingLabel)}
-        {current.map(({target,eta,interval,samples,hint})=><Stack key={target} gap="xs">
-          {timingText(target+' ETA '+relativeEta(eta,now))}
-          {rangeText('Range',interval,now)}
-          {samples && timingText('Based on '+samples+(target==='First PR' ? ' observed branches' : ' comparable completions'))}
-          {hint && timingText(hint)}
-        </Stack>)}
-        {older.map(({target,eta})=><Text key={target} size="xs" muted>{target+' '+(etaStatus(eta,now)==='expired' ? 'estimate expired' : 'estimate beyond 7 days')}</Text>)}
-        {showPrior && timingText(priorLabel+' · '+(etaStatus(prior.eta,now)==='beyond' ? 'beyond 7 days' :
-          prior.eta<=now ? 'expired' : roughDuration(prior.eta-now)+' left'))}
-        {approximate && timingText('Current turn ≈ '+relativeEta(approximate.finishAt,now))}
-        {approximate && rangeText('Observed turn range',evidence?.turnRange,now)}
-        {approximate && timingText('Based on '+approximate.samples+' comparable turns')}
-        {!timingPaused && goal?.mergeHint && timingText(goal.mergeHint)}
-        {!timingPaused && !goal?.issueTimingPaused && goal?.timingHint && !hasIssueEta && timingText(goal.timingHint)}
-        {showNext && !approximate && !goal?.issue && !goal?.pull && timingText('Current turn · Waiting for agent to finish')}
-        {showNext && !approximate && goal?.issue && !goal?.timingHint && !goal?.mergeHint && timingText('Waiting for issue closure evidence')}
-        {showNext && !approximate && turnUnavailable && timingText(turnUnavailable==='insufficient-tail' ?
-          'Few comparable turns lasted this long' : 'Limited current-turn history')}
-      </Box>
+      <Box grow minWidth={0}><Text size="xs" muted truncate={!wrapDetail}>{detail}</Text></Box>
+      {primary && <Box align="end" shrink={false} maxWidth="60%">
+        {barLabel ? <Text size="xs" muted>{primary}</Text> : branchHover(primary,details,undefined,primary)}
+      </Box>}
     </Row>
   </Stack>
 }
