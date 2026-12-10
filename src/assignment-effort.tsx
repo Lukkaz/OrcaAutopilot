@@ -188,19 +188,19 @@ export function compactEffort(heading:string|undefined, detail:string, wrapDetai
   const issueStatus=progress?.basis==='checklist' && current.size>0 ? issueHint : undefined
   const primary=current.get(target) ?? issueStatus ?? current.values().next().value ?? status ?? expired ?? priorText ??
     (waiting ? 'Waiting on base' : mergeHint) ?? issueHint ?? next ?? goal?.stage
+  const caption=primary?.replace(/^Current turn (?:· )?/, '')
   const barLabel=bar?.label ?? waiting
   const details=[...new Set(lines.filter((line):line is string=>!!line))]
   return <Stack gap="xs">
-    <Row gap="xs" align="center" justify={heading ? 'between' : 'end'}>
-      {heading && <Box grow minWidth={0}><Text size="sm" weight="medium" truncate>{heading}</Text></Box>}
-      {bar && <Box shrink={false}><Text size="xs" muted>{bar.percentage}</Text></Box>}
-    </Row>
-    {barLabel && branchHover(barLabel,details,bar?.value)}
-    <Row gap="sm" align="start" justify="between">
-      <Box grow minWidth={0}><Text size="xs" muted truncate={!wrapDetail}>{detail}</Text></Box>
-      {primary && <Box align="end" shrink={false} maxWidth="60%">
-        {barLabel ? <Text size="xs" muted>{primary}</Text> : branchHover(primary,details,undefined,primary)}
+    <Row gap="xs" align="center" wrap>
+      {heading && <Box grow minWidth={0} maxWidth="100%"><Text size="sm" weight="medium" truncate>{heading}</Text></Box>}
+      {(bar || caption) && <Box direction="row" align="center" gap="sm" maxWidth="100%">
+        {bar && <Box shrink={false}><Text size="xs" muted>{bar.percentage}</Text></Box>}
+        {primary && caption && <Box minWidth={0}>{barLabel ? <Text size="xs" muted>{caption}</Text> :
+          branchHover(primary,details,undefined,caption)}</Box>}
       </Box>}
     </Row>
+    {barLabel && branchHover(barLabel,details,bar?.value)}
+    <Text size="xs" muted truncate={!wrapDetail}>{detail}</Text>
   </Stack>
 }

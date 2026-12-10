@@ -520,24 +520,24 @@ test('independent sessions use only matching whole-issue evidence and pause the 
   const view=await selectedBranches([p],[active])
   assert.equal(view.find({type:'Progress'})?.props.value,25)
   assert.ok(view.find({type:'Text',text:'Next branch milestone: Open a pull request'}))
-  assert.equal(visibleCaptions(view,'Current turn ≈ 2 min left').length,0)
+  assert.equal(visibleCaptions(view,'≈ 2 min left').length,0)
   assert.ok(branchBars(view)[0].details.includes('Current turn ≈ 2 min left'))
   await view.unmount()
   const waiting=await selectedBranches([p],[{...active,state:'waiting'}])
   assert.equal(waiting.find({type:'Progress'})?.props.value,25)
   assert.ok(waiting.find({text:/Waiting · ETA paused/}))
-  assert.equal(waiting.find({text:/Current turn ≈/}),null)
+  assert.equal(waiting.find({text:/^≈ /}),null)
   await waiting.unmount()
   p.repositoryActivity!.issues[0].goalEta=now+18*60_000
   const issueRate=await selectedBranches([p],[active])
   assert.equal(issueRate.find({type:'Progress'})?.props.value,25)
   assert.ok(issueRate.find({text:/^Issue closure ETA 18 min left$/}))
-  assert.equal(issueRate.find({text:/Current turn ≈/}),null)
+  assert.equal(issueRate.find({text:/^≈ /}),null)
   await issueRate.unmount()
   const noLink=await selectedBranches([p],[{...active,linkedIssue:{repository:'other/atlas',number:9}}])
   assert.ok(noLink.find({type:'Progress',label:/^Current turn, \d+% of estimated time elapsed$/}))
   assert.equal(noLink.findAll({type:'Progress'}).length,1)
-  assert.ok(noLink.find({text:'Current turn ≈ 2 min left'}))
+  assert.ok(noLink.find({text:'≈ 2 min left'}))
   assert.equal(noLink.find({text:/sub-issues/}),null)
   await noLink.unmount()
 })
@@ -551,7 +551,7 @@ test('expired native forecasts and newer-than-history running turns never acquir
   assert.ok(visibleCaptions(view,evidenceStatus).length)
   assert.equal(view.find({type:'Text',text:'Few comparable turns lasted this long'}),null)
   assert.ok(branchDetails(view).some(details=>details.includes('Few comparable turns lasted this long')))
-  assert.equal(view.find({text:/Current turn ≈/}),null)
+  assert.equal(view.find({text:/^≈ /}),null)
   assert.equal(view.find({text:'old'}),null)
   assert.equal(view.find({type:'Progress'}),null)
   await view.unmount()
@@ -576,7 +576,7 @@ test('the current-turn fallback is session-specific and yields to a fresh first 
         assert.equal(view.find({type:'Text',text}),null)
         assert.ok(first?.details.includes(text),text)
       }
-      assert.equal(view.findAll({text:'Current turn ≈ 2 min left'}).length,1)
+      assert.equal(view.findAll({text:'≈ 2 min left'}).length,1)
       assert.equal(visibleCaptions(view,'Next branch milestone: Open a pull request').length,1)
       assert.ok(view.find({type:'Text',text:'peer-untimed'}))
       assert.equal(view.find({type:'Text',text:'Current turn · Waiting for agent to finish'}),null)
@@ -591,7 +591,7 @@ test('the current-turn fallback is session-specific and yields to a fresh first 
   const paused=await selectedBranches([p],[native],{paused:'atlas',stations:[station]})
   try {
     assert.ok(paused.find({text:'Paused · ETA paused'}))
-    assert.equal(paused.find({text:/First PR ETA|Current turn ≈/}),null)
+    assert.equal(paused.find({text:/First PR ETA|^≈ /}),null)
     assert.equal(paused.find({type:'Progress'}),null)
   } finally {await paused.unmount()}
   const otherProject=await compact([{...p,repositoryActivity:{...repositoryActivity,
@@ -626,8 +626,8 @@ test('Apex stacked branches have one correctly scoped bar per row in Project and
       assert.equal(view.findAll({type:'Text',text:'Waiting on base'}).length,1)
       assert.equal(view.find({type:'Text',text:/base branch m0-setup/}),null)
       assert.equal(view.findAll({text:selected ? 'Claude Code · Apex' : 'Atlas · Claude Code'}).length,3)
-      assert.ok(view.find({text:'Current turn ≈ 22 min left'}))
-      assert.ok(view.find({text:'Current turn ≈ 43 min left'}))
+      assert.ok(view.find({text:'≈ 22 min left'}))
+      assert.ok(view.find({text:'≈ 43 min left'}))
       assert.ok(view.find({type:'Text',text:'40%'}))
       assert.ok(view.find({type:'Text',text:'25%'}))
       assert.equal(view.find({type:'Text',text:/^Based on .* comparable turns$|^Observed turn range/}),null)
@@ -852,7 +852,7 @@ test('both rosters show one whole-issue median until it expires or the agent wai
       const eta='Issue closure ETA 40 min left'
       const labels=['40% left',detail,eta]
       const order=v.findAll({}).filter(node=>node.type==='Progress' || node.type==='Text' && labels.includes(node.text))
-      assert.deepEqual(order.map(node=>node.type==='Progress' ? 'bar' : node.text),['40% left','bar',detail,eta])
+      assert.deepEqual(order.map(node=>node.type==='Progress' ? 'bar' : node.text),['40% left',eta,'bar',detail])
       const details=branchBars(v).find(bar=>bar.value===40)?.details ?? []
       for (const text of ['Approved','Range 15 min–1 hr left','If this commit merges','Based on 6 comparable completions']) {
         assert.equal(v.find({type:'Text',text}),null)
