@@ -1,9 +1,15 @@
 import { assert, mockHost, mount, mountWorker, test } from 'orca/testing'
+import {branchDetails} from './branch-progress-test-helpers'
 import { mock } from 'node:test'
 import { register } from './worker'
 import type { DashboardAction, DashboardSnapshot, DashboardTask, OperatorIntent, OverviewProject, ProjectInventory, TaskRepository } from './protocol'
 import type { RepositoryActivity } from './repository-activity'
 import * as panel from './panel'
+
+function hasIssueStatus(view:Awaited<ReturnType<typeof mount>>) {
+  const status=/^(Issue closure estimate expired|Repository observation is stale|Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused|Waiting for issue closure evidence|Verify the pull request closes this issue)$/
+  return view.find({type:'Text',text:status}) || branchDetails(view).some(([caption])=>status.test(caption))
+}
 
 function metricMarkup(view:Awaited<ReturnType<typeof mount>>,label:string) {
   const node=view.findAll({type:'Markdown'}).find(node=>String(node.props.content).includes('>'+label+'<h3>'))
@@ -403,7 +409,7 @@ test('inventory heartbeats repaint goal minutes and checklist expiry without ext
     await tick(30_000,true)
     assert.ok(view.find({text:'Issue closure ETA 1 min left'}))
     await tick(90_000,true)
-    assert.ok(view.find({text:/^(Issue closure estimate expired|Repository observation is stale|Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused|Waiting for issue closure evidence|Verify the pull request closes this issue)$/}))
+    assert.ok(hasIssueStatus(view))
     await tick(719_999,false)
     assert.ok(view.find({type:'Progress',label:/whole issue/}))
     await tick(720_000,true)
@@ -441,7 +447,7 @@ test('an exact PR head updates the calendar estimate and expires stage evidence 
     now++
     await view.post('dashboard.inventoryChanged',directory)
     assert.ok(view.find({type:'Text',text:'release'}))
-    assert.ok(view.find({type:'Text',text:/^(Issue closure estimate expired|Repository observation is stale|Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused|Waiting for issue closure evidence|Verify the pull request closes this issue)$/}))
+    assert.ok(hasIssueStatus(view))
     assert.equal(reads,2)
   } finally {Date.now=clock;await view?.unmount()}
 })
@@ -472,25 +478,26 @@ test('unchanged heartbeats tick first PR, scoped merge and native-turn clocks in
       'dashboard.get':()=>fresh,'dashboard.inventory':()=>directory,'dashboard.workspaceProject':()=>local.id,
       'dashboard.repositoryActivity':()=>activity,'dashboard.overview':()=>({observedAt:now,partial:false,projects:[]})
     }})})
-    assert.ok(view.find({text:'PR merge ETA 2 min left'}))
+    assert.ok(branchDetails(view).flat().includes('PR merge ETA 2 min left'))
     assert.ok(view.find({text:'Issue closure ETA 3 min left'}))
     assert.ok(view.find({text:'First PR ETA 2 min left'}))
     assert.ok(view.find({text:'Current turn ≈ 2 min left'}))
-    assert.ok(view.find({text:/^Observed turn range/}))
-    assert.ok(view.find({text:'Range 1 min–4 min left'}))
+    assert.ok(branchDetails(view).flat().some(line=>/^Observed turn range/.test(line)))
+    assert.equal(view.find({type:'Text',text:/^Observed turn range/}),null)
+    assert.ok(branchDetails(view).flat().includes('Range 1 min–4 min left'))
     assert.equal(view.find({type:'Progress',label:/current turn/i})?.props.value,94)
     assert.equal(view.find({type:'Progress',label:/first PR/i})?.props.value,50)
     now=at+11_000
     await view.post('dashboard.inventoryChanged',directory)
-    assert.ok(view.find({text:'Range under 1 min–3 min left'}))
-    assert.ok(view.find({text:'PR merge ETA 2 min left'}))
+    assert.ok(branchDetails(view).flat().includes('Range under 1 min–3 min left'))
+    assert.ok(branchDetails(view).flat().includes('PR merge ETA 2 min left'))
     now=at+15_000
     await view.post('dashboard.inventoryChanged',directory)
-    assert.ok(view.find({text:'PR merge ETA 1 min left'}))
+    assert.ok(branchDetails(view).flat().includes('PR merge ETA 1 min left'))
     assert.ok(view.find({text:'First PR ETA 2 min left'}))
     now=at+30_000
     await view.post('dashboard.inventoryChanged',directory)
-    assert.ok(view.find({text:'PR merge ETA 1 min left'}))
+    assert.ok(branchDetails(view).flat().includes('PR merge ETA 1 min left'))
     assert.ok(view.find({text:'Issue closure ETA 3 min left'}))
     assert.ok(view.find({text:'First PR ETA 1 min left'}))
     assert.ok(view.find({text:'Current turn ≈ 1 min left'}))
@@ -498,19 +505,19 @@ test('unchanged heartbeats tick first PR, scoped merge and native-turn clocks in
     now=at+60_000
     await view.post('dashboard.inventoryChanged',directory)
     assert.equal(view.find({type:'Progress',label:/current turn/i}),null)
-    assert.ok(view.find({text:'Current turn · Waiting for agent to finish'}))
-    assert.equal(view.find({text:/^Observed turn range/}),null)
+    assert.ok(branchDetails(view).flat().includes('Current turn · Waiting for agent to finish') || view.find({text:'Current turn · Waiting for agent to finish'}))
+    assert.ok(!branchDetails(view).flat().some(line=>/^Observed turn range/.test(line)))
     now=at+75_000
     await view.post('dashboard.inventoryChanged',directory)
-    assert.ok(view.find({text:'PR merge estimate expired'}))
+    assert.ok(branchDetails(view).flat().includes('PR merge estimate expired') || view.find({text:'PR merge estimate expired'}))
     assert.ok(view.find({text:'First PR ETA 1 min left'}))
     now=at+90_000
     await view.post('dashboard.inventoryChanged',directory)
-    assert.ok(view.find({text:'First PR estimate expired'}))
+    assert.ok(branchDetails(view).flat().includes('First PR estimate expired') || view.find({text:'First PR estimate expired'}))
     now=at+12*60_000
     await view.post('dashboard.inventoryChanged',directory)
-    assert.equal(view.find({text:'PR merge estimate expired'}),null)
-    assert.equal(view.find({text:'First PR estimate expired'}),null)
+    assert.ok(!branchDetails(view).flat().includes('PR merge estimate expired'))
+    assert.ok(!branchDetails(view).flat().includes('First PR estimate expired'))
   } finally {Date.now=clock;await view?.unmount()}
 })
 
@@ -1165,7 +1172,7 @@ test('live scans keep expanded PR details while progress, ownership and expirati
     owner='Ren'
     activity={...activity,pulls:activity.pulls.map(pr=>({...pr,checks:'FAILURE',checkNote:''}))}
     await view.post('dashboard.inventoryChanged',inventory)
-    assert.ok(view.find({text:/^(Issue closure estimate expired|Repository observation is stale|Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused|Waiting for issue closure evidence|Verify the pull request closes this issue)$/}))
+    assert.ok(hasIssueStatus(view))
     assert.ok(view.find({type:'Text',text:/Ren · codex/}))
     assert.ok(view.find({type:'Box',text:'Connected Studio desktop'}))
     assert.ok(view.find({text:'Checks failed'}))
@@ -1173,7 +1180,7 @@ test('live scans keep expanded PR details while progress, ownership and expirati
 
     now=estimateAt+15*60_000
     await view.post('dashboard.inventoryChanged',inventory)
-    assert.ok(view.find({text:/^(Issue closure estimate expired|Repository observation is stale|Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused|Waiting for issue closure evidence|Verify the pull request closes this issue)$/}))
+    assert.ok(hasIssueStatus(view))
     assert.equal(view.find({type:'Progress'}),null)
     now+=60_000
     await view.post('dashboard.inventoryChanged',inventory)
@@ -1314,7 +1321,7 @@ test('assignment milestones alone cannot establish whole-issue progress in eithe
   checkAssignmentHeader()
   assert.equal(view.findAll(bar).length,0)
   assert.equal(view.find(bar),null)
-  assert.ok(view.find({text:/^(Issue closure estimate expired|Repository observation is stale|Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused|Waiting for issue closure evidence|Verify the pull request closes this issue)$/}))
+  assert.ok(hasIssueStatus(view))
   await chooseProject(view,'Example')
   checkAssignmentHeader()
   assert.equal(view.find(bar),null)
@@ -1326,14 +1333,14 @@ test('assignment milestones alone cannot establish whole-issue progress in eithe
   }
   await change({effort:{...task.effort!,observedAt:now-16*60_000}})
   assert.equal(view.find(bar),null)
-  assert.ok(view.find({text:/^(Issue closure estimate expired|Repository observation is stale|Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused|Waiting for issue closure evidence|Verify the pull request closes this issue)$/}))
+  assert.ok(hasIssueStatus(view))
   await change({state:'Paused / IMPLEMENTING'})
   assert.equal(view.find(bar),null)
   assert.ok(view.find({type:'Text',text:'story/search-index'}))
   assert.ok(view.find({type:'Text',text:'Paused · ETA paused'}))
   await change({state:'REVIEWING',stage:'review',role:'reviewer',effort:undefined})
   assert.equal(view.find({type:'Progress'}),null)
-  assert.ok(view.find({text:/^(Issue closure estimate expired|Repository observation is stale|Waiting for repository evidence|Next branch milestone: Open a pull request|Issue estimate paused|Waiting for issue closure evidence|Verify the pull request closes this issue)$/}))
+  assert.ok(hasIssueStatus(view))
   await change({state:'REVIEWING',stage:'review',role:'reviewer',effort:{...task.effort!,completedUnits:10,remainingUnits:0,percentRemaining:0}})
   assert.equal(view.find(bar),null)
   assert.ok(view.find({type:'Badge',text:'Reviewing'}))

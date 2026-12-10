@@ -1,4 +1,5 @@
 import {assert,mockHost,mount,test} from 'orca/testing'
+import {branchBars} from './branch-progress-test-helpers'
 import type {DashboardAction,DashboardSnapshot,OverviewProject,ProjectInventory,TaskRepository} from './protocol'
 import * as panel from './panel'
 
@@ -61,11 +62,21 @@ test('both workstations see each other’s native branches and verified peer est
           assert.ok(view.find({type:'Text',text:selected ? provider+' · '+machine.name : project.name+' · '+provider}))
         }
         assert.equal(view.find({text:'Previous local name'}),null)
-        assert.equal(view.find({type:'Progress',label:'#8 whole issue, 89% remaining, 1 of 9 sub-issues closed'})?.props.value,89)
+        assert.ok(view.find({type:'Text',text:'work/playback'}))
+        assert.ok(view.find({type:'Text',text:'89% left'}))
+        assert.ok(view.find({type:'Text',text:selected ? '#8 · Codex · Implementation · '+remote.name : 'Studio · Codex · #8'}))
+        const bars=branchBars(view)
+        assert.equal(bars.length,2)
+        const wholeIssue=bars.find(bar=>bar.label==='#8 whole issue, 89% remaining, 1 of 9 sub-issues closed')
+        assert.equal(wholeIssue?.value,89)
+        const peerState=view.findAll({type:'Markdown'}).filter(node=>
+          String(node.props.content).includes('>Next branch milestone: Open a pull request</summary>'))
+        assert.equal(peerState.length,1)
+        const turn=bars.find(bar=>/^Current turn, \d+% of estimated time elapsed$/.test(bar.label))
+        assert.ok(turn?.details.includes('Based on 5 comparable turns'))
+        assert.ok(turn?.details.includes('Next branch milestone: Open a pull request'))
         assert.equal(view.findAll({type:'Text',text:'Current turn ≈ 2 min left'}).length,1)
-        assert.ok(view.findAll({type:'Text',text:'Next branch milestone: Open a pull request'}).length>=2)
-        assert.ok(view.find({type:'Progress',label:/^Current turn, \d+% of estimated time elapsed$/}))
-        assert.equal(view.findAll({type:'Progress'}).length,2)
+        assert.equal(view.find({type:'Text',text:'Based on 5 comparable turns'}),null)
         assert.equal(!!view.find(share),selected)
       }
       assert.deepEqual(actions,[])

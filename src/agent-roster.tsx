@@ -394,8 +394,7 @@ function branchRoster(stations:readonly RosterStation[], allProjects:readonly Pr
   // Keep agents on the same branch together within each tier, then cap the page by agent count.
   const pullRequests:AgentEntry[]=[], measured:AgentEntry[]=[], other:AgentEntry[]=[]
   for (const members of byBranch.values()) {
-    const activeBar=members.some(({evidence})=>evidence && !evidence.state && !evidence.goal?.closed &&
-      branchProgress(evidence,now).remaining!==undefined)
+    const activeBar=members.some(({evidence})=>evidence && !evidence.state && !evidence.goal?.closed && branchProgress(evidence,now))
     const tier=members.some(row=>row.evidence?.goal?.hasPull) ? pullRequests : activeBar ? measured : other
     const providerCounts=new Map<string,number>()
     const providerOffsets=new Map<string,number>()
