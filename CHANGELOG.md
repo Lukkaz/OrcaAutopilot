@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.37
+
+- Branch cards in All and in individual projects now draw a progress bar for a current-turn ETA or a first-PR ETA with a known start. The label identifies the estimate, and the fill tracks the percentage of estimated time elapsed.
+- A stacked PR keeps its base dependency visible. When the branch has neither measurable milestones nor a usable timer, it shows a waiting bar without a percentage.
+
 ## 0.1.36
 
 - For verified PRs targeting the default branch, merge timing now uses the median duration of past merges in this repository that lasted at least as long as the open PR. It needs three eligible merges. A historical minute-20 replay found lower median and p80 error using this estimate. PRs targeting other base branches retain their separate history.

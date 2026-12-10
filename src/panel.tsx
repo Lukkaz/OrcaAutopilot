@@ -10,7 +10,7 @@ import { projectQueue, type ProjectQueueRow } from './project-queue'
 import { projectWorkEvidence } from './project-work-evidence'
 import { projectActivity } from './project-activity'
 import { assignmentRoles } from './assignment-effort'
-import {branchFreshFor, etaStatus, freshForecast} from './forecast-display'
+import {branchFreshFor, estimatedTimeRemaining, etaStatus, freshForecast, turnPercentRemaining} from './forecast-display'
 import {pagedSection} from './item-pager'
 import { projectActiveBranches, compactTeamRoster, resetBranchPage, type RosterStation } from './agent-roster'
 import { inspectTimelineAgent, resetTimelineActions, timelineList, timelineRows } from './all-timeline'
@@ -229,11 +229,14 @@ function freshnessChanged(from:number, now:number) {
       Math.round(Math.max(0,etaLow-from)/60_000)!==Math.round(Math.max(0,etaLow-now)/60_000) ||
       Math.round((etaHigh-from)/60_000)!==Math.round((etaHigh-now)/60_000))
   }
-  const windowChanged=(window:{eta:number;etaLow?:number;etaHigh?:number}|undefined)=>
-    !!window && (minuteChanged(window.eta) || etaStatus(window.eta,now)==='current' && rangeChanged(window))
+  const windowChanged=(window:{eta:number;samples:number;etaLow?:number;etaHigh?:number}|undefined,start?:number)=>
+    !!window && (minuteChanged(window.eta) || etaStatus(window.eta,now)==='current' &&
+      (rangeChanged(window) || start!==undefined &&
+        estimatedTimeRemaining(start,window.eta,window.samples,from)!==estimatedTimeRemaining(start,window.eta,window.samples,now)))
   const turnChanged=(turn:unknown,range?:{etaLow:number;etaHigh:number})=>{
     const before=freshForecast(turn,from), after=freshForecast(turn,now)
-    return before!==after || !!after && (minuteChanged(after.finishAt) || rangeChanged(range))
+    return before!==after || !!after && (minuteChanged(after.finishAt) || rangeChanged(range) ||
+      turnPercentRemaining(after,from)!==turnPercentRemaining(after,now))
   }
   const tasksChanged=(tasks:DashboardTask[])=>tasks.some(({effort,eta})=>effort &&
     (crossed(effort.observedAt) || crossed(effort.observedAt+15*60_000) ||
@@ -260,7 +263,8 @@ function freshnessChanged(from:number, now:number) {
       pr.headRefName && pr.headRepository?.toLowerCase()===repository)
     const openHeads=new Set(pulls.map(pr=>pr.headRefName))
     const pullChanged=(pr:typeof pulls[number])=>expiry || windowChanged(pr.goalForecast) ||
-      windowChanged(pr.goalForecastRange) || windowChanged(pr.prMergeForecast) || !!pr.branchIssue && changed.has(pr.branchIssue)
+      windowChanged(pr.goalForecastRange,pr.goalForecastRange?.issueStartedAt) ||
+      windowChanged(pr.prMergeForecast,pr.prMergeForecast?.prOpenedAt) || !!pr.branchIssue && changed.has(pr.branchIssue)
     for (const pr of pulls) {
       if (pr.headRefName && pullChanged(pr)) changedHeads.add(pr.headRefName)
     }
@@ -268,7 +272,7 @@ function freshnessChanged(from:number, now:number) {
       if (openHeads.has(prediction.branch)) continue
       const evidenceFresh=(at:number)=>prediction.observedAt<=at && at-prediction.observedAt<branchFreshFor
       if (expiry && evidenceFresh(from) || evidenceFresh(from)!==evidenceFresh(now) ||
-          evidenceFresh(now) && windowChanged(prediction)) firstPrHeads.add(JSON.stringify([prediction.projectId,prediction.branch]))
+          evidenceFresh(now) && windowChanged(prediction,prediction.startedAt)) firstPrHeads.add(JSON.stringify([prediction.projectId,prediction.branch]))
     }
     for (const session of localSessions) {
       if (!session.branch || !selected && session.state!=='working') continue

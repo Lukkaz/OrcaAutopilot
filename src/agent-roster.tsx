@@ -89,6 +89,8 @@ function issueProgress(project:Project|undefined, issue:number|undefined, now:nu
     p.observedAt<=now && now-p.observedAt<branchFreshFor && Number.isSafeInteger(p.samples) && p.samples>=3) : undefined
   const merge=observed
   const mergeWindow=merge?.prMergeForecast
+  const mergeDependency=merge?.prMergeBasePull ? 'PR #'+merge.prMergeBasePull :
+    merge?.base && merge.base!==activity.base ? 'base branch '+merge.base : undefined
   const ci=merge?.prMergeCi
   const ciCaption=ci==='not-required' ? 'No required CI' : ci==='unknown' ? 'CI status unknown' :
     ci==='passed' ? 'CI passed' : ci==='failed' ? 'CI failed' : undefined
@@ -96,10 +98,10 @@ function issueProgress(project:Project|undefined, issue:number|undefined, now:nu
     observed.review==='CHANGES_REQUESTED' ? 'Changes requested' : ci==='pending' || observed.checks==='PENDING' ? 'Waiting for CI' :
     observed.draft ? 'Draft PR' : mergeWindow && ciCaption ? ciCaption : observed.review==='APPROVED' ? 'Approved' :
     observed.review==='REVIEW_REQUIRED' ? 'Awaiting review' : 'PR open' : undefined
-  const mergeHint=merge && !mergeWindow && (!pr || merge.prMergeForecastReason || merge.base!==activity.base) ?
-    mergeTimingHint(merge,activity.base,merge.prMergeForecastReason,ci,merge.prMergeBasePull) : undefined
+  const mergeHint=mergeDependency ? 'PR merge depends on '+mergeDependency :
+    merge && !mergeWindow && (!pr || merge.prMergeForecastReason) ? mergeTimingHint(merge,merge.prMergeForecastReason,ci) : undefined
   issue ??= pr?.branchIssue
-  if (!issue) return {hasPull,pull:observed?.number,mergeWindow,mergeHint,firstPr,stage,steps:merge?.prMergeSteps,
+  if (!issue) return {hasPull,pull:observed?.number,mergeWindow,mergeHint,mergeDependency,firstPr,stage,steps:merge?.prMergeSteps,
     timingHint:!observed && !firstPr ? missingTarget : undefined}
   const row=activity.issues.find(item=>item.number===issue) ?? activity.branchEvidence?.issues.find(item=>item.number===issue)
   const closed=activity.closedIssues?.find(item=>item.number===issue)
@@ -125,7 +127,7 @@ function issueProgress(project:Project|undefined, issue:number|undefined, now:nu
     observed && !pr ? 'Verify the pull request closes this issue' :
     !observed && !firstPr ? missingTarget :
     pr ? 'Waiting for issue closure evidence' : undefined
-  return {issue,checklist,hasPull,pull:observed?.number,mergeWindow,mergeHint,firstPr,window,timingHint,stage,
+  return {issue,checklist,hasPull,pull:observed?.number,mergeWindow,mergeHint,mergeDependency,firstPr,window,timingHint,stage,
     issueTimingPaused:!!gated,turnTimingPaused,steps:pr?.goalSteps ?? merge?.prMergeSteps,
     mergeSteps:!pr?.goalSteps && !!merge?.prMergeSteps,prior:previous,
     interval:!gated ? liveForecast ?? window ?? forecast : undefined,
@@ -134,9 +136,7 @@ function issueProgress(project:Project|undefined, issue:number|undefined, now:nu
       (checklist && (!hasPull || pr?.goalEligible) ? row?.goalEta : undefined)}
 }
 
-function mergeTimingHint(pull:BranchPull,base:string,reason?:string,ci?:string,basePull?:number) {
-  if (basePull) return 'PR merge depends on PR #'+basePull
-  if (pull.base!==base) return 'PR merge depends on base branch '+pull.base
+function mergeTimingHint(pull:BranchPull,reason?:string,ci?:string) {
   if (pull.draft) return 'Mark the pull request ready for review'
   if (pull.baseStatus==='conflict') return 'Resolve the merge conflict'
   if (pull.review==='CHANGES_REQUESTED') return 'Address requested changes'

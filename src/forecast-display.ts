@@ -23,6 +23,18 @@ export function etaStatus(at:number|undefined,now:number) {
   return 'current'
 }
 
+export function estimatedTimeRemaining(start:number|undefined,eta:number,samples:number,now:number) {
+  if (start===undefined || !Number.isSafeInteger(start) || start<=0 || start>now ||
+      !Number.isSafeInteger(samples) || samples<3 || etaStatus(eta,now)!=='current') return
+  return Math.max(1,Math.min(100,Math.round(100*(eta-now)/(eta-start))))
+}
+
+// The peer protocol supplies the share remaining at observation. Preserve that
+// anchor as time passes between observations without exposing the turn start.
+export function turnPercentRemaining(forecast:TurnForecast,now:number) {
+  return Math.max(1,Math.min(100,Math.round(forecast.percentRemaining*(forecast.finishAt-now)/(forecast.finishAt-forecast.observedAt))))
+}
+
 export function relativeEta(at:number,now:number) {
   return durationMinutes(Math.ceil((at-now)/60_000))+' left'
 }

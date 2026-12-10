@@ -522,7 +522,8 @@ test('independent sessions use only matching whole-issue evidence and pause the 
   assert.equal(issueRate.find({text:/Current turn ≈/}),null)
   await issueRate.unmount()
   const noLink=await selectedBranches([p],[{...active,linkedIssue:{repository:'other/atlas',number:9}}])
-  assert.equal(noLink.find({type:'Progress'}),null)
+  assert.ok(noLink.find({type:'Progress',label:/^Current turn, \d+% of estimated time elapsed$/}))
+  assert.equal(noLink.findAll({type:'Progress'}).length,1)
   assert.ok(noLink.find({text:'Current turn ≈ 2 min left'}))
   assert.equal(noLink.find({text:/sub-issues/}),null)
   await noLink.unmount()
@@ -545,7 +546,7 @@ test('expired native forecasts and newer-than-history running turns never acquir
 test('the current-turn fallback is session-specific and yields to a fresh first PR forecast',async()=>{
   const now=Date.now(), minute=60_000
   const forecast={observedAt:now,finishAt:now+80_000,samples:5,percentRemaining:42}
-  const firstPrForecasts=[{projectId:'atlas',branch:'feature',observedAt:now,eta:now+15*minute,samples:7,etaLow:now+6*minute,etaHigh:now+55*minute}]
+  const firstPrForecasts=[{projectId:'atlas',branch:'feature',startedAt:now-45*minute,observedAt:now,eta:now+15*minute,samples:7,etaLow:now+6*minute,etaHigh:now+55*minute}]
   const repositoryActivity={...activity([]),firstPrForecasts}
   const p=project('atlas',[],[],{repositoryActivity})
   const native=session('atlas','w',{branch:'feature',forecast})
@@ -560,13 +561,16 @@ test('the current-turn fallback is session-specific and yields to a fresh first 
       assert.equal(view.findAll({text:'Current turn ≈ 2 min left'}).length,1)
       assert.equal(view.findAll({text:'Current turn · Waiting for agent to finish'}).length,1)
       assert.equal(view.findAll({text:'Next branch milestone: Open a pull request'}).length,2)
-      assert.equal(view.find({type:'Progress'}),null)
+      assert.equal(view.findAll({type:'Progress'}).length,2)
+      assert.equal(view.find({type:'Progress',label:'First PR, 75% of estimated time elapsed'})?.props.value,75)
+      assert.ok(view.find({type:'Progress',label:/^Current turn, \d+% of estimated time elapsed$/}))
     } finally {await view.unmount()}
   }
   const paused=await selectedBranches([p],[native],{paused:'atlas',stations:[station]})
   try {
     assert.ok(paused.find({text:'Paused · ETA paused'}))
     assert.equal(paused.find({text:/First PR ETA|Current turn ≈/}),null)
+    assert.equal(paused.find({type:'Progress'}),null)
   } finally {await paused.unmount()}
   const otherProject=await compact([{...p,repositoryActivity:{...repositoryActivity,
     firstPrForecasts:firstPrForecasts.map(row=>({...row,projectId:'separate-clone'}))}}],[native])
@@ -575,6 +579,46 @@ test('the current-turn fallback is session-specific and yields to a fresh first 
   const partial=await compact([{...p,repositoryActivity:{...repositoryActivity,partial:true,openPullTotal:50}}],[native])
   try { assert.ok(partial.find({text:'First PR ETA 15 min left'})) }
   finally { await partial.unmount() }
+})
+
+test('Apex stacked branches have one correctly scoped bar per row in Project and All',async()=>{
+  const now=Date.now(), minute=60_000
+  const crew='Lukkaz/crew-in-core', mo='Lukkaz/mo-wreck-held', sight='Lukkaz/sight'
+  const repositoryActivity={...activity([]),pulls:[crew,mo,sight].map((branch,i)=>({
+    number:101+i,title:branch,url:'',author:'dev',head:'a'.repeat(40),headRefName:branch,headRepository:'studio/atlas',
+    base:'m0-setup',draft:false,merged:false,checks:'UNKNOWN',review:'NONE',issues:[],
+    prMergeSteps:{requiredCI:false,requiredReview:false,ci:'unknown' as const,basis:'steps' as const}
+  }))}
+  const p=project('atlas',[],[],{repositoryActivity}), localStation={name:'Apex',at:now}
+  const runs=[session('atlas','crew',{branch:crew,provider:'claude'}),
+    session('atlas','mo',{branch:mo,provider:'claude',
+      forecast:{observedAt:now,finishAt:now+22*minute,percentRemaining:60,samples:39},
+      forecastRange:{etaLow:now+minute,etaHigh:now+62*minute}}),
+    session('atlas','sight',{branch:sight,provider:'claude',
+      forecast:{observedAt:now,finishAt:now+43*minute,percentRemaining:75,samples:29},
+      forecastRange:{etaLow:now+9*minute,etaHigh:now+66*minute}})]
+  for (const selected of [false,true]) {
+    const view=selected ? await selectedBranches([p],runs,{localStation}) : await compact([p],runs,[station],undefined,localStation)
+    try {
+      assert.equal(view.findAll({text:'Observed CI unknown'}).length,3)
+      assert.equal(view.findAll({text:'PR merge depends on base branch m0-setup'}).length,3)
+      assert.equal(view.findAll({text:selected ? 'Claude Code · Apex' : 'Atlas · Claude Code'}).length,3)
+      assert.ok(view.find({text:'Current turn ≈ 22 min left'}))
+      assert.ok(view.find({text:'Current turn ≈ 43 min left'}))
+      assert.ok(view.find({text:'Current turn · 40%'}))
+      assert.ok(view.find({text:'Current turn · 25%'}))
+      assert.ok(view.find({text:'Based on 39 comparable turns'}))
+      assert.ok(view.find({text:'Based on 29 comparable turns'}))
+      const headings=view.findAll({type:'Text',text:/^Lukkaz\//}).map(n=>n.text)
+      const bars=view.findAll({type:'Progress'})
+      assert.deepEqual(headings.map((name,i)=>[name,bars[i]?.label,bars[i]?.props.value]),[
+        [crew,'Waiting for base branch m0-setup',undefined],
+        [mo,'Current turn, 40% of estimated time elapsed',40],
+        [sight,'Current turn, 25% of estimated time elapsed',25]])
+      assert.equal(bars.length,3)
+      assert.deepEqual(view.errors,[])
+    } finally {await view.unmount()}
+  }
 })
 
 test('a verified PR selection resolves same-head pulls only for the matching workspace',async()=>{
@@ -623,7 +667,11 @@ test('missing heads, incomplete inventory, and dated PR forecasts receive differ
     const view=await selectedBranches([project('atlas',[],[],{repositoryActivity})],[run])
     try {
       assert.ok(view.find({text}),text)
-      assert.equal(view.find({type:'Progress'}),null)
+      const bar=view.find({type:'Progress'})
+      if (text.startsWith('PR merge depends on ')) {
+        assert.ok(bar,text)
+        assert.equal(bar.props.value,undefined)
+      } else assert.equal(bar,null)
     } finally {await view.unmount()}
   }
 })
