@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.38
+
+- The Live task pipeline keeps its verified rows when an issue, pull request or default-branch commit changes during a read. The next refresh picks up the new work. Both the selected project and All still recheck the GitHub account, repository, access and local checkout before returning rows.
+- Selecting a project while its pipeline loads refreshes the coordinator’s cached data without invalidating the pipeline’s account check.
+
 ## 0.1.37
 
 - Branch cards in All and in individual projects now draw a progress bar for a current-turn ETA or a first-PR ETA with a known start. The label identifies the estimate, and the fill tracks the percentage of estimated time elapsed.

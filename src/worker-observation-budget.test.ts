@@ -15,6 +15,7 @@ const empty={nodes:[],pageInfo:{hasNextPage:false}}
 async function desktop(viewer:string, linkedBranch=false) {
   const requests:string[]=[]
   let account=viewer,denied=false,limited=false
+  let repositoryId='Rp0',permission='WRITE',visibility='PRIVATE',baseHead=sha,updatedAt='2026-12-01T00:00:00Z'
   let stationHead:string|null=null,mergedPull=false,openPull=false,checkState='PENDING'
   let hold:Promise<void>|undefined
   let started:(()=>void)|undefined
@@ -23,7 +24,7 @@ async function desktop(viewer:string, linkedBranch=false) {
     const name=args.find(a=>a.startsWith('name='))?.slice(5)
     const api=args[3]
     const repo=name ? 'team/'+name : args[0]==='repo' ? args[2].slice(11) : api.split('/').slice(1,3).join('/')
-    const id='R'+repo.split('/')[1]
+    const id=repo==='team/p0' ? repositoryId : 'R'+repo.split('/')[1]
     requests.push(query.includes('ObservationIdentity') ? 'identity:'+repo : query.includes('query RepositoryActivity') ? 'activity:'+repo : query || api)
     // Resolve after a microtask like the subprocess runner; permit overlapping panel requests.
     await Promise.resolve()
@@ -32,27 +33,30 @@ async function desktop(viewer:string, linkedBranch=false) {
     if (args[0]==='repo') return JSON.stringify({nameWithOwner:repo,defaultBranchRef:{name:'main'},viewerPermission:'WRITE',hasIssuesEnabled:true})
     if (api==='user') return JSON.stringify({login:account})
     if (query) {
-      const repository={id,nameWithOwner:repo,visibility:'PRIVATE',isArchived:false,viewerPermission:'WRITE',defaultBranchRef:{name:'main',target:{oid:sha}},
-        updatedAt:'2026-12-01T00:00:00Z',issues:{totalCount:0,nodes:[]},pullRequests:{totalCount:Number(openPull || mergedPull),nodes:[]},
+      const repository={id,nameWithOwner:repo,visibility,isArchived:false,viewerPermission:permission,defaultBranchRef:{name:'main',target:{oid:baseHead}},
+        updatedAt,issues:{totalCount:0,nodes:[]},pullRequests:{totalCount:Number(openPull || mergedPull),nodes:[]},
         open:{totalCount:Number(openPull)},merged:{totalCount:Number(mergedPull),nodes:mergedPull?[{number:12,mergedAt:'2026-12-01T00:00:00Z'}]:[]},
         coordination:null,stations:stationHead ? {target:{oid:stationHead}} : null,ref:null}
       if (query.includes('query RepositoryActivity')) {
         const viewerId=account
-        const gate=hold
-        hold=undefined
-        started?.()
-        await gate
         const pull={number:12,title:'Build',updatedAt:'2026-12-01T00:00:00Z',author:{login:'alice'},headRefOid:sha,
           baseRefName:'main',isDraft:false,mergedAt:null,reviewDecision:'APPROVED',latestReviews:empty,latestOpinionatedReviews:empty,
           files:empty,closingIssuesReferences:empty,commits:{nodes:[{commit:{oid:sha,statusCheckRollup:{state:checkState,
             contexts:{...empty,totalCount:1,nodes:[{__typename:'StatusContext',state:checkState}]}}}}]}}
-        return JSON.stringify({data:{viewer:{id:viewerId},repository:{...repository,
+        const reply=JSON.stringify({data:{viewer:{id:viewerId},repository:{...repository,
           ...(linkedBranch && query.includes('forecastIssue101:') && {forecastIssue101:{number:101,
             createdAt:'2026-11-01T00:00:00Z',state:mergedPull?'CLOSED':'OPEN',stateReason:mergedPull?'COMPLETED':null,
             closedAt:mergedPull?new Date().toISOString():null,closedByPullRequestsReferences:{totalCount:0},
             issueDependenciesSummary:{blockedBy:0}},forecastHead0:{totalCount:Number(openPull)}}),
           issues:{...empty,totalCount:0,edges:[]},closedIssues:empty,closedPulls:empty,open:{...empty,totalCount:Number(openPull),nodes:openPull ? [pull] : []},
           merged:{...empty,totalCount:Number(mergedPull),edges:mergedPull?[{cursor:'m12'}]:[],nodes:mergedPull?[{...pull,mergedAt:'2026-12-01T00:00:00Z'}]:[]}}}})
+        if (repo==='team/p0' && hold) {
+          const gate=hold
+          hold=undefined
+          started?.()
+          await gate
+        }
+        return reply
       }
       if (query.includes('node(id:$repo)')) return JSON.stringify({data:{viewer:{id:account},node:{id:args.find(a=>a.startsWith('repo='))!.slice(5),defaultBranchRef:{name:'main'},ref:null}}})
       return JSON.stringify({data:{viewer:{id:account},repository}})
@@ -98,6 +102,8 @@ async function desktop(viewer:string, linkedBranch=false) {
     createIssue:unused,prepare:unused,designate:unused,verify:unused
   })},deactivate:()=>runtime.close()},{host})
   return {worker,runtime,requests,account:(id:string)=>{account=id},deny:(value:boolean)=>{denied=value},
+    replace:()=>{repositoryId='Rreplacement'},downgrade:()=>{permission='READ'},makePublic:()=>{visibility='PUBLIC'},
+    advanceBase:()=>{baseHead='b'.repeat(40)},update:()=>{updatedAt='2026-12-02T00:00:00Z'},
     presenceHead:(value:string|null)=>{stationHead=value},activity:(state:string)=>{openPull=true;checkState=state},
     merge:()=>{openPull=false;mergedPull=true},limit:(value:boolean)=>{limited=value},hold:(value:Promise<void>,onStart:()=>void)=>{hold=value;started=onStart}}
 }
@@ -191,6 +197,76 @@ test('a late activity read cannot cross an account change, revocation or rate-li
     now+=5*60_000
     assert.equal((await read(true)).issuePage?.viewerId,'second')
   } finally {Date.now=clock;await m.worker.deactivate()}
+})
+
+test('a pipeline read survives repository activity and the next read picks up the new revision',async()=>{
+  for (const change of ['update','advanceBase','merge'] as const) {
+    const m=await desktop('developer')
+    m.activity('SUCCESS')
+    try {
+      let release!:()=>void
+      const started=new Promise<void>(resolve=>m.hold(new Promise<void>(r=>{release=r}),resolve))
+      const first=m.worker.request('dashboard.repositoryActivity',{projectId:'p0'})
+      await started
+      m[change]()
+      release()
+      assert.equal((await first).openPullTotal,1,change)
+      const next=await m.worker.request('dashboard.repositoryActivity',{projectId:'p0'})
+      assert.equal(next.openPullTotal,change==='merge' ? 0 : 1)
+      assert.equal(m.requests.filter(s=>s==='activity:team/p0').length,2)
+    } finally {await m.worker.deactivate()}
+  }
+})
+
+test('All retains a verified repository when a merge lands during the scan',async()=>{
+  const m=await desktop('developer')
+  m.activity('SUCCESS')
+  try {
+    let release!:()=>void
+    const started=new Promise<void>(resolve=>m.hold(new Promise<void>(r=>{release=r}),resolve))
+    const pending=m.worker.request('dashboard.overview')
+    await started
+    m.merge()
+    release()
+    const row=(await pending).projects.find(p=>p.projectId==='p0')
+    assert.equal(row?.repository,'team/p0')
+    assert.equal(row?.repositoryActivity?.openPullTotal,1)
+    assert.equal((await m.worker.request('dashboard.repositoryActivity',{projectId:'p0'})).mergedPullTotal,1)
+  } finally {await m.worker.deactivate()}
+})
+
+test('switching the coordinator to a project while its pipeline loads preserves its verified read',async()=>{
+  const m=await desktop('developer')
+  const select=(repositoryId:string)=>m.worker.request('dashboard.action',{type:'selectRepository',repositoryId})
+  let release!:()=>void
+  try {
+    await select('p1')
+    const started=new Promise<void>(resolve=>m.hold(new Promise<void>(r=>{release=r}),resolve))
+    const pending=m.worker.request('dashboard.repositoryActivity',{projectId:'p0'})
+    await started
+    await select('p0')
+    release()
+    assert.equal((await pending).repository,'team/p0')
+    await m.worker.request('dashboard.repositoryActivity',{projectId:'p0'})
+    assert.equal(m.requests.filter(s=>s==='activity:team/p0').length,2)
+  } finally {release?.();await m.worker.deactivate()}
+})
+
+test('in-flight pipeline rows cannot cross a replacement repository or a change in access',async()=>{
+  for (const change of ['replace','downgrade','makePublic'] as const) {
+    const m=await desktop('developer')
+    try {
+      let release!:()=>void
+      const started=new Promise<void>(resolve=>m.hold(new Promise<void>(r=>{release=r}),resolve))
+      const first=m.worker.request('dashboard.repositoryActivity',{projectId:'p0'})
+      await started
+      m[change]()
+      release()
+      await assert.rejects(first,/changed/)
+      const fresh=await m.worker.request('dashboard.repositoryActivity',{projectId:'p0'})
+      assert.equal(fresh.issuePage?.repositoryId,change==='replace' ? 'Rreplacement' : 'Rp0')
+    } finally {await m.worker.deactivate()}
+  }
 })
 
 test('active PR checks refresh within one minute even when the repository revisions do not change',async()=>{

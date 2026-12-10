@@ -561,7 +561,11 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     }}
   }
   type Sources=ReturnType<typeof sources>
-  const scopes=new Map<string,{key:string;id:symbol;sources:Sources;usedAt:number}>()
+  const scopes=new Map<string,{key:string;id:symbol;sources?:Sources;usedAt:number}>()
+  function invalidateSources(repo:string) {
+    const scope=scopes.get(repo)
+    if (scope) delete scope.sources
+  }
   const probes=new Map<string,Promise<ObservationIdentity>>()
   const probeRetry=new Map<string,number>()
   async function bindObservation(repo:string,fresh=false) {
@@ -585,20 +589,25 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     if (scope?.key!==key) {
       for (const [name,prior] of scopes) if (prior.usedAt+10*minute<Date.now()) scopes.delete(name)
       for (const [name,retryAt] of probeRetry) if (retryAt<=Date.now()) probeRetry.delete(name)
-      scope={key,id:Symbol(),sources:sources(repo,identity),usedAt:Date.now()}
+      scope={key,id:Symbol(),usedAt:Date.now()}
       scopes.set(repo,scope)
     }
     scope.usedAt=Date.now()
+    scope.sources ??= sources(repo,identity)
     return {scope,identity,remote:scope.sources.read(identity,fresh)}
   }
   type Binding=Awaited<ReturnType<typeof bindObservation>>
-  async function stillCurrent(repo:string,binding:Binding,resource:'all'|'activity'|'stations'='all') {
+  async function stillCurrent(repo:string,binding:Binding,resource:'dashboard'|'overview'|'activity'|'stations') {
     const current=await bindObservation(repo)
     if (current.scope!==binding.scope) return false
-    const sameStations=current.identity.stations===binding.identity.stations
-    if (resource==='stations') return sameStations
-    const sameActivity=current.identity.base===binding.identity.base && current.identity.updated===binding.identity.updated
-    return sameActivity && (resource==='activity' || sameStations && current.identity.coordination===binding.identity.coordination)
+    // The activity rows describe the time of their read. New commits, issues and PRs
+    // select a fresh cache entry on the next read, even if they arrive mid-request.
+    if (resource==='activity') return true
+    if (current.identity.stations!==binding.identity.stations) return false
+    if (resource==='stations') return true
+    if (current.identity.coordination!==binding.identity.coordination) return false
+    // The dashboard also publishes readiness and operator controls tied to these revisions.
+    return resource==='overview' || current.identity.base===binding.identity.base && current.identity.updated===binding.identity.updated
   }
   async function discover(repo: string, onboarded: boolean,binding:Binding) {
     const observedAt = Date.now()
@@ -631,7 +640,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     let bindingAtStart:Binding|undefined
     let originAtStart: string | undefined
     async function finish(complete=false, repository?:string): Promise<DashboardSnapshot> {
-      const accessible=!bindingAtStart || !originAtStart || await stillCurrent(originAtStart,bindingAtStart).catch(()=>false)
+      const accessible=!bindingAtStart || !originAtStart || await stillCurrent(originAtStart,bindingAtStart,'dashboard').catch(()=>false)
       const latest=await load()
       if (!accessible || latest.project!==s.project || latest.consent!==s.consent ||
           originAtStart && await selected(s).catch(()=>undefined)!==originAtStart) {
@@ -836,7 +845,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         // A deliberate coordinator switch rechecks setup and issue eligibility for its new checkout.
         if (s.project) {
           const nextRepo=await selected({project:input.repositoryId}).catch(()=>undefined)
-          if (nextRepo) scopes.delete(nextRepo)
+          if (nextRepo) invalidateSources(nextRepo)
         }
         operator.clearSelections()
         const { revision, others, ...previous } = s
@@ -914,7 +923,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
             }
           }
         }
-        scopes.get(repo)?.sources.invalidateStations()
+        scopes.get(repo)?.sources?.invalidateStations()
         entry.readAt=entry.publishAt=entry.publishFailures=0
         entry.observation=undefined
       }
@@ -1084,7 +1093,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     await assertTarget(await load(),repository)
     await guard()
     await adapters.designate(repository.fullName,issueNumber,label,digest)
-    scopes.delete(repository.fullName)
+    invalidateSources(repository.fullName)
     cache = undefined
     return {issueNumber}
   }))
@@ -1098,7 +1107,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
     await guard()
     try { number = await adapters.createIssue(input.repository.nodeId, input.title.trim(), input.body) }
     catch { throw new Error('GitHub did not confirm issue creation. Check the repository before submitting again.') }
-    scopes.get(input.repository.fullName)?.sources.invalidateActivity()
+    scopes.get(input.repository.fullName)?.sources?.invalidateActivity()
     try { await save(state, 'Created issue #' + number) }
     catch { orca.log('Created issue #' + number + ' but could not save its audit entry.') }
     return { number }
@@ -1209,7 +1218,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
         return {...current,projects:current.projects.filter(p=>!revoked.has(p.id))}
       },
       async validRepository(repo) {
-        return stillCurrent(repo,await bind(repo))
+        return stillCurrent(repo,await bind(repo),'overview')
       },
       activity: projectId===undefined && adapters.repositoryActivity ? async (repo,ids)=>(await bind(repo)).remote.activity(ids) : undefined,
       origin: adapters.origin,
@@ -1446,7 +1455,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
             }} : undefined)
           entry.observation={observedAt,rows}
           entry.scope=scopes.get(repo)?.id
-          scopes.get(repo)?.sources.invalidateStations()
+          scopes.get(repo)?.sources?.invalidateStations()
         }
         entry.readFailures=0
         entry.readAt=Date.now()+(entry.observation.rows.some(s=>s.assigned || s.branches?.length) ? minute : 5*minute)
