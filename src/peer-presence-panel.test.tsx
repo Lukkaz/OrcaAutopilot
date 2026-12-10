@@ -75,7 +75,7 @@ test('both workstations see each other’s native branches and verified peer est
         const turn=bars.find(bar=>/^Current turn, \d+% of estimated time elapsed$/.test(bar.label))
         assert.ok(turn?.details.includes('Based on 5 comparable turns'))
         assert.ok(turn?.details.includes('Next branch milestone: Open a pull request'))
-        assert.equal(view.findAll({type:'Text',text:'Current turn ≈ 2 min left'}).length,1)
+        assert.equal(view.findAll({type:'Text',text:'≈ 2 min left'}).length,1)
         assert.equal(view.find({type:'Text',text:'Based on 5 comparable turns'}),null)
         assert.equal(!!view.find(share),selected)
       }

@@ -481,7 +481,7 @@ test('unchanged heartbeats tick first PR, scoped merge and native-turn clocks in
     assert.ok(branchDetails(view).flat().includes('PR merge ETA 2 min left'))
     assert.ok(view.find({text:'Issue closure ETA 3 min left'}))
     assert.ok(view.find({text:'First PR ETA 2 min left'}))
-    assert.ok(view.find({text:'Current turn ≈ 2 min left'}))
+    assert.ok(view.find({text:'≈ 2 min left'}))
     assert.ok(branchDetails(view).flat().some(line=>/^Observed turn range/.test(line)))
     assert.equal(view.find({type:'Text',text:/^Observed turn range/}),null)
     assert.ok(branchDetails(view).flat().includes('Range 1 min–4 min left'))
@@ -500,12 +500,12 @@ test('unchanged heartbeats tick first PR, scoped merge and native-turn clocks in
     assert.ok(branchDetails(view).flat().includes('PR merge ETA 1 min left'))
     assert.ok(view.find({text:'Issue closure ETA 3 min left'}))
     assert.ok(view.find({text:'First PR ETA 1 min left'}))
-    assert.ok(view.find({text:'Current turn ≈ 1 min left'}))
+    assert.ok(view.find({text:'≈ 1 min left'}))
     assert.equal(view.find({type:'Progress',label:/current turn/i})?.props.value,96)
     now=at+60_000
     await view.post('dashboard.inventoryChanged',directory)
     assert.equal(view.find({type:'Progress',label:/current turn/i}),null)
-    assert.ok(branchDetails(view).flat().includes('Current turn · Waiting for agent to finish') || view.find({text:'Current turn · Waiting for agent to finish'}))
+    assert.ok(branchDetails(view).flat().includes('Current turn · Waiting for agent to finish') || view.find({text:'Waiting for agent to finish'}))
     assert.ok(!branchDetails(view).flat().some(line=>/^Observed turn range/.test(line)))
     now=at+75_000
     await view.post('dashboard.inventoryChanged',directory)
@@ -545,7 +545,7 @@ test('branch bars tick on an unchanged clock minute without another repository r
       now+=10_000
       await view.post('dashboard.inventoryChanged',directory)
       assert.equal(view.find(bar)?.props.value,target==='First PR' ? 56 : 47,target)
-      assert.ok(view.find({text:new RegExp('^'+target+'.*2 min left$')}))
+      assert.ok(view.find({text:target==='First PR' ? 'First PR ETA 2 min left' : '≈ 2 min left'}))
       assert.equal(reads,1)
     } finally {Date.now=clock;await view?.unmount()}
   }

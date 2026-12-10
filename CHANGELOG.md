@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.40
+
+- Branch progress bars have a white fill on a gray track in both themes. The primary ETA follows the percentage above the bar. An agent turn appears as a compact countdown, with its target and timing evidence available on hover or keyboard expansion.
+
 ## 0.1.39
 
 - Branch cards show one ETA or status beside the branch progress bar. Hover over the track for CI, review, dependencies, forecast ranges, sample counts and other available estimates. Keyboard users can expand the same details.

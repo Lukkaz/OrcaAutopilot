@@ -10,8 +10,11 @@ test('a branch track and its accessible value agree at both endpoints and while 
     try {
       assert.deepEqual(branchBars(view),[{label,value,details:[label,'Required CI passed']}])
       const boxes=view.findAll({type:'Box'}).map(node=>node.props)
-      if (!value) assert.ok(boxes.some(box=>box.background==='muted' && box.width==='100%'))
-      assert.deepEqual(boxes.filter(box=>box.background==='accent').map(box=>box.width),value ? [value+'%'] : [])
+      assert.ok(boxes.some(box=>box.direction==='row' && box.height===8 && box.width==='100%'))
+      assert.deepEqual(boxes.filter(box=>box.direction==='row' && box.height===6).map(box=>box.width),value ? [value+'%'] : [])
+      const images=view.findAll({type:'Image'}).map(node=>node.props)
+      assert.deepEqual(images.map(image=>image.src),value ? ['assets/branch-track.png','assets/branch-fill.png'] : ['assets/branch-track.png'])
+      assert.ok(images.every(image=>image.alt===''))
       assert.deepEqual(view.errors,[])
     } finally {await view.unmount()}
   }

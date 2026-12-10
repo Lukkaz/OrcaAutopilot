@@ -1,12 +1,20 @@
-import {Box, Markdown, Progress, Row, Text} from 'orca'
+import {Box, Image, Markdown, Progress, Row, Text} from 'orca'
 
 function escapeHtml(text:string) {
   return text.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')
 }
 
+// The host limits Box colors to theme tokens. Solid packaged swatches keep
+// this white fill and its contrasting rail consistent across themes.
+function stripe(src:string, width:`${number}%`, height:number) {
+  return <Box direction="row" align="stretch" width={width} height={height}>
+    <Image src={src} size="full" fit="cover" rounded alt=""/>
+  </Box>
+}
+
 export function branchHover(label:string, details:string[], value?:number, status?:string) {
   const lines=[...new Set([label,...details])]
-  if (status && lines.length===1) return <Text size="xs" muted>{status}</Text>
+  if (status===label && lines.length===1) return <Text size="xs" muted>{status}</Text>
   const escaped=lines.map(escapeHtml)
   const summary=escapeHtml(status ?? '')
   const disclosure=<Markdown key={status ? 'branch-status-details' : 'branch-progress-details'} content={'<details><summary title="'+escaped.join('&#10;')+'">'+summary+'</summary>'+
@@ -22,8 +30,11 @@ export function branchHover(label:string, details:string[], value?:number, statu
       <Row gap="none" align="center">
         <Box width={20} shrink={false}/>
         <Box grow minWidth={0} height={20} justify="center">
-          <Box width="100%" height={8} radius="full" background="muted">
-            {value!==undefined && value>0 && <Box width={`${value}%`} height={8} radius="full" background="accent" border="accent"/>}
+          <Box width="100%" height={8}>
+            <Box height={0} shrink={false}>{stripe('assets/branch-track.png','100%',8)}</Box>
+            {value!==undefined && value>0 && <Box height={8} justify="center">
+              {stripe('assets/branch-fill.png',`${value}%`,6)}
+            </Box>}
           </Box>
         </Box>
       </Row>
