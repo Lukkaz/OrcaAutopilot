@@ -108,6 +108,8 @@ export type NativeSession = {
   forecastUnavailable?: 'insufficient-history' | 'insufficient-tail'
 }
 
+export type SharedWorkspaces = {count:number | null; branches:string[]}
+
 export type ProjectInventory = {
   localStation?: {name:string; at:number}
   projects: {
@@ -122,6 +124,7 @@ export type ProjectInventory = {
     local: boolean
     hidden: boolean
     workspaces: number | null
+    workspaceLabels?: string[]
     localWorking?:number
     working: number | null
     waiting: number | null
@@ -180,6 +183,7 @@ declare module 'orca' {
     'dashboard.overview': { input:{projectId?:string; refresh?:boolean}|undefined; output: Overview }
     'dashboard.workspaceProject': { input:{workspaceId?:string}; output:string|null }
     'dashboard.inventory': { input:{refresh?:boolean}|undefined; output: ProjectInventory }
+    'dashboard.sharedWorkspaces': { input:{projectId:string}; output:SharedWorkspaces|null }
     'dashboard.studioReadiness': { input: TaskRepository; output: import('./studio').StudioReport }
     'dashboard.get': { input:{refresh?:boolean}|undefined; output: DashboardSnapshot }
     'dashboard.cleanupHistory': {output:readonly CollectionReceipt[]}

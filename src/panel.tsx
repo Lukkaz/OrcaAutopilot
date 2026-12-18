@@ -4,7 +4,7 @@ import {
 } from 'orca'
 import type { Overview, OverviewProject, ProjectInventory, IssuePreview, TaskRepository, AutomationMode, DashboardAction, DashboardSnapshot, DashboardTask, OperatorConfirmation, OperatorIntent } from './protocol'
 
-import type { Station } from './protocol'
+import type { SharedWorkspaces, Station } from './protocol'
 import type { RepositoryActivity } from './repository-activity'
 import { projectQueue, type ProjectQueueRow } from './project-queue'
 import { projectWorkEvidence } from './project-work-evidence'
@@ -18,7 +18,7 @@ import { contributors } from './contributors'
 import { collectRepositoryWork, mergedTotal, linkedPulls, repositoryWork, resetRepositoryView, restoreRepositoryView, syncRepositoryPages, type RepositorySource, type RepositoryWork } from './repository-work'
 import { matchesTasksReturn, type TasksReturnResult } from './tasks-navigation'
 
-type RepositoryRead = {projectId:string; activity?:RepositoryActivity; failure?:string; loading:boolean}
+type RepositoryRead = {projectId:string; activity?:RepositoryActivity; shared?:SharedWorkspaces|null; failure?:string; loading:boolean}
 // Reads (including event handlers) always see the newest observation. An atom
 // notification sends a full panel tree, so only publish when its contents change.
 function observations<T>() {
@@ -75,6 +75,18 @@ async function refreshRepository(id:string|null, invalidate=false, fresh=false) 
   const project=read(inventory)?.projects.find(p=>p.id===id)
   const previous=read(repositoryRead)
   const version=++repositoryVersion
+  if (id && project?.sharedServer && !project.hidden && !project.readOnly) {
+    readingRepository=panelVisible()
+    if (previous?.projectId!==id || fresh) repositoryStore.replace({projectId:id,loading:true})
+    if (!readingRepository) return
+    const shared=await plugin.request('dashboard.sharedWorkspaces',{projectId:id}).catch(()=>null)
+    if (version!==repositoryVersion || id!==read(selectedProject)) return
+    readingRepository=false
+    lastRepositoryRead=Date.now()
+    const result={projectId:id,loading:false,shared}
+    repositoryStore.replace(result,!samePayload(read(repositoryRead),result))
+    return
+  }
   if (!id || !eligibleRepository(project)) {
     readingRepository=false
     if (previous) {
@@ -140,6 +152,8 @@ let pendingProfile:string|null=null
 let lastOverviewRequest = 0
 let overviewVersion=0
 let observationsStarted=false
+let resumePanel:(()=>void)|undefined
+let awaitingReveal=false
 let overviewScope:string|null|undefined
 let loadedOverviewScope:string|null|undefined
 const activeRefreshMs = 60_000
@@ -345,7 +359,8 @@ function inventoryUpdate(value: ProjectInventory) {
     stationVisible(previous,lastInventoryAt)!==stationVisible(value,now)))
   lastInventoryAt=now
   if (read(inventoryError)) set(inventoryError,'')
-  const followup=observationsStarted && selected && eligibleRepository(before)!==eligibleRepository(after)
+  const followup=observationsStarted && selected && (eligibleRepository(before)!==eligibleRepository(after) ||
+    !!before?.sharedServer!==!!after?.sharedServer)
     ? refreshRepository(selected) : undefined
   syncFocusedProject?.()
   reconcileOperatorSelection()
@@ -382,7 +397,14 @@ function refreshManually() {
   const projectId=read(selectedProject)
   const active=read(manualRefresh)
   if (active?.projectId===projectId) return active.done
-  const reads=[refreshInventory(false,true)]
+  const directory=refreshInventory(false,true)
+  const reads=[directory]
+  if (read(projectSelection)?.inspectOnly?.sharedServer) {
+    const version=repositoryVersion
+    reads.push(Promise.resolve(directory).then(()=>{
+      if (version===repositoryVersion && projectId===read(selectedProject)) return refreshRepository(projectId,false,true)
+    }))
+  }
   if (!read(projectSelection)?.inspectOnly) reads.push(refreshOverview(true),refreshRepository(projectId,false,true),request(undefined,undefined,true))
   const done=Promise.allSettled(reads).then(()=>{
     if (read(manualRefresh)?.done===done) set(manualRefresh,null)
@@ -797,7 +819,10 @@ export function setup(ctx: PanelContext) {
     if (!readingOverview && (overviewScope!==read(selectedProject) || now-lastOverviewRequest >= (read(overviewError)?idleRefreshMs:interval))) void refreshOverview()
     const selected=read(selectedProject)
     const latest=read(repositoryRead)
-    if (selected && eligibleRepository(read(inventory)?.projects.find(p=>p.id===selected)) && !readingRepository &&
+    const project=read(inventory)?.projects.find(p=>p.id===selected)
+    if (selected && project?.sharedServer && !readingRepository &&
+        (!latest || latest.loading || now-lastRepositoryRead>=activeRefreshMs)) void refreshRepository(selected)
+    if (selected && eligibleRepository(project) && !readingRepository &&
         (!latest || latest.loading || now-lastRepositoryRead >= (latest.failure ? idleRefreshMs : interval))) void refreshRepository(selected)
   }
   let waking=false
@@ -819,7 +844,7 @@ export function setup(ctx: PanelContext) {
   let returning:Promise<TasksReturnResult|null>|undefined
   let starting=false
   function start() {
-    if (starting || observationsStarted || !panelVisible()) return
+    if (ctx!==operatorPanel || starting || observationsStarted || !panelVisible()) return
     starting=true
     const directory=refreshInventory()
     focus ??= followWorkspace(ctx,version,()=>{if (refreshAfterFocus) refreshDue()})
@@ -828,7 +853,7 @@ export function setup(ctx: PanelContext) {
     void Promise.all([returning,directory,focus.ready]).then(([back])=>{
       if (ctx.signal.aborted || operatorPanel!==ctx) return
       starting=false
-      if (!panelVisible()) return
+      if (observationsStarted || !panelVisible()) return
       observationsStarted=true
       const restored=back && version===returnVersion && Date.now()<back.expiresAt &&
         eligibleRepository(read(inventory)?.projects.find(p=>p.id===back.target.projectId)) &&
@@ -860,9 +885,18 @@ export function setup(ctx: PanelContext) {
       restoreRepositoryView(target,activity,back.issueContinuation,back.mergedContinuation)
     })
   }
+  awaitingReveal=!panelVisible()
+  resumePanel=()=>{
+    if (operatorPanel!==ctx || !panelVisible()) return
+    // Resolve the last workspace change buffered while hidden before
+    // scheduling any due reads for the previous project.
+    if (observationsStarted) syncFocusedProject?.()
+    refreshDue()
+  }
   start()
   return ()=>{
     if (operatorPanel!==ctx) return
+    resumePanel=undefined
     set(manualRefresh,null)
     syncFocusedProject=undefined
     pendingProfile=null
@@ -1401,7 +1435,10 @@ function displayProject(id:string|null,refresh=true) {
 }
 async function selectProject(id: string | null) {
   returnVersion++
-  if (id===read(selectedProject)) {set(projectMenu,null);return}
+  if (observationsStarted && id===read(selectedProject)) {set(projectMenu,null);return}
+  // A manual choice supersedes both startup focus and a pending Tasks return.
+  // The picker already has the directory needed for this read.
+  observationsStarted=true
   displayProject(id)
   if (!id || read(projectSelection)?.inspectOnly) return
   const coordinator = read(snapshot)
@@ -1775,9 +1812,51 @@ function projectPicker(projects: Project[], selected: string | null, unavailable
 let lastVisibleTree:ReturnType<typeof dashboardTree>|undefined
 export default function Panel() {
   // While hidden, subscribe only to visibility and retain the mounted controls.
-  if (operatorPanel && !read(operatorPanel.visible)) return lastVisibleTree ?? <Box key="autopilot"/>
+  if (operatorPanel && !read(operatorPanel.visible)) {
+    awaitingReveal=true
+    return lastVisibleTree ?? <Box key="autopilot"/>
+  }
+  // Visibility is reactive. Resume outside render without waiting for a
+  // worker heartbeat, including when the panel first mounted hidden.
+  if (awaitingReveal && resumePanel) {
+    awaitingReveal=false
+    void Promise.resolve().then(resumePanel)
+  }
   lastVisibleTree=dashboardTree()
   return lastVisibleTree
+}
+
+function sharedWorkspaceSummary(id:string) {
+  const latest=read(repositoryRead)
+  if (latest?.loading || latest?.projectId!==id) return <Spinner label="Reading shared workspaces"/>
+  const result=latest.shared
+  if (!result) return <Text muted>Could not verify workspaces on this server. Refresh to retry.</Text>
+  return <Stack gap="xs">
+    <Text>{result.count===null ? 'Partial workspace list' : result.count+(result.count===1?' workspace':' workspaces')}</Text>
+    {result.branches.map((branch,index)=><Text key={String(index)} size="sm">{branch}</Text>)}
+    <Text muted size="xs">GitHub activity requires a local Git checkout.</Text>
+  </Stack>
+}
+
+function workspaceSummary(project:Project,all:ProjectInventory,showIdle:boolean) {
+  if (project.hidden) return <Text muted>This project is hidden in Orca. Unhide it to view activity.</Text>
+  const git=eligibleRepository(project)
+  const active=all.nativeSessions?.filter(s=>s.projectId===project.id && s.local===project.local && s.state!=='done') ?? []
+  const extra=active.filter(s=>!git || !s.branch)
+  if (git && !extra.length && (!showIdle || active.length)) return null
+  const counts=[
+    project.workspaces===null ? 'Workspace count unknown' : project.workspaces+(project.workspaces===1?' workspace':' workspaces'),
+    project.working===null ? 'Agent count unknown' : project.working+' working',
+    project.waiting===null ? '' : project.waiting+' waiting'
+  ].filter(Boolean)
+  const rows=extra.length ? extra.slice(0,4).map(s=>(s.branch || s.workspaceName)+' · '+s.provider+' · '+s.state)
+    : project.workspaceLabels ?? []
+  return <Card title="Orca workspaces">
+    <Text>{counts.join(' · ')}</Text>
+    {rows.map((text,i)=><Text key={String(i)} size="sm">{text}</Text>)}
+    {project.partial && <Text muted size="xs">Some workspace activity could not be read. Refresh to retry.</Text>}
+    {!git && <Text muted size="xs">GitHub activity requires a local Git checkout.</Text>}
+  </Card>
 }
 
 function dashboardTree() {
@@ -1841,14 +1920,16 @@ function dashboardTree() {
     {read(inventoryError) && <Card title="Inventory unavailable"><Text>{read(inventoryError)}</Text></Card>}
     {selected && !all && read(inventoryLoading) && <Spinner label="Loading project inventory"/>}
     {selected && !project && !inspection && all && <Text muted>The current inventory does not include this project.</Text>}
+    {project && all && !inspection && (!tab || tab==='activity') &&
+      workspaceSummary(project,all,(!work.open.length && !work.issues.length && !work.merged.length) || !!work.unavailable || tab==='activity')}
     {sharedProject ? <Card title={sharedProject.kind==='git' ? 'Shared Git repository' : 'Shared folder'}>
       {project ? <>
         <Text>{sharedProject.name+' is shared by '+sharedProject.sharedServer+'.'}</Text>
-        <Text muted>Workspace and agent activity are unavailable in this view.</Text>
+        {sharedWorkspaceSummary(sharedProject.id)}
       </> : <Text muted>{sharedProject.name+' is unavailable on '+sharedProject.sharedServer+'.'}</Text>}
     </Card> : inspection ? <Card title={inspection.name}>
       <Text muted>{project ? 'Multiple checkouts share this registration ID.' : 'This checkout is unavailable.'}</Text>
-    </Card> : !data && (!tab || !project) && aggregateDashboard(all,current,selected,project)}
+    </Card> : !data && (!project || eligibleRepository(project)) && (!tab || !project) && aggregateDashboard(all,current,selected,project)}
     {data && !tab && <Stack key={project!.id} gap="md">
       {metricStrip(tasks,work,measured || !data.onboarded,true,project!.id,all,roster ?? undefined,queueTasksComplete(data,shared,at))}
       <Separator/>
