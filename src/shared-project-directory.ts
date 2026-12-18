@@ -5,8 +5,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import { promisify } from 'node:util'
 import { orcaExecutable } from './local-orca'
 import { record } from './native-chat-focus'
-import type { ProjectInventory } from './protocol'
-import { display } from './worker-observability'
+import type { ProjectInventory, SharedWorkspaces } from './protocol'
+import { display, displayBranch } from './worker-observability'
 
 type Directory = { projects: ProjectInventory['projects']; partial: boolean }
 type Query = (args: string[], timeout: number) => Promise<unknown>
@@ -14,9 +14,18 @@ type Folders = Parameters<typeof addPickerFolders>[0]
 type Route = {environmentId: string; repoId: string; path: string}
 type RouteHistory = {nextGeneration: string; generations: Map<string, string>}
 const directoryRoutes = new WeakMap<Directory, ReadonlyMap<string, Route>>()
+const workspaceReaders = new WeakMap<Route, () => Promise<SharedWorkspaces|null>>()
 
 export function sharedProjectRoutes(directory: Directory): ReadonlyMap<string, Route> {
   return directoryRoutes.get(directory) ?? new Map()
+}
+
+// Only a live, verified directory can supply CLI selectors. The panel sends
+// the opaque picker ID, never an environment, repository selector or path.
+export async function readSharedWorkspaces(directory:Directory, projectId:string) {
+  const route=directoryRoutes.get(directory)?.get(projectId)
+  const read=route && workspaceReaders.get(route)
+  return read ? read().catch(()=>null) : null
 }
 
 const maxBytes = 48 * 1024
@@ -99,6 +108,34 @@ async function confirmsRuntime(query: Query, serverId: string, runtimeId: string
   } catch { return false }
 }
 
+async function workspacePreview(query:Query, route:Route, runtimeId:string, scope:string, id:string):Promise<SharedWorkspaces|null> {
+  const target=['--environment',route.environmentId]
+  const response=await query(['worktree','list',...target,'--repo','id:'+route.repoId,'--limit','40'],3000)
+  if (listingRuntime(response)!==runtimeId || !record(response) || !record(response.result)) return null
+  const hosts=response.result.hostScope
+  if (!record(hosts) || !Array.isArray(hosts.hostIds) || !hosts.hostIds.includes('local')) return null
+  const worktrees=list(response,'worktrees')
+  // The picker directory is cached. A removed, moved or reused registration
+  // cannot authorize the preview, even on the same running server.
+  const latest=await query(['repo','list',...target],2000)
+  if (listingRuntime(latest)!==runtimeId) return null
+  const repos=list(latest,'repos')
+  const matches=repos.rows.filter(row=>record(row) && row.id===route.repoId)
+  const repo=matches[0]
+  if (repos.partial || matches.length!==1 || !record(repo) || repo.hiddenAt!=null || repo.hidden===true ||
+      repoHost(repo)!=='local' || repo.path!==route.path || projectedId(scope,repo,String(repo.kind ?? 'git'),'local')!==id) return null
+  const branches=new Set<string>()
+  let count=0
+  for (const row of worktrees.rows) {
+    if (!record(row) || row.repoId!==route.repoId || row.hostId!=='local') return null
+    if (row.isArchived===true) continue
+    count++
+    const {branch}=displayBranch(row.branch)
+    if (branch && branches.size<4) branches.add(branch)
+  }
+  return {count:worktrees.partial ? null : count,branches:[...branches]}
+}
+
 async function readDirectory(query: Query, now: () => number, history: RouteHistory): Promise<Directory> {
   const deadline = now() + scanTimeout
   // The saved directory is local to the CLI. Endpoints and pairing details stay out of the inventory.
@@ -170,8 +207,10 @@ async function readDirectory(query: Query, now: () => number, history: RouteHist
             workspaces:null,working:null,waiting:null,partial:true}
           if (host === null) partial = true
           folders.push({project, path: repo.path, host: host && JSON.stringify([hostScope, host])})
-          if (confirmed && !ambiguous.has(repo.id) && host === 'local' && routePath(repo.path)) {
-            routes.set(project.id, {environmentId: serverId, repoId: repo.id, path: repo.path})
+          if (confirmed && runtimeId && !repos.partial && !ambiguous.has(repo.id) && host === 'local' && routePath(repo.path)) {
+            const route={environmentId: serverId, repoId: repo.id, path: repo.path}
+            routes.set(project.id,route)
+            workspaceReaders.set(route,()=>workspacePreview(query,route,runtimeId,scope,id))
           }
         }
         listings.set(serverId, folders)

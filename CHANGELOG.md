@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.41
+
+- Opening the sidebar starts discovery immediately. Selecting a project loads its dashboard even while Orca is resolving the previous workspace.
+- The dashboard shows available Orca workspaces when GitHub or agent activity is missing. Folders and remote projects show their own workspace details, including a read-only branch preview for verified paired checkouts.
+
 ## 0.1.40
 
 - Branch progress bars have a white fill on a gray track in both themes. The primary ETA follows the percentage above the bar. An agent turn appears as a compact countdown, with its target and timing evidence available on hover or keyboard expansion.

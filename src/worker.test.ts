@@ -11,7 +11,8 @@ test('the worker groups proven native runtime and paired checkouts and preserves
   const repo={displayName:'Atlas',kind:'git',path}
   const shared=createSharedProjectReader(async args=>({ok:true,_meta:{runtimeId},result:args[0]==='environment' ?
     {environments:[{id:'north',name:'North',runtimeId}]} : args[0]==='status' ?
-    {target:{kind:'environment',environment:'north'},runtime:{runtimeId,reachable:true}} : {repos:[
+    {target:{kind:'environment',environment:'north'},runtime:{runtimeId,reachable:true}} : args[0]==='worktree' ?
+    {hostScope:{hostIds:['local']},worktrees:[{hostId:'local',repoId:'repo',branch:'refs/heads/test'}]} : {repos:[
       {...repo,id:'repo'}, {...repo,id:'copy',displayName:'Copy'}, {...repo,id:'different',displayName:'Other',path:'/other/studio/atlas'},
       {...repo,id:'nested',displayName:'Nested',executionHostId:'ssh:north'}, {...repo,id:'folder',displayName:'Folder',kind:'folder'},
       {...repo,id:'visible',displayName:'Visible',path:'/private/hidden'}
@@ -50,6 +51,9 @@ test('the worker groups proven native runtime and paired checkouts and preserves
     assert.ok(repeated.every(p=>p.readOnly && p.working===null && !p.pickerAliasOf))
     assert.equal(groups.get('native-alias'),'native')
     assert.equal(groups.get(paired.get('Atlas')!),'native')
+    assert.deepEqual(await worker.request('dashboard.sharedWorkspaces',{projectId:paired.get('Atlas')!}),{count:1,branches:['test']})
+    assert.equal(await worker.request('dashboard.sharedWorkspaces',{projectId:'native'}),null)
+    assert.equal(await worker.request('dashboard.sharedWorkspaces',{projectId:paired.get('Nested')!}),null)
     assert.equal(groups.get(paired.get('Copy')!),'native')
     assert.equal(groups.get('hidden'),paired.get('Visible'))
     for (const id of ['ssh','another',...['Other','Nested','Folder'].map(name=>paired.get(name)!)]) assert.equal(groups.get(id),id)

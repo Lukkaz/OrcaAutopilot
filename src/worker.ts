@@ -7,7 +7,7 @@ import { observedTasks, projectStations, readOverview, teamSources, type Station
 import { inspectStudio } from './studio'
 import type { ProjectInventory } from './protocol'
 import { linkedPullRepository, nativeRuntimeCheckout, projectPresenceInventory, readNativeDirectory, readProjectInventory, readWorkspaceProject } from './project-inventory'
-import { createSharedProjectReader, sharedProjectRoutes } from './shared-project-directory'
+import { createSharedProjectReader, readSharedWorkspaces, sharedProjectRoutes } from './shared-project-directory'
 import {readLinkedIssueBinder} from './linked-issue-progress'
 import {createCollectionScheduler} from './collection-scheduler'
 import {readIssued} from './pr-forecast-journal'
@@ -1309,6 +1309,10 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
   const canShareAgentInventory=()=>orca.grantedCapabilities.includes('workspace:read') && orca.grantedCapabilities.includes('agent:read')
   orca.panels.handle('dashboard.workspaceProject',({workspaceId})=>readWorkspaceProject(orca,workspaceId))
   const sharedDirectory=adapters.sharedProjectReader?.()
+  orca.panels.handle('dashboard.sharedWorkspaces',async ({projectId})=>{
+    if (!sharedDirectory || !orca.grantedCapabilities.includes('workspace:read')) return null
+    return readSharedWorkspaces(await sharedDirectory(),projectId)
+  })
   orca.panels.handle('dashboard.inventory', async input => {
     lastPanelRead=Date.now()
     if (input?.refresh===true) linksExpire=0

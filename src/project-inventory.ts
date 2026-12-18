@@ -154,6 +154,7 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
   const incomplete = !listing || listing.truncated
   const entries=[...directory.projects.map(row=>({row,id:row.id})),...directory.readOnly]
   const projects:Project[]=[]
+  const hosts=new Map<Project,string|null>()
   const byId=new Map<string,Project|null>()
   for (const {row,id} of entries) {
     const {name,kind,hostId,hidden,path}=row
@@ -163,6 +164,7 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
     if (server) project.pickerServer=server
     if (id!==row.id) project.readOnly=true
     projects.push(project)
+    hosts.set(project,knownHost(hostId))
     byId.set(row.id,byId.has(row.id) ? null : project)
     if (hostId?.startsWith('runtime:') && hostId!=='runtime:unresolved-owner') {
       runtimeCheckouts.set(project,{host:hostId,path})
@@ -187,6 +189,7 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
     readPull?:()=>Promise<NativeSession['linkedIssue']>}[] = []
   const owners = workspaceOwners(listing.workspaces)
   const workspaceIds = new Set<string>()
+  const labels=new Map<Project,string[]>()
   const duplicateWorkspaces = new Set<string>()
   const uncertain=new Set<string>()
   let nativeSessionsPartial = false
@@ -223,6 +226,16 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
       continue
     }
     const {branch}=workspace.kind==='worktree' ? displayBranch(workspace.branch) : {}
+    // A terminal can close between workspace.list and agents.list. Keep the
+    // independently observed checkout even when agent counts become unknown.
+    if (!localOnly && !project.hidden && !project.readOnly && workspace.hostId && hosts.get(project)===workspace.hostId) {
+      const text=branch || label(workspace.name,120)
+      const names=labels.get(project) ?? []
+      if (text && names.length<4 && !names.includes(text)) {
+        names.push(text)
+        labels.set(project,names)
+      }
+    }
     jobs.push({project, workspaceId: workspace.id, workspaceName: label(workspace.name, 120) || 'Workspace', branch,
       forecastEligible, ...(forecastEligible && branch && (workspace.branch===branch || workspace.branch==='refs/heads/'+branch) ? {checkoutPath:workspace.path} : {}),
       readPull: forecastEligible && branch && !listing.truncated && !directory.truncated && bindIssue?.pull
@@ -360,6 +373,13 @@ async function scanInventory(orca: OrcaWorkerApi, history?: NativeTurnHistory, r
       trimSessions(index)
       break
     }
+  }
+  // Spend only leftover transport space so workspace previews never displace sessions.
+  for (const [project,names] of labels) {
+    const cost=Buffer.byteLength(JSON.stringify({workspaceLabels:names}))
+    if (bytes+cost>160*1024) continue
+    bytes+=cost
+    project.workspaceLabels=names
   }
   const result = {projects, ...(localStation ? {localStation} : {}), partial, directoryPartial, nativeSessions, nativeSessionsPartial: partial || nativeSessionsPartial}
   if (!incomplete && !directoryPartial) {

@@ -127,6 +127,64 @@ test('visible native work keeps one-minute refresh when repository history is pa
   } finally {Date.now=clock;await view?.unmount()}
 })
 
+test('explicit selection reads the requested project before startup focus settles',async()=>{
+  let release!:()=>void
+  const focus=new Promise<void>(resolve=>{release=resolve})
+  const reads:string[]=[]
+  const second={...local,id:'two',name:'Second'}
+  const view=await mount(panel,{visible:false,host:mockHost({requests:{
+    'dashboard.inventory':()=>({...inventory,projects:[local,second]}),
+    'dashboard.get':()=>({...fresh,status:'Running'}),
+    'dashboard.workspaceProject':async()=>{await focus;return local.id},
+    'dashboard.overview':()=>({observedAt:Date.now(),projects:[],partial:false}),
+    'dashboard.repositoryActivity':({projectId})=>{reads.push(projectId);return ordinary()}
+  }})})
+  try {
+    const opening=view.setVisible(true)
+    await new Promise<void>(resolve=>setImmediate(resolve))
+    const wake=view.post('dashboard.inventoryWake',null)
+    await new Promise<void>(resolve=>setImmediate(resolve))
+    const selection=chooseProject(view,'Second')
+    await new Promise<void>(resolve=>setImmediate(resolve))
+    const immediate=[...reads]
+    release()
+    await Promise.all([opening,wake,selection])
+    assert.deepEqual(immediate,['two'])
+    assert.ok(view.find({text:/Restore Windows cache/}))
+    assert.equal(view.valueOf(projectSelect),'project:two')
+    assert.deepEqual(reads,['two'])
+  } finally {release();await view.unmount()}
+})
+
+test('workspace activity stays scoped across GitHub failure, remote Git and folders',async()=>{
+  const remote={...local,id:'remote',name:'Remote',local:false}
+  const folder={...local,id:'folder',name:'Notes',kind:'folder' as const,workspaceLabels:['Design notes']}
+  const projects=[{...local,working:null,waiting:null,partial:true,workspaceLabels:['fix/sidebar']},remote,folder]
+  const nativeSessions=[{projectId:'remote',workspaceId:'w',workspaceName:'Build',local:false,branch:'release-test',
+    provider:'codex',state:'working' as const,terminalId:null,title:null}]
+  const reads:string[]=[]
+  const view=await mount(panel,{host:mockHost({requests:{
+    'dashboard.inventory':()=>({projects,partial:true,nativeSessions}),
+    'dashboard.get':()=>fresh,'dashboard.workspaceProject':()=>null,
+    'dashboard.overview':()=>({observedAt:Date.now(),projects:[],partial:false}),
+    'dashboard.repositoryActivity':({projectId})=>{reads.push(projectId);throw new Error('GitHub offline')}
+  }})})
+  try {
+    await view.select(projectSelect,'project:one')
+    assert.ok(view.find({type:'Text',text:/fix\/sidebar/}))
+    assert.ok(view.find({type:'Text',text:/GitHub offline/}))
+    await view.select(projectSelect,'project:remote')
+    assert.ok(view.find({type:'Text',text:/release-test.*working/}))
+    assert.equal(view.find({text:/fix\/sidebar/}),null)
+    await view.select(projectSelect,'project:folder')
+    assert.ok(view.find({type:'Text',text:/Design notes/}))
+    assert.equal(view.find({text:/release-test/}),null)
+    await view.press(activityButton)
+    assert.ok(view.find({type:'Text',text:/Design notes/}))
+    assert.deepEqual(reads,['one'])
+  } finally {await view.unmount()}
+})
+
 test('a hidden mount defers discovery and a quiet selected project waits five minutes between reads',async()=>{
   const clock=Date.now
   let now=clock()
@@ -149,6 +207,7 @@ test('a hidden mount defers discovery and a quiet selected project waits five mi
     await view.post('dashboard.inventoryWake',null)
     assert.deepEqual(calls,{overview:0,work:0,get:0,back:0})
     await view.setVisible(true)
+    assert.deepEqual(calls,{overview:1,work:1,get:1,back:1})
     await view.post('dashboard.inventoryWake',null)
     assert.deepEqual(calls,{overview:1,work:1,get:1,back:1})
     now+=299_999
@@ -709,7 +768,9 @@ test('a hidden panel stays quiet for 90 minutes and restores current state and w
     assert.deepEqual(calls,[undefined])
     assert.equal(renders,before)
     await view.post('dashboard.changed',{...fresh,revision:1,controls:[]})
-    await view.setVisible(true)
+    const reveal=view.setVisible(true)
+    await new Promise<void>(resolve=>setImmediate(resolve))
+    assert.deepEqual(calls,[undefined,'last'])
     assert.ok((view.find(projectSelect)!.props.options as {label:string}[]).some(p=>p.label==='Example 180'))
     assert.ok(view.find({text:'Emergency stop'}))
     const waking=view.post('dashboard.inventoryWake',null)
@@ -717,7 +778,7 @@ test('a hidden panel stays quiet for 90 minutes and restores current state and w
     await new Promise(resolve=>setTimeout(resolve,0))
     assert.deepEqual(scopes,{overview:[],repository:[]})
     release()
-    await waking
+    await Promise.all([reveal,waking])
     await new Promise(resolve=>setTimeout(resolve,0))
     assert.deepEqual(scopes,{overview:['two'],repository:['two']})
     assert.deepEqual(calls,[undefined,'last'])
@@ -770,6 +831,7 @@ test('repository identity changes while hidden defer rendering and refresh the c
     assert.equal(renders,before)
     assert.equal(reads,previousReads)
     await view.setVisible(true)
+    assert.equal(reads,previousReads+1)
     await view.post('dashboard.inventoryWake',null)
     assert.equal(reads,previousReads+1)
     assert.ok(view.find({text:'Emergency stop'}))
@@ -1426,6 +1488,34 @@ test('origin replacement removes the previous repository from All and the select
   assert.ok(view.find({text:'Newly verified origin'}))
   assert.deepEqual(view.errors,[])
   await view.unmount()
+})
+
+test('shared previews refresh only for the selected checkout and clear on disconnect',async()=>{
+  const shared={...local,id:'paired:orchard',name:'Orchard',local:false,sharedServer:'Studio'}
+  const directory={projects:[local,shared],partial:false}
+  const ids:string[]=[]
+  const view=await mount(panel,{host:mockHost({requests:{
+    'dashboard.inventory':()=>directory,'dashboard.get':()=>fresh,'dashboard.workspaceProject':()=>null,
+    'dashboard.overview':()=>({observedAt:Date.now(),projects:[],partial:false}),
+    'dashboard.sharedWorkspaces':({projectId})=>{
+      ids.push(projectId)
+      return {count:2,branches:['studio-branch-'+ids.length]}
+    }
+  }})})
+  try {
+    assert.deepEqual(ids,[])
+    await chooseProject(view,'Orchard (Studio)')
+    assert.ok(view.find({type:'Text',text:'studio-branch-1'}))
+    await view.press({label:'Refresh'})
+    assert.ok(view.find({type:'Text',text:'studio-branch-2'}))
+    await view.post('dashboard.inventoryChanged',inventory)
+    assert.equal(view.find({text:/studio-branch/}),null)
+    await view.post('dashboard.inventoryChanged',directory)
+    assert.ok(view.find({type:'Text',text:'studio-branch-3'}))
+    await chooseProject(view,'All')
+    assert.equal(view.find({text:/studio-branch/}),null)
+    assert.deepEqual(ids,[shared.id,shared.id,shared.id])
+  } finally {await view.unmount()}
 })
 
 test('shared server projects can be selected and searched by server without changing the local coordinator', async () => {

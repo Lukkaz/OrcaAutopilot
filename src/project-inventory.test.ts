@@ -17,6 +17,22 @@ const workspaces = Array.from({length: 76}, (_, i) => ({
   id: 'w' + i, projectId: 'p' + Math.min(i,74), project: 'Studio', path: '/private/worktree'
 }))
 
+test('failed agent lookups preserve bounded workspace labels without paths or conflicting owners',async()=>{
+  const rows=['fix/sidebar','fix/sidebar','next','three','four','five'].map((branch,i)=>({
+    id:'w'+i,projectId:'p0',kind:'worktree',branch:'refs/heads/'+branch,hostId:'local',path:'/private/path'}))
+  const inventory=await readProjectInventory(mock(async method=>{
+    if (method==='project.list') return {projects:projects.slice(0,2),truncated:false}
+    if (method==='workspace.list') return {truncated:false,workspaces:[
+      {...rows[0],id:'collision',branch:'private'}, {...rows[0],id:'collision',projectId:'p1'},
+      {...rows[0],id:'other',hostId:'ssh:elsewhere',branch:'wrong-host'}, ...rows]}
+    throw new Error('selector_not_found')
+  }))
+  assert.deepEqual(inventory.projects[0].workspaceLabels,['fix/sidebar','next','three','four'])
+  assert.equal(inventory.projects[0].working,null)
+  assert.equal(inventory.projects[1].workspaceLabels,undefined)
+  assert.ok(!JSON.stringify(inventory).includes('/private/path'))
+})
+
 test('local working agents are counted before the session cap and exclude a paired workspace and duplicate terminal',async()=>{
   const inventory=await readProjectInventory(mock(async(method,input)=>{
     if (method==='project.list') return {projects:[projects[0]],truncated:false}

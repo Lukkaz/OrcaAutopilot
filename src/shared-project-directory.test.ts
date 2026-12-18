@@ -1,11 +1,45 @@
 import {assert, test} from 'orca/testing'
-import {createSharedProjectReader, sharedProjectRoutes} from './shared-project-directory'
+import {createSharedProjectReader, readSharedWorkspaces, sharedProjectRoutes} from './shared-project-directory'
 
 const ok = (result: object) => ({ok: true, result})
 const env = (id: string, name = id) => ({id, name})
 const orchard = {id: 'orchard-id', displayName: 'Orchard', kind: 'git', path: '/private/checkout'}
 const runtimeA = '95ea6d70-ce57-4039-8620-dbd30e638fbb'
 const runtimeB = '4293e9af-a794-4f5c-b9f1-284e76fa1502'
+
+test('workspace previews require the same runtime, checkout and server-local worktrees',async()=>{
+  const calls:string[][]=[]
+  const row={repoId:orchard.id,hostId:'local',path:'/private/worktree',branch:'refs/heads/review'}
+  let runtimeId=runtimeA, repo=orchard, truncated=false, worktree=row
+  const read=createSharedProjectReader(async args=>{
+    calls.push(args)
+    const result=args[0]==='environment' ? {environments:[env('studio')]} :
+      args[0]==='repo' ? {repos:[repo]} : args[0]==='status' ?
+      {target:{kind:'environment',environment:'studio'},runtime:{runtimeId,reachable:true}} :
+      {hostScope:{hostIds:['local']},truncated,worktrees:[worktree,{...row,isArchived:true,branch:'archive'}]}
+    return {...ok(result),_meta:{runtimeId}}
+  })
+  const directory=await read()
+  const id=directory.projects[0].id
+  calls.length=0
+  assert.equal(await readSharedWorkspaces(directory,orchard.id),null)
+  assert.equal(await readSharedWorkspaces(JSON.parse(JSON.stringify(directory)),id),null)
+  assert.equal(calls.length,0)
+  assert.deepEqual(await readSharedWorkspaces(directory,id),{count:1,branches:['review']})
+  assert.deepEqual(calls[0],['worktree','list','--environment','studio','--repo','id:'+orchard.id,'--limit','40'])
+  truncated=true
+  assert.deepEqual(await readSharedWorkspaces(directory,id),{count:null,branches:['review']})
+  worktree={...row,hostId:'ssh:other'}
+  assert.equal(await readSharedWorkspaces(directory,id),null)
+  worktree={...row,repoId:'other'}
+  assert.equal(await readSharedWorkspaces(directory,id),null)
+  worktree=row
+  repo={...orchard,path:'/another/checkout'}
+  assert.equal(await readSharedWorkspaces(directory,id),null)
+  repo=orchard
+  runtimeId=runtimeB
+  assert.equal(await readSharedWorkspaces(directory,id),null)
+})
 
 test('selecting a paired registration survives collisions and never transfers to a replacement checkout', async () => {
   const local = {...orchard, displayName: 'Local'}
