@@ -45,7 +45,7 @@ async function run(read:(id:string)=>Promise<RepositoryActivity>,check:(view:Awa
 
 test('delivery uses terminal event times, compares valid deadlines and clears on a project switch',async()=>{
   await run(async id=>sample(id),async view=>{
-    assert.ok(view.find({type:'Heading',text:'Orca Workstream'}))
+    assert.ok(view.find({type:'Heading',text:'Workstream for Orca'}))
     assert.ok(view.find({type:'Text',text:'1 open issue · 1 open PR'}))
     assert.ok(view.find({type:'Text',text:'6 issues completed in 28 days'}))
     assert.ok(view.find({type:'Text',text:/Issue forecast · 23\s*–\s*26 Dec 2026 UTC/}))

@@ -1579,7 +1579,7 @@ function aggregateDashboard(all:ProjectInventory|null,coordinator:DashboardSnaps
       const merged=isMerged(task)
       const owner=project.claims.find(c=>'#'+c.issue===task.issue && c.expiresAt>Date.now())?.developer
       pipelineRows.push({key,owner,task,projectId:project.projectId,repository:project.repository,
-        detail:['Orca Workstream',project.repository+' '+task.issue,owner].filter(Boolean).join(' \u00b7 '),
+        detail:['Workstream for Orca',project.repository+' '+task.issue,owner].filter(Boolean).join(' \u00b7 '),
         priority:merged?4:task.stage==='blocked' || /fail|blocked/i.test(task.state)?0:task.stage==='review' || /approval/i.test(task.state)?1:2,
         state:merged?'Merged':task.state.charAt(0).toUpperCase()+task.state.slice(1).toLowerCase().replace(/_/g,' '),tone:merged?'success':stageTones[task.stage]})
     }
@@ -1595,7 +1595,7 @@ function aggregateDashboard(all:ProjectInventory|null,coordinator:DashboardSnaps
         observed.push(task)
         reportedTasks.push(task)
         pipelineRows.push({key,task,projectId:project.projectId,repository:project.repository,owner:claim.developer,
-          detail:'Orca Workstream · '+project.repository+' '+issue+' · '+claim.developer,state:'Claimed',tone:'accent'})
+          detail:'Workstream for Orca · '+project.repository+' '+issue+' · '+claim.developer,state:'Claimed',tone:'accent'})
       }
     }
   }
@@ -1911,7 +1911,7 @@ function dashboardTree() {
   return <Box key="autopilot" gap="md" padding="md" border radius="lg" background="card">
     <Stack key="dashboard-header" gap="sm">
       <Row justify="between" align="center" gap="xs" wrap>
-        <Row gap="sm" align="center">{glyph('assets/autopilot.png',28)}<Heading>Orca Workstream</Heading></Row>
+        <Row gap="sm" align="center">{glyph('assets/autopilot.png',28)}<Heading>Workstream for Orca</Heading></Row>
         <Row gap="xs" align="center">
           {project && !inspection && <Button variant="ghost" size="sm" icon={tab?undefined:'activity'}
             onPress={()=>{
@@ -1972,7 +1972,7 @@ function dashboardTree() {
     {data && intent && tab && ['start','pause','finishOnboarding','sync'].includes(tab) && <Stack gap="sm">
       <Heading level={2}>{project!.name}</Heading>
       {tab==='start' && <Text>Starting claims ready issues and can launch agents and publish draft pull requests.</Text>}
-      {tab==='finishOnboarding' && <Text>Allow Orca Workstream to read designated issues and shared activity for this repository.</Text>}
+      {tab==='finishOnboarding' && <Text>Allow Workstream for Orca to read designated issues and shared activity for this repository.</Text>}
       {tab==='sync' && data.status==='Running' && <Button disabled={pending} onPress={()=>confirmOperator(intent)}>Sync now</Button>}
       {data.controls.map(type=>type===tab && <Button key={type} disabled={pending} onPress={()=>confirmOperator(intent)}>{controlLabels[type]}</Button>)}
     </Stack>}

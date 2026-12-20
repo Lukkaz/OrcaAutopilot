@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+- Renamed the plugin to **Workstream for Orca** to meet the community catalog naming rule. Existing installations keep the same ID, settings, commands and history.
+
 ## 0.2.0
 
 - Autopilot for Orca is now **Orca Workstream**. The existing `lukkaz.autopilot` installation, commands, settings, coordination records and permissions carry forward.

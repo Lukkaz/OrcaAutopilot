@@ -8,7 +8,7 @@ import { orcaExecutable } from './local-orca'
 
 const kinds: OperatorKind[] = ['createIssue','designate','readiness','mode','start','pause','sync','finishOnboarding','presence']
 const panelId = 'autopilot'
-const selectAgain = 'Open Orca Workstream, select one visible local GitHub project, then run the command again.'
+const selectAgain = 'Open Workstream for Orca, select one visible local GitHub project, then run the command again.'
 
 // The host command API can run built-in actions. Revealing a specific contribution is a CLI operation.
 async function revealPanel(signal: AbortSignal) {
@@ -17,14 +17,14 @@ async function revealPanel(signal: AbortSignal) {
     const {stdout} = await promisify(execFile)(orcaExecutable(), ['plugin',...args,'--environment','local','--json'],
       {signal,timeout:5000,windowsHide:true,maxBuffer:2*1024*1024})
     const result = JSON.parse(stdout)
-    if (result.ok !== true) throw new Error('Orca could not show the Orca Workstream panel.')
+    if (result.ok !== true) throw new Error('Orca could not show the Workstream for Orca panel.')
     return result.result
   }
   // The publisher varies for a Git installation and a folder installation. Never guess which copy to open.
   const list = await run(['list'])
   const matches = list.plugins.filter((p:{pluginKey:string;status:string;panels:{id:string}[]}) =>
     p.pluginKey.endsWith('.'+manifest.id) && ['running','idle'].includes(p.status) && p.panels.some(panel=>panel.id===panelId))
-  if (matches.length !== 1) throw new Error('Orca could not identify one enabled Orca Workstream installation.')
+  if (matches.length !== 1) throw new Error('Orca could not identify one enabled Workstream for Orca installation.')
   const key = matches[0].pluginKey
   const result = await run(['open',key,'--panel',panelId])
   if (result.kind !== 'panel' || result.pluginKey !== key || result.panelId !== panelId) throw new Error(selectAgain)
@@ -111,7 +111,7 @@ export function registerOperatorCommands(orca:OrcaWorkerApi, operations:Operatio
     try {
       orca.panels.post('operator.open',intent,{panel})
       if (!await delivered || !stillCurrent()) throw new Error(selectAgain)
-      return 'Opened in Orca Workstream for '+selection.repository.fullName+'.'
+      return 'Opened '+selection.repository.fullName+' in Workstream for Orca.'
     } catch (error) {
       if (grant===issued) {
         revoke()

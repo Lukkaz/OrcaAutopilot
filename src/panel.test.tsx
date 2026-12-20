@@ -2440,7 +2440,7 @@ test('locked coordinator leaves other projects inspectable and All targets emerg
   assert.equal(view.find({type:'Button',text:'Manage project'}),null)
   assert.equal(view.find({type:'Collapsible',label:'Project details'}),null)
   assert.ok(view.find({text:/Restore Windows cache/}))
-  assert.equal(view.find({text:'7 Orca Workstream roles assigned'}),null)
+  assert.equal(view.find({text:'7 Workstream for Orca roles assigned'}),null)
   assert.equal(view.find({text:'Settings'}),null)
   await view.press(backToDashboard)
   await chooseProject(view,'Remote folder')

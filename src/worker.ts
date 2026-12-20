@@ -794,7 +794,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       check('Configured agents', !missing.length, !result.cliAgents ? 'Orca agent inventory unavailable.' :
         missing.length ? 'Enable in Orca Settings → Agents: ' + missing.join(', ') : 'Configured agents are available on this Orca host.')
       check('Required CI checks', result.requiredChecks.length > 0, result.requiredChecks.join(', ') ||
-        'Add the exact CI job names to .autopilot/config.json before starting. Run Orca Workstream: Inspect studio readiness from the command palette.')
+        'Add the exact CI job names to .autopilot/config.json before starting. Run Workstream for Orca: Inspect studio readiness from the command palette.')
       const required = ['storage:own', 'workspace:read', 'workspace:create', 'agent:read', 'agent:launch', 'terminal:send']
       const consented = required.every(cap => orca.grantedCapabilities.includes(cap))
       for (const cap of required) {
@@ -1016,7 +1016,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       if (!operationTarget || !sameRepository(operationTarget,target) ||
           (kind!=='finishOnboarding' && kind!=='presence' && !view.onboarded) ||
           await adapters.identity(target.fullName)!==target.nodeId || await selected(state)!==target.fullName)
-        throw new Error('The selected repository changed or discovery is incomplete. Refresh Orca Workstream and select the project again.')
+        throw new Error('The selected repository changed or discovery is incomplete. Refresh Workstream for Orca and select the project again.')
       const available = kind==='createIssue' || kind==='designate' ? !!view.issueRepository :
         kind==='presence' ? !!view.presence : kind==='mode' ? view.settingsEditable :
         kind==='sync' ? view.status==='Running' : kind==='readiness' || view.controls.includes(kind)

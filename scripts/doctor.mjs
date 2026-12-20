@@ -9,7 +9,7 @@ if (args.length > 1 || (args.length && args[0] !== '--json')) {
   if (args[0] === '--json') {
     console.log(JSON.stringify(report, null, 2))
   } else {
-    console.log('Orca Workstream version', report.pluginVersion ?? 'unknown')
+    console.log('Workstream for Orca version', report.pluginVersion ?? 'unknown')
     for (const [name, present] of Object.entries(report.executables)) {
       console.log(name, present ? 'present' : 'missing')
     }

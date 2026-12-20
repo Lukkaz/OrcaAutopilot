@@ -1,8 +1,8 @@
 {
   "manifestVersion": 2,
   "id": "autopilot",
-  "name": "Orca Workstream",
-  "version": "0.2.0",
+  "name": "Workstream for Orca",
+  "version": "0.2.1",
   "description": "Track GitHub issues, PRs, delivery forecasts and blockers. Coordinate agents and clean up eligible merged branches.",
   "engines": {
     "orca": ">=1.4.287"
@@ -13,20 +13,20 @@
   "contributes": {
     "events": [{ "on": "agent.status.changed" }],
     "commands": [
-      { "id": "operator.createIssue", "title": "Orca Workstream: Create GitHub issue" },
-      { "id": "operator.designate", "title": "Orca Workstream: Designate issue ready" },
-      { "id": "operator.readiness", "title": "Orca Workstream: Inspect studio readiness" },
-      { "id": "operator.mode", "title": "Orca Workstream: Choose automation mode" },
-      { "id": "operator.sync", "title": "Orca Workstream: Sync scheduler" },
-      { "id": "operator.start", "title": "Orca Workstream: Start scheduler" },
-      { "id": "operator.pause", "title": "Orca Workstream: Pause scheduler" },
-      { "id": "operator.finishOnboarding", "title": "Orca Workstream: Finish read-only setup" },
-      { "id": "operator.presence", "title": "Orca Workstream: Set workstation presence" }
+      { "id": "operator.createIssue", "title": "Workstream for Orca: Create GitHub issue" },
+      { "id": "operator.designate", "title": "Workstream for Orca: Designate issue ready" },
+      { "id": "operator.readiness", "title": "Workstream for Orca: Inspect studio readiness" },
+      { "id": "operator.mode", "title": "Workstream for Orca: Choose automation mode" },
+      { "id": "operator.sync", "title": "Workstream for Orca: Sync scheduler" },
+      { "id": "operator.start", "title": "Workstream for Orca: Start scheduler" },
+      { "id": "operator.pause", "title": "Workstream for Orca: Pause scheduler" },
+      { "id": "operator.finishOnboarding", "title": "Workstream for Orca: Finish read-only setup" },
+      { "id": "operator.presence", "title": "Workstream for Orca: Set workstation presence" }
     ],
     "panels": [
       {
         "id": "autopilot",
-        "title": "Orca Workstream",
+        "title": "Workstream for Orca",
         "icon": {
           "path": "M5 2h5a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z M7 11v4a3 3 0 0 0 3 3h3 M15 13h5a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-5a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2z",
           "mode": "stroke"
@@ -38,8 +38,8 @@
     "statusBarItems": [
       {
         "id": "scheduler",
-        "text": "Orca Workstream",
-        "tooltip": "Orca Workstream"
+        "text": "Workstream for Orca",
+        "tooltip": "Workstream for Orca"
       }
     ]
   },
