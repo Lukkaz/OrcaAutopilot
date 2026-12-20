@@ -953,14 +953,21 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
 
 function completionHistory(connection:Node, closedIssues:Node, seen:Set<unknown>, end:number) {
   const more=record(connection.pageInfo).hasNextPage
+  const displayMore=record(closedIssues.pageInfo).hasNextPage
   if (!Array.isArray(connection.nodes) || typeof more!=='boolean' || !Array.isArray(closedIssues.nodes)) return
+  if (typeof displayMore!=='boolean' || more && !displayMore) return
+  if (displayMore && (!closedIssues.nodes.length || !more && connection.nodes.length<=closedIssues.nodes.length)) return
   const start=end-28*dayMs
   // Both aliases describe the same closed issues. Never choose one outcome
   // over a conflicting outcome or count an issue still in the open scope.
   const displayed=new Map<number,Node>()
+  let boundary=end
   for (const raw of closedIssues.nodes) {
     const row=record(raw)
-    if (!positive(row.number) || seen.has(row.number) || displayed.has(row.number)) return
+    const updated=sourceTime(row.updatedAt)
+    if (!positive(row.number) || seen.has(row.number) || displayed.has(row.number) ||
+        updated===undefined || updated>boundary) return
+    boundary=updated
     displayed.set(row.number,row)
   }
   let previous=0, recent=0, oldest=end
@@ -970,7 +977,11 @@ function completionHistory(connection:Node, closedIssues:Node, seen:Set<unknown>
     if (!positive(row.number) || seen.has(row.number) || updated===undefined || updated>oldest ||
         closed===undefined || closed>updated) return
     const other=displayed.get(row.number)
-    if (other && (other.stateReason!==row.stateReason || sourceTime(other.closedAt)!==closed)) return
+    // The shorter page can omit ties at its last update and older rows only.
+    if (!other) {
+      if (!displayMore || updated>boundary) return
+    } else if (other.stateReason!==row.stateReason || sourceTime(other.closedAt)!==closed ||
+        sourceTime(other.updatedAt)!==updated) return
     displayed.delete(row.number)
     seen.add(row.number)
     oldest=updated
