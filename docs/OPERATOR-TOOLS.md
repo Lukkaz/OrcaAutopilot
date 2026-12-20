@@ -1,6 +1,6 @@
 # Claim handoff and recovery
 
-Run the commands from an Orca Workstream checkout with Node.js and an authenticated GitHub CLI. Inspecting a claim reads the coordination branch and reports its commit, GitHub server time, installation, execution, generation, heartbeat, expiry and work branch.
+Run the commands from a Workstream for Orca checkout with Node.js and an authenticated GitHub CLI. Inspecting a claim reads the coordination branch and reports its commit, GitHub server time, installation, execution, generation, heartbeat, expiry and work branch.
 
 ```sh
 node scripts/claims.mjs inspect OWNER/REPO ISSUE
@@ -40,7 +40,7 @@ The worker checks consent, current repository policy and claim ownership before 
 ## Generate a CI template locally
 
 
-For a repository without CI, request a workflow preview from the Orca Workstream checkout.
+For a repository without CI, request a workflow preview from the Workstream for Orca checkout.
 
 ```sh
 node scripts/ci-template.mjs generate /path/to/project

@@ -25,7 +25,7 @@ export function commandFailure(program: 'git'|'gh', error: unknown) {
   return new Error(program + ' operation failed (' + category + ').')
 }
 const setupMessages={
-  missingGit:'Install Git on the computer running Orca, then refresh Orca Workstream.',
+  missingGit:'Install Git on the computer running Orca, then refresh Workstream for Orca.',
   missingGh:'Install GitHub CLI on the computer running Orca, then run gh auth login --hostname github.com and refresh.',
   checkout:'Orca cannot open this checkout path. Select its current checkout in Orca, then refresh.',
   notGit:'This Orca project path is not a Git checkout. Open the cloned repository in Orca.',
@@ -78,7 +78,7 @@ export async function activityQuery(args:string[]) {
   catch (error) {
     if (error instanceof Error) {
       if (error.message==='gh operation failed (authentication).')
-        throw new Error('Sign in on this computer with gh auth login --hostname github.com, then refresh Orca Workstream.')
+        throw new Error('Sign in on this computer with gh auth login --hostname github.com, then refresh Workstream for Orca.')
       if (error.message==='gh operation failed (permissions).')
         throw new Error('The signed-in GitHub account needs read access to this repository. Check organization access, then refresh.')
     }

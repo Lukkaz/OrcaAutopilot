@@ -1,10 +1,10 @@
-# Orca Workstream
+# Workstream for Orca
 
-Orca Workstream is an independent Orca Desktop plugin for developers who share a GitHub repository. Open the sidebar to see who owns each change, which pull requests touch the same files, and what needs review. When you delegate an issue, Orca Workstream can claim it across machines, run a coding agent in its own worktree, open a draft PR and follow its reviews and checks.
+Workstream for Orca is an independent Orca Desktop plugin for developers who share a GitHub repository. Open the sidebar to see who owns each change, which pull requests touch the same files, and what needs review. When you delegate an issue, Workstream for Orca can claim it across machines, run a coding agent in its own worktree, open a draft PR and follow its reviews and checks.
 
 ## Install
 
-In Orca Desktop, open **Settings → Plugins** and search for **Orca Workstream** in **Orca Community Plugins**. Earlier releases appear as **Autopilot for Orca**. Both use `lukkaz.autopilot`. Existing catalog users can update in place with `orca plugin update lukkaz.autopilot`. Keep the existing installation to retain its settings and history.
+In Orca Desktop, open **Settings → Plugins** and search for **Workstream for Orca** in **Orca Community Plugins**. Earlier releases may appear as **Autopilot for Orca** or **Orca Workstream**. All three names use `lukkaz.autopilot`. Existing catalog users can update in place with `orca plugin update lukkaz.autopilot`. Keep the existing installation to retain its settings and history.
 
 Run this on the computer running Orca Desktop **1.4.287 or later**. Review the access request and run the approval command Orca prints.
 
@@ -12,11 +12,11 @@ Run this on the computer running Orca Desktop **1.4.287 or later**. Review the a
 orca plugin install lukkaz.autopilot --catalog community
 ```
 
-Open **Orca Workstream** in Orca’s right sidebar. Its project picker follows the active workspace in Orca’s left sidebar. You can still choose **All** or browse another project manually. That choice stays in place until you switch to a different project on the left.
+Open **Workstream for Orca** in Orca’s right sidebar. Its project picker follows the active workspace in Orca’s left sidebar. You can still choose **All** or browse another project manually. That choice stays in place until you switch to a different project on the left.
 
 The picker lists visible projects from paired Orca servers by project and server name. Separate checkouts of the same GitHub repository have their own choices in both the dropdown and search, for example `Atlas (Laptop · atlas)` and `Atlas (Studio · atlas)`. Routes that Orca can verify lead to the same folder on the same server share a picker entry.
 
-When GitHub activity is missing, Orca Workstream shows available Orca workspaces for the selected project. Selecting a verified checkout on a paired server reads its workspace count and up to four branch names. The GitHub dashboard and scheduler use projects with a local checkout. GitHub activity requires a GitHub.com `origin` and a GitHub CLI (`gh`) login with read access.
+When GitHub activity is missing, Workstream for Orca shows available Orca workspaces for the selected project. Selecting a verified checkout on a paired server reads its workspace count and up to four branch names. The GitHub dashboard and scheduler use projects with a local checkout. GitHub activity requires a GitHub.com `origin` and a GitHub CLI (`gh`) login with read access.
 
 For automatic updates, leave **Settings → Plugins → Plugin settings → Update plugins automatically** on. Orca checks at startup and every six hours. A new community release becomes eligible after Orca’s 12-hour hold. Updates that need more access wait for review. [Orca’s update policy](https://github.com/stablyai/orca/blob/main/docs/reference/plugin-authoring.md)
 
@@ -56,11 +56,11 @@ The pipeline below combines issues and PRs from visible local GitHub projects, n
 ## Run an issue together
 
 1. **Connect the repository.** Each developer opens their own checkout in Orca and uses their own GitHub and coding-agent accounts. For scheduling, use a repository with write access, Git, and an authenticated Codex or Claude Code installation.
-2. **Set the team’s rules.** Select the repository in Orca Workstream. From Orca’s command palette run **Orca Workstream: Finish read-only setup**, confirm the repository, then run **Orca Workstream: Inspect studio readiness**. A maintainer adds the actual required CI check names to `.autopilot/config.json` on the default branch and creates the configured ready label. Teams can require a sole assignee and reserve the **Allowed paths** listed on each designated issue. [Example configuration](examples/config.json) · [Configuration reference](docs/CONFIGURATION.md)
-3. **Designate one issue and start in Supervised mode.** Use **Orca Workstream: Designate issue ready** to review and authorize the issue’s current content. Use **Orca Workstream: Choose automation mode** to select Supervised, then **Orca Workstream: Start scheduler** to review and confirm the start for that repository. The shared GitHub claim gives one participating installation ownership.
-4. **Review and merge.** The implementation agent works in a separate worktree. An independent agent reviews the proposed commit, and Orca Workstream monitors the repository’s existing checks. A teammate can merge the reviewed head on GitHub under the team’s rules. Orca Workstream then verifies the merge and checks the worktree before cleanup.
+2. **Set the team’s rules.** Select the repository in Workstream for Orca. From Orca’s command palette run **Workstream for Orca: Finish read-only setup**, confirm the repository, then run **Workstream for Orca: Inspect studio readiness**. A maintainer adds the actual required CI check names to `.autopilot/config.json` on the default branch and creates the configured ready label. Teams can require a sole assignee and reserve the **Allowed paths** listed on each designated issue. [Example configuration](examples/config.json) · [Configuration reference](docs/CONFIGURATION.md)
+3. **Designate one issue and start in Supervised mode.** Use **Workstream for Orca: Designate issue ready** to review and authorize the issue’s current content. Use **Workstream for Orca: Choose automation mode** to select Supervised, then **Workstream for Orca: Start scheduler** to review and confirm the start for that repository. The shared GitHub claim gives one participating installation ownership.
+4. **Review and merge.** The implementation agent works in a separate worktree. An independent agent reviews the proposed commit, and Workstream for Orca monitors the repository’s existing checks. A teammate can merge the reviewed head on GitHub under the team’s rules. Workstream for Orca then verifies the merge and checks the worktree before cleanup.
 
-There is no hosted Orca Workstream service. The trusted worker runs under the local OS account and uses the Git and GitHub credentials available there. Worktrees isolate checkouts under that account. Review the permissions before enabling automation on a studio machine. [Security model](docs/SECURITY.md)
+There is no hosted Workstream for Orca service. The trusted worker runs under the local OS account and uses the Git and GitHub credentials available there. Worktrees isolate checkouts under that account. Review the permissions before enabling automation on a studio machine. [Security model](docs/SECURITY.md)
 
 ## Compatibility and verification
 
