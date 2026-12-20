@@ -468,7 +468,8 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       return {rows:await adapters.presence(identity.nodeId,undefined,identity.account),observedAt}
     },()=>minute)
     const archive:NonNullable<PrePrRead['archive']>={}
-    const cacheActivity=observationSlot<RepositoryActivity>(value=>value.partial || value.prePrPredictions?.length || value.pulls.some(p=>!p.merged) ? minute : 5*minute)
+    const cacheActivity=observationSlot<RepositoryActivity>(value=>value.partial || value.issues.length ||
+      value.prePrPredictions?.length || value.pulls.some(p=>!p.merged) ? minute : 5*minute)
     async function readActivity(branches:GoalBranch[],branchNames:string[],selections:LinkedPullRequest[]) {
       if (!adapters.repositoryActivity) throw new Error('Repository activity is unavailable.')
       const key='branch.predictions.v1.'+createHash('sha256').update(JSON.stringify([identity.nodeId,identity.account])).digest('hex')

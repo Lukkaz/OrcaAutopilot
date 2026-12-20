@@ -775,3 +775,24 @@ test('ordinary repository reads seed an isolated PR merge pool without extra que
   assert.equal(result.prMergeForecastShadow?.donorRepositories,2)
   assert.equal(calls,6)
 })
+
+test('Home evidence uses terminal timestamps, excludes other closures and requires full period coverage',async()=>{
+  const now=Date.now()
+  const at=(days:number)=>new Date(now-days*86400000).toISOString()
+  const history=[1,3,5,17,20,29].map((days,i)=>({number:100+i,updatedAt:at(0),closedAt:at(days),
+    stateReason:i===1?'NOT_PLANNED':'COMPLETED'}))
+  const issues={...page([{...issue,issueDependenciesSummary:{blockedBy:0}}]),totalCount:1}
+  const fields={issues,closedIssues:page(history.slice(0,2).map(row=>({...issue,...row}))),
+    merged:page([{...pull,number:33,mergedAt:at(2)}]),closedPulls:page([{...pull,number:34,updatedAt:at(0),closedAt:at(4)}])}
+  const result=await read({...fields,delivery:page(history)})
+  assert.deepEqual(result.completionHistory,{periodDays:28,previous:2,recent:2})
+  assert.equal(result.closedIssues?.[0].closedAt,Date.parse(history[0].closedAt))
+  assert.equal(result.closedIssues?.[1].completedGoal,undefined)
+  assert.equal(result.pulls.find(p=>p.merged)?.mergedAt,Date.parse((fields.merged.nodes[0] as {mergedAt:string}).mergedAt))
+  assert.equal(result.closedPulls?.[0].closedAt,Date.parse((fields.closedPulls.nodes[0] as {closedAt:string}).closedAt))
+  for (const delivery of [page(history,true),page([...history,history[0]]),page([{...history[0],closedAt:null}]),
+    page([{...history[0],number:7}])])
+    assert.equal((await read({issues,delivery})).completionHistory,undefined)
+  const covered=page([...history,{...history[5],number:200,updatedAt:at(28.5)}],true)
+  assert.deepEqual((await read({issues,delivery:covered})).completionHistory,result.completionHistory)
+})
