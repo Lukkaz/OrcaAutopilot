@@ -468,7 +468,8 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       return {rows:await adapters.presence(identity.nodeId,undefined,identity.account),observedAt}
     },()=>minute)
     const archive:NonNullable<PrePrRead['archive']>={}
-    const cacheActivity=observationSlot<RepositoryActivity>(value=>value.partial || value.prePrPredictions?.length || value.pulls.some(p=>!p.merged) ? minute : 5*minute)
+    const cacheActivity=observationSlot<RepositoryActivity>(value=>value.partial || value.issues.length ||
+      value.prePrPredictions?.length || value.pulls.some(p=>!p.merged) ? minute : 5*minute)
     async function readActivity(branches:GoalBranch[],branchNames:string[],selections:LinkedPullRequest[]) {
       if (!adapters.repositoryActivity) throw new Error('Repository activity is unavailable.')
       const key='branch.predictions.v1.'+createHash('sha256').update(JSON.stringify([identity.nodeId,identity.account])).digest('hex')
@@ -793,7 +794,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       check('Configured agents', !missing.length, !result.cliAgents ? 'Orca agent inventory unavailable.' :
         missing.length ? 'Enable in Orca Settings → Agents: ' + missing.join(', ') : 'Configured agents are available on this Orca host.')
       check('Required CI checks', result.requiredChecks.length > 0, result.requiredChecks.join(', ') ||
-        'Add the exact CI job names to .autopilot/config.json before starting. Run Autopilot: Inspect studio readiness from the command palette.')
+        'Add the exact CI job names to .autopilot/config.json before starting. Run Orca Workstream: Inspect studio readiness from the command palette.')
       const required = ['storage:own', 'workspace:read', 'workspace:create', 'agent:read', 'agent:launch', 'terminal:send']
       const consented = required.every(cap => orca.grantedCapabilities.includes(cap))
       for (const cap of required) {
@@ -1015,7 +1016,7 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
       if (!operationTarget || !sameRepository(operationTarget,target) ||
           (kind!=='finishOnboarding' && kind!=='presence' && !view.onboarded) ||
           await adapters.identity(target.fullName)!==target.nodeId || await selected(state)!==target.fullName)
-        throw new Error('The selected repository changed or discovery is incomplete. Refresh Autopilot and select the project again.')
+        throw new Error('The selected repository changed or discovery is incomplete. Refresh Orca Workstream and select the project again.')
       const available = kind==='createIssue' || kind==='designate' ? !!view.issueRepository :
         kind==='presence' ? !!view.presence : kind==='mode' ? view.settingsEditable :
         kind==='sync' ? view.status==='Running' : kind==='readiness' || view.controls.includes(kind)
@@ -1144,6 +1145,9 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
   async function readProjectActivity(projectId:string, expectedRepository?:string, fresh=false) {
     const {result,origin}=await withObservation(projectId,expectedRepository,async repo=>{
       const binding=await bindObservation(repo,!!expectedRepository || fresh)
+      // Detach a read captured before the user's refresh. Passive callers
+      // still share the new flight and forecast writes remain serialized.
+      if (fresh) binding.scope.sources?.invalidateActivity()
       const activity=await binding.remote.activity([projectId])
       if (!await stillCurrent(repo,binding,'activity')) throw new Error('GitHub account or repository changed.')
       return activity

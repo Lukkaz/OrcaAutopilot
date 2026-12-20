@@ -9,6 +9,7 @@ import type { RepositoryActivity } from './repository-activity'
 import { projectQueue, type ProjectQueueRow } from './project-queue'
 import { projectWorkEvidence } from './project-work-evidence'
 import { projectActivity } from './project-activity'
+import { acceptDelivery, deliveryChanged, deliveryHome, resetDelivery } from './delivery-home'
 import { assignmentRoles } from './assignment-effort'
 import {branchFreshFor, estimatedTimeRemaining, etaStatus, freshForecast, turnPercentRemaining} from './forecast-display'
 import {pagedSection} from './item-pager'
@@ -108,13 +109,17 @@ async function refreshRepository(id:string|null, invalidate=false, fresh=false) 
     if (prior && (prior.repository!==result.repository || prior.issuePage && result.issuePage &&
       (prior.issuePage.viewerId!==result.issuePage.viewerId || prior.issuePage.repositoryId!==result.issuePage.repositoryId) ||
       prior.mergedPage && result.mergedPage && (prior.mergedPage.viewerId!==result.mergedPage.viewerId || prior.mergedPage.repositoryId!==result.mergedPage.repositoryId))) {
+      resetDelivery()
       resetRepositoryView()
     }
     await syncRepositoryPages(id,result,fresh,repositoryListVisible,prior)
     if (version!==repositoryVersion || read(selectedProject)!==id) return
+    acceptDelivery(id,result)
     const cached=read(repositoryRead)?.activity
     const report=read(overview)
+    const clockChanged=cached && Math.floor(cached.observedAt/60_000)!==Math.floor(result.observedAt/60_000)
     repositoryStore.replace({projectId:id,activity:result,loading:false},
+      !!clockChanged ||
       !samePayload(activityContent(cached),activityContent(result)) ||
       identityExpired(id,cached,report)!==identityExpired(id,result,report))
   } catch (cause) {
@@ -163,7 +168,8 @@ function refreshInterval(now:number) {
   const selected=read(selectedProject)
   const local=read(snapshot)
   const selectedActivity=read(repositoryRead)
-  if (selected && selectedActivity?.projectId===selected && selectedActivity.activity?.pulls.some(pr=>!pr.merged)) return activeRefreshMs
+  if (selected && selectedActivity?.projectId===selected &&
+      (selectedActivity.activity?.issues.length || selectedActivity.activity?.pulls.some(pr=>!pr.merged))) return activeRefreshMs
   const eligible=report && !read(overviewError) && now-report.observedAt<idleRefreshMs
   const projects=report?.projects.filter(p=>!selected || p.projectId===selected) ?? []
   const directory=read(inventory)
@@ -322,7 +328,9 @@ function freshnessChanged(from:number, now:number) {
   const projects=read(overview)?.projects ?? []
   if (rosterVisible && localSessions.some(s=>s.state==='working' &&
       !(data?.status==='Paused' && data.repositoryId===s.projectId) && turnChanged(s.forecast,s.forecastRange))) return true
-  if (selected && read(repositoryRead)?.projectId===selected && issueTimesChanged(read(repositoryRead)?.activity,selected)) return true
+  const latest=read(repositoryRead)
+  if (selected && latest?.projectId===selected && (issueTimesChanged(latest.activity,selected) ||
+      rosterVisible && latest.activity && deliveryChanged(latest.activity,from,now))) return true
   if (data && (!selected || data.repositoryId===selected) && (tasksChanged(data.tasks) ||
       claimsChanged(data.ledger?.claims ?? []) || stationsChanged(data.presence?.rows ?? []))) return true
   const selectedOrigin=projects.find(p=>p.projectId===selected)?.repository.toLowerCase()
@@ -337,6 +345,7 @@ function inventoryUpdate(value: ProjectInventory) {
   const previous=read(inventory)
   const before=previous?.projects.find(p=>p.id===selected)
   const after=value.projects.find(p=>p.id===selected)
+  if (eligibleRepository(before) && !eligibleRepository(after)) resetDelivery()
   // Keep inspect-only registrations scoped through outages. A live observation
   // can update a name or server without changing the selected ID.
   if (after) {
@@ -798,6 +807,7 @@ export function setup(ctx: PanelContext) {
   set(busy,false)
   set(stopping,false)
   set(projectSelection,null)
+  resetDelivery()
   set(focusedProject,null)
   pendingProfile=null
   repositoryVersion++
@@ -1038,11 +1048,15 @@ function metricStrip(tasks:DashboardTask[],work:RepositoryWork,complete:boolean,
   const observedMerges=new Set(work.merged.map(row=>row.pr.number)).size
   const exactMerges=activity && mergedTotal(activity,observedMerges)
   const mergedDisplay=!visible ? '\u2014' : exactMerges!==undefined ? String(exactMerges) : observedMerges ? observedMerges+'+' : '\u2014'
-  return <Grid columns={4} gap="sm">
-    {headlineMetric('Queued',queued,undefined,queueTitle(rows,observedCount,completeQueue,observed))}
-    {headlineMetric('Active',active,evidence.activeComplete ? 'Working agents' : evidence.activeObserved ? 'Working agents observed' : 'Agent count unavailable')}
-    {headlineMetric('Review',reviewDisplay)}
-    {headlineMetric('Merged',mergedDisplay)}
+  return <Grid minItemWidth="md" gap="xs">
+    <Grid columns={2} gap="xs">
+      {headlineMetric('Queued',queued,undefined,queueTitle(rows,observedCount,completeQueue,observed))}
+      {headlineMetric('Active',active,evidence.activeComplete ? 'Working agents' : evidence.activeObserved ? 'Working agents observed' : 'Agent count unavailable')}
+    </Grid>
+    <Grid columns={2} gap="xs">
+      {headlineMetric('Review',reviewDisplay)}
+      {headlineMetric('Merged',mergedDisplay)}
+    </Grid>
   </Grid>
 }
 
@@ -1413,6 +1427,7 @@ async function alignSelectedProfile() {
   if (coordinator.repositoryId!==id) await request({type:'selectRepository',repositoryId:id})
 }
 function displayProject(id:string|null,refresh=true) {
+  resetDelivery()
   set(manualRefresh,null)
   pendingProfile=null
   set(projectMenu,null)
@@ -1564,7 +1579,7 @@ function aggregateDashboard(all:ProjectInventory|null,coordinator:DashboardSnaps
       const merged=isMerged(task)
       const owner=project.claims.find(c=>'#'+c.issue===task.issue && c.expiresAt>Date.now())?.developer
       pipelineRows.push({key,owner,task,projectId:project.projectId,repository:project.repository,
-        detail:['Autopilot',project.repository+' '+task.issue,owner].filter(Boolean).join(' \u00b7 '),
+        detail:['Orca Workstream',project.repository+' '+task.issue,owner].filter(Boolean).join(' \u00b7 '),
         priority:merged?4:task.stage==='blocked' || /fail|blocked/i.test(task.state)?0:task.stage==='review' || /approval/i.test(task.state)?1:2,
         state:merged?'Merged':task.state.charAt(0).toUpperCase()+task.state.slice(1).toLowerCase().replace(/_/g,' '),tone:merged?'success':stageTones[task.stage]})
     }
@@ -1580,7 +1595,7 @@ function aggregateDashboard(all:ProjectInventory|null,coordinator:DashboardSnaps
         observed.push(task)
         reportedTasks.push(task)
         pipelineRows.push({key,task,projectId:project.projectId,repository:project.repository,owner:claim.developer,
-          detail:'Autopilot · '+project.repository+' '+issue+' · '+claim.developer,state:'Claimed',tone:'accent'})
+          detail:'Orca Workstream · '+project.repository+' '+issue+' · '+claim.developer,state:'Claimed',tone:'accent'})
       }
     }
   }
@@ -1642,6 +1657,7 @@ function aggregateDashboard(all:ProjectInventory|null,coordinator:DashboardSnaps
     unavailable.length?'Activity unavailable for '+unavailable.map(p=>p.repository).join(', '):undefined)
   return <Stack key={selected ?? 'all'} gap="md">
     {metricStrip(reportedTasks,work,!partial || !!selection && !projects.length,projects.length>0 || !!work.sources.length,selected,all,selectedRow,tasksComplete)}
+    {selection && deliveryHome(selected,work)}
     <Separator/>{teamSection(teamProjects,work,all,selected,coordinator?.status==='Paused' ? coordinator.repositoryId ?? undefined : undefined)}
     <Separator/><Stack key="project-pipeline" gap="sm">{projectPipelineHeading(work)}
     {read(overviewLoading) && !rows.length && !work.sources.length && <Spinner label="Loading task activity"/>}
@@ -1895,7 +1911,7 @@ function dashboardTree() {
   return <Box key="autopilot" gap="md" padding="md" border radius="lg" background="card">
     <Stack key="dashboard-header" gap="sm">
       <Row justify="between" align="center" gap="xs" wrap>
-        <Row gap="sm" align="center">{glyph('assets/autopilot.png',28)}<Stack gap="none"><Heading>Autopilot</Heading><Text muted size="xs">Team dashboard</Text></Stack></Row>
+        <Row gap="sm" align="center">{glyph('assets/autopilot.png',28)}<Heading>Orca Workstream</Heading></Row>
         <Row gap="xs" align="center">
           {project && !inspection && <Button variant="ghost" size="sm" icon={tab?undefined:'activity'}
             onPress={()=>{
@@ -1932,6 +1948,7 @@ function dashboardTree() {
     </Card> : !data && (!project || eligibleRepository(project)) && (!tab || !project) && aggregateDashboard(all,current,selected,project)}
     {data && !tab && <Stack key={project!.id} gap="md">
       {metricStrip(tasks,work,measured || !data.onboarded,true,project!.id,all,roster ?? undefined,queueTasksComplete(data,shared,at))}
+      {deliveryHome(project!.id,work)}
       <Separator/>
       {teamSection([roster!],work,all,project!.id,data.status==='Paused'?project!.id:undefined)}
       <Separator/>
@@ -1955,7 +1972,7 @@ function dashboardTree() {
     {data && intent && tab && ['start','pause','finishOnboarding','sync'].includes(tab) && <Stack gap="sm">
       <Heading level={2}>{project!.name}</Heading>
       {tab==='start' && <Text>Starting claims ready issues and can launch agents and publish draft pull requests.</Text>}
-      {tab==='finishOnboarding' && <Text>Allow Autopilot to read designated issues and shared activity for this repository.</Text>}
+      {tab==='finishOnboarding' && <Text>Allow Orca Workstream to read designated issues and shared activity for this repository.</Text>}
       {tab==='sync' && data.status==='Running' && <Button disabled={pending} onPress={()=>confirmOperator(intent)}>Sync now</Button>}
       {data.controls.map(type=>type===tab && <Button key={type} disabled={pending} onPress={()=>confirmOperator(intent)}>{controlLabels[type]}</Button>)}
     </Stack>}

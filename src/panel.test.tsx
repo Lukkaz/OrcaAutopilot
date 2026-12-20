@@ -469,7 +469,7 @@ test('inventory heartbeats repaint goal minutes and checklist expiry without ext
     assert.ok(view.find({text:'Issue closure ETA 1 min left'}))
     await tick(90_000,true)
     assert.ok(hasIssueStatus(view))
-    await tick(719_999,false)
+    await tick(719_999,true) // Delivery has expired even though the branch evidence has a longer lifetime.
     assert.ok(view.find({type:'Progress',label:/whole issue/}))
     await tick(720_000,true)
     assert.equal(view.find({type:'Progress',label:/whole issue/}),null)
@@ -1227,7 +1227,8 @@ test('live scans keep expanded PR details while progress, ownership and expirati
     await view.post('dashboard.changed',dashboard())
     await view.post('dashboard.inventoryChanged',inventory)
     assert.deepEqual([overviewReads,repositoryReads],[2,2])
-    assert.equal(renders,before)
+    assert.equal(renders,before+1) // The selected project's observed minute advanced.
+    assert.ok(view.find(evidence))
 
     now+=60_000
     task={...task,effort:{...task.effort!,completedUnits:8,remainingUnits:2,percentRemaining:20}}
@@ -2439,7 +2440,7 @@ test('locked coordinator leaves other projects inspectable and All targets emerg
   assert.equal(view.find({type:'Button',text:'Manage project'}),null)
   assert.equal(view.find({type:'Collapsible',label:'Project details'}),null)
   assert.ok(view.find({text:/Restore Windows cache/}))
-  assert.equal(view.find({text:'7 Autopilot roles assigned'}),null)
+  assert.equal(view.find({text:'7 Orca Workstream roles assigned'}),null)
   assert.equal(view.find({text:'Settings'}),null)
   await view.press(backToDashboard)
   await chooseProject(view,'Remote folder')
@@ -2588,13 +2589,13 @@ test('Atlas open PRs count as distinct work even with capped history and no nati
     try {
       await chooseProject(view,'Example')
       const baseline=loads
-      const grid=view.find({type:'Grid',text:/Working agents/})
-      assert.ok(grid)
-      const cells=view.findAll({type:'ListItem'}).filter(item=>item.path.startsWith(grid.path+'/'))
+      const metrics=view.findAll({type:'Markdown'}).filter(node=>/>(Queued|Active|Review|Merged)<h3>/.test(String(node.props.content)))
+      const cells=view.findAll({type:'ListItem'}).filter(item=>metrics.some(metric=>metric.path.startsWith(item.path+'/')))
       assert.equal(cells.length,4)
       for (const [index,label] of ['Queued','Active','Review','Merged'].entries()) {
         const cell=cells[index]
         const content=metricMarkup(view,label)
+        assert.equal(metrics[index].props.content,content)
         assert.ok(content.includes('>'+label+'<h3>'))
         assert.equal(content.includes('tabindex="0"'),index===0)
         assert.equal(cell.props.onPress,undefined)

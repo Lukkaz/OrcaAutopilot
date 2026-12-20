@@ -63,12 +63,20 @@ export default defineCheck({
     'dashboard.repositoryActivity':activity
   }},
   studioRepository:{requests:{
+    'dashboard.workspaceProject':'tools',
     'dashboard.inventory':{projects:[{id:'tools',name:'Build tools',kind:'git',local:true,hidden:false,workspaces:3,
       working:1,waiting:0,partial:false}],partial:false},
     'dashboard.get':{revision:observedAt,repositoryId:null,repositories:[],onboarded:false,mode:'observe',settingsEditable:false,status:'Idle',
       readiness:[],permissions:[],modes:[],controls:[],tasks:[],activity:[],audit:[]},
     'dashboard.overview':{...preview,projects:[{...preview.projects[0],tasks:[],claims:[],stations:[],repositoryActivity:activity,repositoryActivityStatus:'current'}]},
-    'dashboard.repositoryActivity':activity
+    'dashboard.repositoryActivity':{
+      ...activity,openIssueTotal:2,openPullTotal:2,mergedPullTotal:42,
+      completionHistory:{periodDays:28,previous:18,recent:5},
+      issues:activity.issues.map(issue=>({...issue,updatedAt:observedAt,blockedBy:[]})),
+      pulls:activity.pulls.map(pr=>({...pr,updatedAt:observedAt})),
+      closedIssues:[{number:24,title:'Restore Linux tests',url:'https://github.com/'+repository+'/issues/24',
+        labels:[],assignees:[],completedGoal:true,closedAt:observedAt-60_000}]
+    }
   }},
   allProjects: {results:{
     'project.list': {projects:[

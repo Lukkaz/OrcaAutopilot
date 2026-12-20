@@ -1,6 +1,6 @@
 # Product requirements
 
-Autopilot coordinates development from an authorized GitHub issue through implementation, independent review, CI, remediation, merge and cleanup. Each developer runs their own Orca and AI accounts. A developer opening the sidebar should be able to answer three questions immediately.
+Orca Workstream coordinates development from an authorized GitHub issue through implementation, independent review, CI, remediation, merge and cleanup. Each developer runs their own Orca and AI accounts. A developer opening the sidebar should be able to answer three questions immediately.
 
 - Who is working on which issue?
 - What evidence shows how far each change has progressed?
@@ -22,7 +22,7 @@ Task rows should identify the repository and issue, show the observed stage, and
 
 Share workstation activity automatically in writable private and internal repositories registered in Orca. Ask once per account and repository before sharing publicly, and preserve an explicit stop. Report assigned or observed activity and its measured or estimated remaining work. The project selector and native session inventory remain available before a developer connects a GitHub repository.
 
-The dashboard must include a team's existing GitHub issues and PRs, including branches created outside Autopilot. Identify each PR author, target branch, submitted review, exact-head check evidence and observed overlaps with other open PRs. Surface incomplete reads. An ordinary GitHub issue can appear on the dashboard before a maintainer designates it for execution. Each installation retains control of its own credentials and scheduler.
+The dashboard must include a team's existing GitHub issues and PRs, including branches created outside Orca Workstream. Identify each PR author, target branch, submitted review, exact-head check evidence and observed overlaps with other open PRs. Surface incomplete reads. An ordinary GitHub issue can appear on the dashboard before a maintainer designates it for execution. Each installation retains control of its own credentials and scheduler.
 
 Use the same whole-issue evidence for branch progress in both views and on peer workstations. Display only the percentage above the bar and describe percent remaining in its accessible label. Show 0% when the parent is confirmed complete. An issue still open after its last child closes awaits acceptance. Pause the ETA for waiting or blocked work.
 

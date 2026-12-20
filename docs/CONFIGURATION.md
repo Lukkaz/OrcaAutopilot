@@ -57,7 +57,7 @@ The normal run uses supervised merge. To permit automated queue submission, main
 }
 ```
 
-List the check-run names and enforcing app IDs from the branch's active required-status-check rules. For GitHub Actions, provide the numeric workflow ID and use a successful pull-request workflow. Each configured check must resolve to exactly one successful run on the approved head. Queue entries also rely on the team's merge-group CI. Autopilot cannot provision these checks or rules.
+List the check-run names and enforcing app IDs from the branch's active required-status-check rules. For GitHub Actions, provide the numeric workflow ID and use a successful pull-request workflow. Each configured check must resolve to exactly one successful run on the approved head. Queue entries also rely on the team's merge-group CI. Orca Workstream cannot provision these checks or rules.
 
 The base must have a merge queue and active rulesets that enforce check identities, dismiss stale approvals and require approval of the last push. The caller must be able to see each ruleset's empty bypass list. A designated reviewer with a GitHub user account must approve the exact head independently of the PR author and coordinator. Sensitive changes require manual merge. A run pauses queue submission when its trusted policy changes. Missing approval leaves it polling.
 

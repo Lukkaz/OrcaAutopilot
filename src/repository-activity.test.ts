@@ -177,6 +177,22 @@ test('recovers an off-page worktree and includes unresolved peers beyond the ric
   assert.equal((await read()).pulls.some(p=>p.number===12),false)
 })
 
+test('delayed linked PR enrichment cannot refresh the issue observation or shift a fortnight boundary',async t=>{
+  const now=Date.now()
+  let clock=now
+  t.mock.method(Date,'now',()=>clock)
+  const closedAt=new Date(now-14*86400000+1000).toISOString()
+  const closed={number:100,closedAt,updatedAt:closedAt,stateReason:'COMPLETED'}
+  const activity=await readRepositoryActivity('team/repo',async args=>{
+    if (args[5].includes('query LinkedOpenPulls')) clock+=7*60_000
+    return JSON.stringify({data:{viewer:{id:'V1'},repository:{...repo,id:'R1',issues:{...page([]),totalCount:0},
+      closedIssues:page([{...issue,...closed}]),delivery:page([closed])}}})
+  },undefined,{viewerId:'V1',repositoryId:'R1',selections:[{projectId:'p',workspaceId:'w',branch:'feature',number:12}]})
+  assert.equal(clock,now+7*60_000)
+  assert.equal(activity.observedAt,now)
+  assert.equal(activity.completionHistory?.recent,1)
+})
+
 test('reads current-head milestones for a blocked review and rejects mismatched supplemental heads',async()=>{
   const {current,at}=linkedPullFixture()
   let sideHead=head
@@ -245,7 +261,7 @@ test('carries an earlier estimate, caches verified older timelines and scores cl
     const item={...current,createdAt:at(25)}
     return readRepositoryActivity('team/repo',async args=>{
       const older=args[5].includes('query OlderGoalHistory')
-      if (older) archiveCalls++
+      if (older) { archiveCalls++; observedAt+=1000 }
       const goalHistory=older ? (archiveCalls===1 ? {nodes:history,pageInfo:{hasNextPage:true,endCursor:'last'}} :
         {nodes:[sample(25,true)],pageInfo:{hasNextPage:false}}) : {nodes:[],pageInfo:{hasNextPage:secondPage,endCursor:'next'}}
       return JSON.stringify({data:{viewer:{id:'viewer'},repository:{...repo,id:'repo',open:page(completion ? [] : [item]),
@@ -257,6 +273,8 @@ test('carries an earlier estimate, caches verified older timelines and scores cl
   assert.equal(carried.checkpointAccuracy?.issued,1)
   assert.equal(journal[0].source,'earlier')
   const extended=await tracked(true)
+  assert.equal(extended.observedAt,now+2000)
+  assert.equal(archive.at,extended.observedAt)
   assert.equal(extended.pulls[0].goalForecastRange?.cohort,'checkpoint')
   assert.equal(extended.pulls[0].goalForecastRange?.samples,4)
   assert.equal(journal[0].checkpointModel,3)
@@ -774,4 +792,52 @@ test('ordinary repository reads seed an isolated PR merge pool without extra que
   assert.equal(result.prMergeForecastShadow?.donorSamples,4)
   assert.equal(result.prMergeForecastShadow?.donorRepositories,2)
   assert.equal(calls,6)
+})
+
+test('Home evidence uses terminal timestamps, excludes other closures and requires full period coverage',async()=>{
+  const now=Date.now()
+  const at=(days:number)=>new Date(now-days*86400000).toISOString()
+  const history=[1,3,5,17,20,29].map((days,i)=>({number:100+i,updatedAt:at(0),closedAt:at(days),
+    stateReason:i===1?'NOT_PLANNED':'COMPLETED'}))
+  const issues={...page([{...issue,issueDependenciesSummary:{blockedBy:0}}]),totalCount:1}
+  const fields={issues,closedIssues:page(history.map(row=>({...issue,...row}))),
+    merged:page([{...pull,number:33,mergedAt:at(2)}]),closedPulls:page([{...pull,number:34,updatedAt:at(0),closedAt:at(4)}])}
+  const result=await read({...fields,delivery:page(history)})
+  assert.deepEqual(result.completionHistory,{periodDays:28,previous:2,recent:2})
+  for (const conflict of [{stateReason:'NOT_PLANNED'},{number:issue.number},{closedAt:at(3)}]) {
+    const activity=await read({...fields,delivery:page(history),
+      closedIssues:page([{...issue,...history[0],...conflict},...fields.closedIssues.nodes.slice(1)])})
+    assert.equal(activity.completionHistory,undefined)
+    assert.equal(activity.partial,true)
+  }
+  assert.equal(result.closedIssues?.[0].closedAt,Date.parse(history[0].closedAt))
+  assert.equal(result.closedIssues?.[1].completedGoal,undefined)
+  assert.equal(result.pulls.find(p=>p.merged)?.mergedAt,Date.parse((fields.merged.nodes[0] as {mergedAt:string}).mergedAt))
+  assert.equal(result.closedPulls?.[0].closedAt,Date.parse((fields.closedPulls.nodes[0] as {closedAt:string}).closedAt))
+  for (const delivery of [page(history,true),page([...history,history[0]]),page([{...history[0],closedAt:null}]),
+    page([{...history[0],number:7}])])
+    assert.equal((await read({...fields,delivery})).completionHistory,undefined)
+  const covered=page([...history,{...history[5],number:200,updatedAt:at(28.5)}],true)
+  const closedIssues=page(fields.closedIssues.nodes,true)
+  assert.deepEqual((await read({issues,closedIssues,delivery:covered})).completionHistory,result.completionHistory)
+})
+
+test('delivery must agree with the exhaustive or strictly newer portion of the display feed',async()=>{
+  const now=Date.now()
+  const rows=[2,3,16,17].map((days,i)=>{
+    const closedAt=new Date(now-days*86400000).toISOString()
+    return {...issue,number:100+i,closedAt,updatedAt:closedAt,stateReason:'COMPLETED'}
+  })
+  const fields={issues:{...page([{...issue,issueDependenciesSummary:{blockedBy:0}}]),totalCount:1},
+    delivery:page(rows)}
+  for (const closedIssues of [page(rows.slice(1)),page(rows.slice(1),true),page([],true),{nodes:rows}]) {
+    const activity=await read({...fields,closedIssues})
+    assert.equal(activity.completionHistory,undefined)
+    assert.equal(activity.partial,true)
+  }
+  const expected={periodDays:28,previous:2,recent:2}
+  assert.deepEqual((await read({...fields,closedIssues:page(rows.slice(0,2),true)})).completionHistory,expected)
+  const tied={...rows[1],updatedAt:rows[0].updatedAt}
+  const delivery=page([rows[0],tied,...rows.slice(2)])
+  assert.deepEqual((await read({...fields,delivery,closedIssues:page([tied],true)})).completionHistory,expected)
 })

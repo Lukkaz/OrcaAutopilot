@@ -15,6 +15,7 @@ const empty={nodes:[],pageInfo:{hasNextPage:false}}
 async function desktop(viewer:string, linkedBranch=false) {
   const requests:string[]=[]
   let account=viewer,denied=false,limited=false
+  let issueTitle=''
   let repositoryId='Rp0',permission='WRITE',visibility='PRIVATE',baseHead=sha,updatedAt='2026-12-01T00:00:00Z'
   let stationHead:string|null=null,mergedPull=false,openPull=false,checkState='PENDING'
   let hold:Promise<void>|undefined
@@ -48,7 +49,9 @@ async function desktop(viewer:string, linkedBranch=false) {
             createdAt:'2026-11-01T00:00:00Z',state:mergedPull?'CLOSED':'OPEN',stateReason:mergedPull?'COMPLETED':null,
             closedAt:mergedPull?new Date().toISOString():null,closedByPullRequestsReferences:{totalCount:0},
             issueDependenciesSummary:{blockedBy:0}},forecastHead0:{totalCount:Number(openPull)}}),
-          issues:{...empty,totalCount:0,edges:[]},closedIssues:empty,closedPulls:empty,open:{...empty,totalCount:Number(openPull),nodes:openPull ? [pull] : []},
+          issues:{...empty,totalCount:Number(!!issueTitle),edges:issueTitle?[{cursor:'i1'}]:[],nodes:issueTitle?[{
+            number:1,title:issueTitle,updatedAt,labels:empty,assignees:empty,issueDependenciesSummary:{blockedBy:0},
+            subIssuesSummary:{completed:0,total:0}}]:[]},closedIssues:empty,closedPulls:empty,open:{...empty,totalCount:Number(openPull),nodes:openPull ? [pull] : []},
           merged:{...empty,totalCount:Number(mergedPull),edges:mergedPull?[{cursor:'m12'}]:[],nodes:mergedPull?[{...pull,mergedAt:'2026-12-01T00:00:00Z'}]:[]}}}})
         if (repo==='team/p0' && hold) {
           const gate=hold
@@ -102,6 +105,7 @@ async function desktop(viewer:string, linkedBranch=false) {
     createIssue:unused,prepare:unused,designate:unused,verify:unused
   })},deactivate:()=>runtime.close()},{host})
   return {worker,runtime,requests,account:(id:string)=>{account=id},deny:(value:boolean)=>{denied=value},
+    issue:(title:string)=>{issueTitle=title},
     replace:()=>{repositoryId='Rreplacement'},downgrade:()=>{permission='READ'},makePublic:()=>{visibility='PUBLIC'},
     advanceBase:()=>{baseHead='b'.repeat(40)},update:()=>{updatedAt='2026-12-02T00:00:00Z'},
     presenceHead:(value:string|null)=>{stationHead=value},activity:(state:string)=>{openPull=true;checkState=state},
@@ -267,6 +271,46 @@ test('in-flight pipeline rows cannot cross a replacement repository or a change 
       assert.equal(fresh.issuePage?.repositoryId,change==='replace' ? 'Rreplacement' : 'Rp0')
     } finally {await m.worker.deactivate()}
   }
+})
+
+test('manual refresh replaces an in-flight issue snapshot even at the same revision',async()=>{
+  const m=await desktop('developer')
+  const read=(refresh=false)=>m.worker.request('dashboard.repositoryActivity',{projectId:'p0',refresh})
+  let release!:()=>void
+  try {
+    const captured=new Promise<void>(resolve=>m.hold(new Promise<void>(r=>{release=r}),resolve))
+    m.issue('Before')
+    const first=read()
+    await captured
+    m.issue('After')
+    const refreshed=read(true)
+    // Drain the mock host's microtasks while the first response is held.
+    await new Promise(resolve=>setTimeout(resolve,0))
+    release()
+    assert.equal((await first).issues[0].title,'Before')
+    assert.equal((await refreshed).issues[0].title,'After')
+    assert.equal((await read()).issues[0].title,'After')
+    assert.equal(m.requests.filter(s=>s==='activity:team/p0').length,2)
+  } finally {release();await m.worker.deactivate()}
+})
+
+test('issue-only activity refreshes within a minute, isolates projects and honors explicit refresh',async()=>{
+  const clock=Date.now
+  let now=clock()
+  Date.now=()=>now
+  const m=await desktop('developer')
+  const read=(projectId='p0',refresh=false)=>m.worker.request('dashboard.repositoryActivity',{projectId,refresh})
+  try {
+    m.issue('First')
+    assert.equal((await read()).issues[0].title,'First')
+    m.issue('Second')
+    assert.equal((await read('p1')).repository,'team/p1')
+    assert.equal((await read()).issues[0].title,'First')
+    now+=60_000
+    assert.equal((await read()).issues[0].title,'Second')
+    m.issue('Third')
+    assert.equal((await read('p0',true)).issues[0].title,'Third')
+  } finally {Date.now=clock;await m.worker.deactivate()}
 })
 
 test('active PR checks refresh within one minute even when the repository revisions do not change',async()=>{

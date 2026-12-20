@@ -59,12 +59,13 @@ export type RepositoryActivity = {
   mergeQueueEntries?: {number:number;position?:number;title?:string}[]
   mergeQueueDepth?: number
   openIssueTotal?: number
+  completionHistory?: {periodDays:number; previous:number; recent:number}
   issuePageUnavailable?: true
   unavailableGroups?: ('issues'|'open'|'merged')[]
   closedIssues?: RepositoryActivity['issues']
   closedPulls?: RepositoryActivity['pulls']
   issues: {updatedAt?: number; number: number; title: string; url: string; assignees: string[]; labels: string[];
-    completedGoal?: true; goalEta?: number;
+    closedAt?:number; completedGoal?: true; goalEta?: number;
     /** Older snapshots may carry a child-only extrapolation in subIssues.eta. */
     blockedBy?:number[]; blockersPartial?:true
     subIssues?: {completed: number; total: number; eta?: number}}[]
@@ -72,7 +73,7 @@ export type RepositoryActivity = {
     updatedAt?: number; number: number; title: string; url: string; author: string; head: string; base: string
     draft: boolean; merged: boolean; review: string; checks: string; issues: number[]
     overlaps?: number[]; pathsPartial?: boolean; reviewers?: string[]; checkNote?: string
-    createdAt?:number; mergeStateStatus?:string; headRefName?:string; headRepository?:string
+    createdAt?:number; closedAt?:number; mergedAt?:number; mergeStateStatus?:string; headRefName?:string; headRepository?:string
     /** Exact same-repository branch with one closing issue in a complete open PR scan. */
     branchIssue?:number
     goalChecklist?:{completed:number; total:number}
@@ -145,6 +146,9 @@ const repositoryQuery = (fields:string,compact=false) => `query RepositoryActivi
     id nameWithOwner defaultBranchRef { name }
     mergeQueue { entries(first:30) { totalCount nodes { position pullRequest { number title } } } }
     issues(first:${issueLimit}, states:[OPEN], orderBy:{field:UPDATED_AT,direction:DESC}) { ${issueFields} }
+    delivery:issues(first:100, states:[CLOSED], orderBy:{field:UPDATED_AT,direction:DESC}) {
+      nodes { number updatedAt closedAt stateReason } pageInfo { hasNextPage }
+    }
     closedIssues:issues(first:${closedLimit}, states:[CLOSED], orderBy:{field:UPDATED_AT,direction:DESC}) {
       nodes { number title updatedAt closedAt stateReason subIssuesSummary { completed total }
         subIssues(first:${childLimit}) { nodes { id state stateReason closedAt } pageInfo { hasNextPage } }
@@ -277,13 +281,14 @@ async function queryRepository(repository:string, document:string, gh:GhRunner, 
   const [owner, name] = repository.split('/')
   const raw = await gh(['api', '--hostname', 'github.com', 'graphql', '-f', 'query=' + document,
     '-f', 'owner=' + owner, '-f', 'name=' + name, ...(after===undefined ? [] : ['-f','after='+after])])
+  const observedAt=Date.now()
   if (Buffer.byteLength(raw) > 2 * 1024 * 1024) throw new Error('Repository activity exceeds read limit')
   let reply
   try { reply = JSON.parse(raw) } catch { throw new Error('Invalid GitHub activity response') }
   const repo = reply?.data?.repository
   if (typeof repo?.nameWithOwner !== 'string' || repo.nameWithOwner.toLowerCase() !== repository)
     throw new Error('Repository activity identity unavailable')
-  return reply
+  return {...reply,observedAt}
 }
 
 const repositoryMergePool=createPullMergePool()
@@ -524,7 +529,7 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
   // A denied optional queue field does not degrade the ordinary issue and PR feeds.
   const responsePartial = errors.some(error=>!queueError(error))
   const base = repo.defaultBranchRef?.name
-  const result: RepositoryActivity = {repository, base: branch(base) ? base : '', observedAt: Date.now(),
+  const result: RepositoryActivity = {repository, base: branch(base) ? base : '', observedAt: reply.observedAt,
     partial: responsePartial || !branch(base), issues: [], pulls: []}
   if (!window && branch(base) && !errors.some(error=>queueError(error) || !Array.isArray(error?.path) || error.path.length<2)) {
     const count=repo.mergeQueue===null ? 0 : repo.mergeQueue?.entries?.totalCount
@@ -672,9 +677,11 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
         if (positive(number) && state==='OPEN' && String(record(source).nameWithOwner).toLowerCase()===repository) blockedBy.push(number)
         else blockersPartial=true
       }
+      if (summary!==undefined && summary!==new Set(blockedBy).size) blockersPartial=true
     } else if (open && summary!==undefined && summary!==0) blockersPartial=true
     return {number:node.number,...(open && (summary===0 || Array.isArray(blockers.nodes)) && {blockedBy}),
       ...(blockersPartial && {blockersPartial:true as const}), ...updated(node), title: literal(node.title, 256), url: prefix + '/issues/' + node.number,
+      ...(!open && finish!==undefined && finish<=result.observedAt && {closedAt:finish}),
       ...(completedGoal && {completedGoal:true as const}), ...(valid && total > 0 ? {subIssues: {completed, total}} : {}),
       assignees: labels(node.assignees, 'login'), labels: labels(node.labels, 'name')}
   }
@@ -750,9 +757,10 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
       result.partial = true
       return
     }
-    if (merged) {
-      const at = typeof node.mergedAt === 'string' ? Date.parse(node.mergedAt) : NaN
-      if (!Number.isFinite(at)) { result.partial = true; return }
+    const mergedAt=sourceTime(node.mergedAt), closedAt=sourceTime(node.closedAt)
+    if (merged ? mergedAt===undefined || mergedAt>result.observedAt : node.mergedAt!=null) {
+      result.partial=true
+      return
     }
     const closing: number[] = []
     for (const issue of nodes(node.closingIssuesReferences, detailLimit)) {
@@ -765,6 +773,8 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
       node.mergeStateStatus === 'BEHIND' ? 'behind' : node.mergeStateStatus === 'BLOCKED' ? 'blocked' : undefined
     return {number: node.number, ...updated(node), title: literal(node.title, 256), url: prefix + '/pull/' + node.number,
       ...(createdAt!==undefined && {createdAt}),
+      ...(mergedAt!==undefined && {mergedAt}),
+      ...(closed && closedAt!==undefined && closedAt<=result.observedAt && {closedAt}),
       ...(typeof node.mergeStateStatus==='string' && {mergeStateStatus:node.mergeStateStatus.slice(0,32)}),
       ...(!merged && baseStatus ? {baseStatus} : {}),
       author: node.author === null ? '' : literal(record(node.author).login, 80),
@@ -917,6 +927,14 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
   result.closedPulls = []
   collect(result.closedIssues,repo.closedIssues,closedLimit,12 * 1024,node=>recent(node) ? issue(node) : undefined)
   collect(result.closedPulls,repo.closedPulls,closedLimit,12 * 1024,node=>recent(node) ? pull(node,false,true) : undefined)
+  // The display feeds can truncate independently. Only publish throughput for a
+  // complete open scope and two fully covered fortnights of issue history.
+  if (!responsePartial && more===false && result.openIssueTotal===result.issues.length &&
+      unique.size===result.issues.length && result.issues.every(i=>i.blockedBy && !i.blockersPartial)) {
+    const history=completionHistory(record(repo.delivery),record(repo.closedIssues),unique,result.observedAt)
+    if (history) result.completionHistory=history
+    else if (repo.delivery) result.partial=true
+  }
   // Open PRs can wait indefinitely on review or merge. An incomplete PR feed cannot rule that out.
   if (!responsePartial && !openPartial && Array.isArray(record(repo.closedIssues).nodes)) {
     const history = (record(repo.closedIssues).nodes as unknown[]).slice(0,closedLimit).map(record)
@@ -931,4 +949,49 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
     }
   }
   return result
+}
+
+function completionHistory(connection:Node, closedIssues:Node, seen:Set<unknown>, end:number) {
+  const more=record(connection.pageInfo).hasNextPage
+  const displayMore=record(closedIssues.pageInfo).hasNextPage
+  if (!Array.isArray(connection.nodes) || typeof more!=='boolean' || !Array.isArray(closedIssues.nodes)) return
+  if (typeof displayMore!=='boolean' || more && !displayMore) return
+  if (displayMore && (!closedIssues.nodes.length || !more && connection.nodes.length<=closedIssues.nodes.length)) return
+  const start=end-28*dayMs
+  // Both aliases describe the same closed issues. Never choose one outcome
+  // over a conflicting outcome or count an issue still in the open scope.
+  const displayed=new Map<number,Node>()
+  let boundary=end
+  for (const raw of closedIssues.nodes) {
+    const row=record(raw)
+    const updated=sourceTime(row.updatedAt)
+    if (!positive(row.number) || seen.has(row.number) || displayed.has(row.number) ||
+        updated===undefined || updated>boundary) return
+    boundary=updated
+    displayed.set(row.number,row)
+  }
+  let previous=0, recent=0, oldest=end
+  for (const raw of connection.nodes) {
+    const row=record(raw)
+    const updated=sourceTime(row.updatedAt), closed=sourceTime(row.closedAt)
+    if (!positive(row.number) || seen.has(row.number) || updated===undefined || updated>oldest ||
+        closed===undefined || closed>updated) return
+    const other=displayed.get(row.number)
+    // The shorter page can omit ties at its last update and older rows only.
+    if (!other) {
+      if (!displayMore || updated>boundary) return
+    } else if (other.stateReason!==row.stateReason || sourceTime(other.closedAt)!==closed ||
+        sourceTime(other.updatedAt)!==updated) return
+    displayed.delete(row.number)
+    seen.add(row.number)
+    oldest=updated
+    if (closed<=start) continue
+    if (row.stateReason==='NOT_PLANNED' || row.stateReason==='DUPLICATE') continue
+    if (row.stateReason!=='COMPLETED') return
+    if (closed>end-14*dayMs) recent++
+    else previous++
+  }
+  // GitHub orders by update, so unseen rows cannot have closed after this bound.
+  if (displayed.size || more && oldest>start) return
+  return {periodDays:28,previous,recent}
 }
