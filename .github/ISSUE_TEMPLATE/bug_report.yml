@@ -1,5 +1,5 @@
 name: Bug report
-description: Report a reproducible problem with Orca Autopilot.
+description: Report a reproducible problem with Orca Workstream.
 body:
   - type: markdown
     attributes:
@@ -9,7 +9,7 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: Give the Autopilot version or source revision, Orca version, and operating system.
+      description: Give the Orca Workstream version or source revision, Orca version, and operating system.
     validations:
       required: true
   - type: textarea

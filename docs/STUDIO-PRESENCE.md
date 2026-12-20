@@ -2,7 +2,7 @@
 
 The **Connected development team** shows workstations with a named report in this repository from the past 30 minutes. Your own workstation appears after sharing is enabled and its first report arrives. You can still see your local agents while sharing is off.
 
-Autopilot enables sharing by default on writable private and internal GitHub repositories registered locally in Orca. For public repositories it asks once for each repository and account. Choose **Keep private** to decline and **Share workstation** to change that decision later. The workstation report includes the name, branch names and agent types. GitHub attributes the commits to the publishing account. A developer with read access can observe peers before scheduler onboarding.
+Orca Workstream enables sharing by default on writable private and internal GitHub repositories registered locally in Orca. For public repositories it asks once for each repository and account. Choose **Keep private** to decline and **Share workstation** to change that decision later. The workstation report includes the name, branch names and agent types. GitHub attributes the commits to the publishing account. A developer with read access can observe peers before scheduler onboarding.
 
 The worker batches changed agent activity every two minutes and sends a heartbeat every five minutes. Each agent has a separate row, including agents that share a branch. Older publishers can supply a combined branch report.
 

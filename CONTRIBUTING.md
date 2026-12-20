@@ -1,4 +1,4 @@
-# Contributing to Orca Autopilot
+# Contributing to Orca Workstream
 
 ## Report a bug
 

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.0
+
+- Autopilot for Orca is now **Orca Workstream**. The existing `lukkaz.autopilot` installation, commands, settings, coordination records and permissions carry forward.
+- Select a local GitHub project to see recent completions, merges, open work, blockers and the observation time. Compare the estimated finish range for open issues with an optional deadline in **Delivery details**.
+
 ## 0.1.41
 
 - Opening the sidebar starts discovery immediately. Selecting a project loads its dashboard even while Orca is resolving the previous workspace.
