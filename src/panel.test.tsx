@@ -2589,13 +2589,13 @@ test('Atlas open PRs count as distinct work even with capped history and no nati
     try {
       await chooseProject(view,'Example')
       const baseline=loads
-      const grid=view.find({type:'Grid',text:/Working agents/})
-      assert.ok(grid)
-      const cells=view.findAll({type:'ListItem'}).filter(item=>item.path.startsWith(grid.path+'/'))
+      const metrics=view.findAll({type:'Markdown'}).filter(node=>/>(Queued|Active|Review|Merged)<h3>/.test(String(node.props.content)))
+      const cells=view.findAll({type:'ListItem'}).filter(item=>metrics.some(metric=>metric.path.startsWith(item.path+'/')))
       assert.equal(cells.length,4)
       for (const [index,label] of ['Queued','Active','Review','Merged'].entries()) {
         const cell=cells[index]
         const content=metricMarkup(view,label)
+        assert.equal(metrics[index].props.content,content)
         assert.ok(content.includes('>'+label+'<h3>'))
         assert.equal(content.includes('tabindex="0"'),index===0)
         assert.equal(cell.props.onPress,undefined)

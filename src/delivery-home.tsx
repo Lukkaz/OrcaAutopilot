@@ -29,10 +29,15 @@ function deadline(text:string) {
   const end=Date.parse(text+'T23:59:59.999Z')
   if (Number.isFinite(end) && new Date(end).toISOString().slice(0,10)===text) return end
 }
-function stamp(ms:number|undefined, dateOnly=false) {
+function stamp(ms:number|undefined) {
   if (ms===undefined || !Number.isFinite(new Date(ms).valueOf())) return 'Time unknown'
   const iso=new Date(ms).toISOString()
-  return dateOnly ? iso.slice(0,10) : iso.slice(0,10)+' '+iso.slice(11,16)+' UTC'
+  return iso.slice(0,10)+' '+iso.slice(11,16)+' UTC'
+}
+
+const dates=new Intl.DateTimeFormat('en-GB',{day:'numeric',month:'short',year:'numeric',timeZone:'UTC'})
+function finishRange(start:number,end:number) {
+  return dates.formatRange(start,end).replace(/[\u2009\u202f]/g,' ')
 }
 
 // Keep the timestamp honest across quiet scans. The panel otherwise ignores
@@ -62,7 +67,10 @@ export function deliveryHome(projectId:string,work:RepositoryWork) {
   const activity=work.unavailable ? undefined : work.sources[0]?.activity
   if (!activity) return <Text muted size="sm">{work.loading || !work.unavailable ?
     'Reading project delivery…' : 'Delivery unavailable. Check the GitHub connection and refresh.'}</Text>
-  const scope=JSON.stringify([projectId,activity.repository.toLowerCase()])
+  // Preserve the user-entered date across failed reads without letting an
+  // account change or a same-name replacement inherit it after a gap.
+  const identity=activity.issuePage ?? activity.mergedPage
+  const scope=JSON.stringify([projectId,activity.repository.toLowerCase(),identity?.repositoryId,identity?.viewerId])
   const saved=read(plan)
   const current:Plan=saved?.scope===scope ? saved : {scope,date:'',expanded:false}
   const due=deadline(current.date)
@@ -74,7 +82,6 @@ export function deliveryHome(projectId:string,work:RepositoryWork) {
   const history=activity.completionHistory
   const blocked=activity.issues.filter(i=>i.blockedBy?.length)
   const recent=data.events.filter(event=>!event.kind.endsWith('-open')).slice(0,4)
-  const first=stamp(forecast.earliestMs,true), last=stamp(forecast.latestMs,true)
   const knownEmpty=data.openIssues===0 && data.openPulls===0 && data.mergedPulls===0
   const counts=[
     data.openIssues===undefined ? 'Issues unknown' : data.openIssues+(data.openIssues===1?' open issue':' open issues'),
@@ -92,10 +99,17 @@ export function deliveryHome(projectId:string,work:RepositoryWork) {
     <Text size="xs" muted>{data.repository+' · '+stamp(data.observedAt)}</Text>
     <Text weight="medium">{counts.join(' · ')}</Text>
     {history && <Text size="sm">{forecast.samples+(forecast.samples===1?' issue':' issues')+' completed in '+forecast.periodDays+' days'}</Text>}
-    {blocked.length>0 && <Text tone="warning" size="sm">{blocked.slice(0,2).map(i=>
-      '#'+i.number+' blocked by '+i.blockedBy!.slice(0,3).map(n=>'#'+n).join(', ')).join(' · ')+
-      (blocked.length>2?' · +'+(blocked.length-2)+' more':'')}</Text>}
-    <Text size="sm">{forecast.state==='estimated' ? 'Open issues could finish '+first+(first===last?'':' – '+last)+' UTC' :
+    {(current.expanded ? blocked : blocked.slice(0,2)).map(issue=>{
+      const ids=issue.blockedBy!
+      const visible=current.expanded ? ids : ids.slice(0,3)
+      return <Text key={'blocked-'+issue.number} tone="warning" size="sm">
+        {'#'+issue.number+' blocked by '+visible.map(n=>'#'+n).join(', ')+
+          (ids.length>visible.length?' · +'+(ids.length-visible.length)+' more':'')+
+          (issue.blockersPartial?' · Partial list':'')}
+      </Text>
+    })}
+    {!current.expanded && blocked.length>2 && <Text size="xs" muted>{(blocked.length-2)+' more blocked in details'}</Text>}
+    <Text size="sm">{forecast.state==='estimated' ? 'Issue forecast · '+finishRange(forecast.earliestMs!,forecast.latestMs!)+' UTC' :
       messages[forecast.state]}</Text>
     {due!==undefined && forecast.state!=='empty' && <Row gap="xs" align="center" wrap>
       <Badge tone={tone}>{risk}</Badge><Text size="xs">{'Due '+current.date+' UTC'}</Text>

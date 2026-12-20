@@ -47,7 +47,7 @@ test('delivery uses terminal event times, compares valid deadlines and clears on
     assert.ok(view.find({type:'Heading',text:'Orca Workstream'}))
     assert.ok(view.find({type:'Text',text:'1 open issue · 1 open PR'}))
     assert.ok(view.find({type:'Text',text:'6 issues completed in 28 days'}))
-    assert.ok(view.find({type:'Text',text:'Open issues could finish 2026-12-23 – 2026-12-26 UTC'}))
+    assert.ok(view.find({type:'Text',text:/Issue forecast · 23\s*–\s*26 Dec 2026 UTC/}))
     assert.ok(view.find({type:'Link',text:'Merged PR #3'}))
     assert.ok(view.find({type:'Text',text:'2026-12-18 12:00 UTC'}))
     await view.press(details)
@@ -85,7 +85,7 @@ test('issue-only delivery refreshes in a minute, expires under unchanged data an
     advance(301_000)
     await view.post('dashboard.inventoryChanged',inventory)
     assert.ok(view.find({type:'Badge',text:'Stale snapshot'}))
-    assert.equal(view.find({text:/Open issues could finish/}),null)
+    assert.equal(view.find({text:/Issue forecast ·/}),null)
     failure=true
     await view.press({label:'Refresh'})
     assert.ok(view.find({type:'Text',text:/Delivery unavailable/}))
@@ -100,16 +100,75 @@ test('issue-only delivery refreshes in a minute, expires under unchanged data an
 
 test('delivery names blocking dependencies and does not turn incomplete evidence into zero',async()=>{
   const data=sample()
-  data.issues[0].blockedBy=[8,9]
+  data.issues[0].blockedBy=[8,9,10,11,12]
   data.partial=true
   delete data.openPullTotal
   await run(async()=>data,async view=>{
     assert.ok(view.find({type:'Badge',text:'Partial snapshot'}))
-    assert.ok(view.find({type:'Text',text:'#1 blocked by #8, #9'}))
+    assert.ok(view.find({type:'Text',text:'#1 blocked by #8, #9, #10 · +2 more'}))
     assert.ok(view.find({type:'Text',text:'1 open issue · PRs unknown'}))
-    assert.equal(view.find({text:/Open issues could finish/}),null)
+    assert.equal(view.find({text:/Issue forecast ·/}),null)
     await view.press(details)
+    assert.ok(view.find({type:'Text',text:'#1 blocked by #8, #9, #10, #11, #12'}))
     await view.type(deadline,'2027-01-15',{replace:true})
     assert.ok(view.find({type:'Badge',text:'Risk unknown'}))
+  })
+})
+
+test('a failed background read retains a deadline only for the verified checkout and account',async()=>{
+  let failed=false, repositoryId='original', viewerId='me'
+  await run(async()=>{
+    if (failed) throw new Error('Temporary failure')
+    return {...sample(),issuePage:{total:1,after:null,repositoryId,viewerId}}
+  },async(view,advance)=>{
+    await view.press(details)
+    await view.type(deadline,'2026-12-24',{replace:true})
+    failed=true
+    advance(60_000)
+    await view.post('dashboard.inventoryChanged',inventory)
+    assert.equal(view.find({type:'Badge',text:'At risk'}),null)
+    failed=false
+    await view.press({label:'Refresh'})
+    assert.equal(view.valueOf(deadline),'2026-12-24')
+    assert.ok(view.find({type:'Badge',text:'At risk'}))
+
+    failed=true
+    await view.press({label:'Refresh'})
+    repositoryId='replacement'
+    failed=false
+    await view.press({label:'Refresh'})
+    await view.press(details)
+    assert.equal(view.valueOf(deadline),'')
+    await view.type(deadline,'2026-12-24',{replace:true})
+    await view.post('dashboard.inventoryChanged',{...inventory,projects:[],directoryPartial:true})
+    viewerId='new-account'
+    await view.post('dashboard.inventoryChanged',inventory)
+    await view.press(details)
+    assert.equal(view.valueOf(deadline),'')
+  })
+})
+
+test('a late read cannot transfer a deadline, risk or outcome after a project change',async()=>{
+  let hold=false, release!:(data:RepositoryActivity)=>void, start!:()=>void
+  const started=new Promise<void>(resolve=>{start=resolve})
+  await run(async id=>{
+    if (id==='first' && hold) {
+      start()
+      return new Promise<RepositoryActivity>(resolve=>{release=resolve})
+    }
+    return sample(id)
+  },async view=>{
+    await view.press(details)
+    await view.type(deadline,'2026-12-24',{replace:true})
+    hold=true
+    const refresh=view.press({label:'Refresh'})
+    await started
+    const selection=view.select(picker,'project:second')
+    release(sample())
+    await Promise.all([refresh,selection])
+    assert.ok(view.find({type:'Text',text:'second outcome'}))
+    assert.equal(view.find({type:'Badge',text:'At risk'}),null)
+    await view.press(details)
+    assert.equal(view.valueOf(deadline),'')
   })
 })

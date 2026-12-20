@@ -125,7 +125,6 @@ async function refreshRepository(id:string|null, invalidate=false, fresh=false) 
     if (version===repositoryVersion && read(selectedProject)===id) {
       syncRepositoryPages(id)
       const failed={projectId:id,loading:false,failure:cause instanceof Error?cause.message:String(cause)}
-      resetDelivery()
       if (!samePayload(read(repositoryRead),failed)) repositoryStore.replace(failed)
     }
   } finally {
@@ -345,6 +344,7 @@ function inventoryUpdate(value: ProjectInventory) {
   const previous=read(inventory)
   const before=previous?.projects.find(p=>p.id===selected)
   const after=value.projects.find(p=>p.id===selected)
+  if (eligibleRepository(before) && !eligibleRepository(after)) resetDelivery()
   // Keep inspect-only registrations scoped through outages. A live observation
   // can update a name or server without changing the selected ID.
   if (after) {
@@ -1047,11 +1047,15 @@ function metricStrip(tasks:DashboardTask[],work:RepositoryWork,complete:boolean,
   const observedMerges=new Set(work.merged.map(row=>row.pr.number)).size
   const exactMerges=activity && mergedTotal(activity,observedMerges)
   const mergedDisplay=!visible ? '\u2014' : exactMerges!==undefined ? String(exactMerges) : observedMerges ? observedMerges+'+' : '\u2014'
-  return <Grid columns={4} gap="sm">
-    {headlineMetric('Queued',queued,undefined,queueTitle(rows,observedCount,completeQueue,observed))}
-    {headlineMetric('Active',active,evidence.activeComplete ? 'Working agents' : evidence.activeObserved ? 'Working agents observed' : 'Agent count unavailable')}
-    {headlineMetric('Review',reviewDisplay)}
-    {headlineMetric('Merged',mergedDisplay)}
+  return <Grid minItemWidth="md" gap="xs">
+    <Grid columns={2} gap="xs">
+      {headlineMetric('Queued',queued,undefined,queueTitle(rows,observedCount,completeQueue,observed))}
+      {headlineMetric('Active',active,evidence.activeComplete ? 'Working agents' : evidence.activeObserved ? 'Working agents observed' : 'Agent count unavailable')}
+    </Grid>
+    <Grid columns={2} gap="xs">
+      {headlineMetric('Review',reviewDisplay)}
+      {headlineMetric('Merged',mergedDisplay)}
+    </Grid>
   </Grid>
 }
 
