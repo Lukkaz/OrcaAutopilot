@@ -9,6 +9,24 @@ export function resetDelivery() {
   if (read(plan)) set(plan,null)
 }
 
+function deliveryScope(projectId:string,activity:RepositoryActivity) {
+  const {issuePage,mergedPage}=activity
+  const identity=issuePage ?? mergedPage
+  const verified=!!identity?.viewerId?.trim() && !!identity.repositoryId?.trim() &&
+    (!issuePage || !mergedPage || (issuePage.viewerId===mergedPage.viewerId && issuePage.repositoryId===mergedPage.repositoryId))
+  return {verified,scope:JSON.stringify([projectId,activity.repository.toLowerCase(),
+    verified ? identity?.repositoryId : null,verified ? identity?.viewerId : null])}
+}
+
+// Compare against the owner of the saved plan even if a failed read cleared
+// the last repository snapshot. A mismatch permanently retires that plan.
+export function acceptDelivery(projectId:string,activity:RepositoryActivity) {
+  const saved=read(plan)
+  if (!saved) return
+  const {scope,verified}=deliveryScope(projectId,activity)
+  if (!verified || saved.scope!==scope) resetDelivery()
+}
+
 const outcomes:Record<HomeEvent['kind'],string>={
   'issue-completed':'Completed issue','issue-closed':'Closed issue','pr-merged':'Merged PR',
   'pr-closed':'Closed PR without merge','issue-open':'Updated open issue','pr-open':'Updated open PR'
@@ -69,11 +87,10 @@ export function deliveryHome(projectId:string,work:RepositoryWork) {
     'Reading project delivery…' : 'Delivery unavailable. Check the GitHub connection and refresh.'}</Text>
   // Preserve the user-entered date across failed reads without letting an
   // account change or a same-name replacement inherit it after a gap.
-  const identity=activity.issuePage ?? activity.mergedPage
-  const scope=JSON.stringify([projectId,activity.repository.toLowerCase(),identity?.repositoryId,identity?.viewerId])
+  const {scope,verified}=deliveryScope(projectId,activity)
   const saved=read(plan)
   const current:Plan=saved?.scope===scope ? saved : {scope,date:'',expanded:false}
-  const due=deadline(current.date)
+  const due=verified ? deadline(current.date) : undefined
   const invalid=!!current.date && due===undefined
   const now=Date.now()
   const data=buildHomeData(activity,now,due)
@@ -118,10 +135,12 @@ export function deliveryHome(projectId:string,work:RepositoryWork) {
       !data.events.length && <Text muted size="sm">{knownEmpty && !data.incomplete && !data.stale ?
         'No issues or pull requests in this snapshot.' : 'No recent outcomes available.'}</Text>}
     {current.expanded && <Stack gap="sm">
-      <Input label="Deadline (UTC)" placeholder="YYYY-MM-DD" value={current.date} maxLength={10} invalid={invalid}
-        onChange={date=>set(plan,{...current,date})}/>
-      {invalid && <Text size="xs" tone="warning">Enter a valid date in YYYY-MM-DD format.</Text>}
-      <Text size="xs" muted>Uses the end of the day in UTC. Cleared when you switch projects.</Text>
+      {verified ? <>
+        <Input label="Deadline (UTC)" placeholder="YYYY-MM-DD" value={current.date} maxLength={10} invalid={invalid}
+          onChange={date=>set(plan,{...current,date})}/>
+        {invalid && <Text size="xs" tone="warning">Enter a valid date in YYYY-MM-DD format.</Text>}
+        <Text size="xs" muted>Uses the end of the day in UTC. Cleared when you switch projects.</Text>
+      </> : <Text size="xs" muted>Refresh to verify the repository and account before comparing a deadline.</Text>}
       <Text size="sm">{history ? 'Completed per 14 days · '+history.previous+' previous · '+history.recent+' latest' :
         'The full completion history is unavailable.'}</Text>
       <Text muted size="xs">{forecast.assumptions}</Text>

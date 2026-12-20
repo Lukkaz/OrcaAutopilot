@@ -20,6 +20,7 @@ function sample(id='first'):RepositoryActivity {
   const pr={number:2,title:'PR title',url:url+'/pull/2',updatedAt:at,author:'dev',issues:[],head:'a',base:'main',
     draft:false,merged:false,review:'NONE',checks:'SUCCESS'}
   return {repository,observedAt:at,base:'main',partial:false,openIssueTotal:1,openPullTotal:1,mergedPullTotal:7,
+    issuePage:{total:1,after:null,repositoryId:'repo-'+id,viewerId:'viewer'},
     issues:[issue],pulls:[pr,{...pr,merged:true,number:3,mergedAt:at-day,url:url+'/pull/3',title:id+' outcome'}],
     closedIssues:[{...issue,number:4,completedGoal:true,closedAt:at-2*day,url:url+'/issues/4'},
       {...issue,number:5,closedAt:at-3*day,url:'https://other.invalid/'}],
@@ -116,7 +117,8 @@ test('delivery names blocking dependencies and does not turn incomplete evidence
 })
 
 test('a failed background read retains a deadline only for the verified checkout and account',async()=>{
-  let failed=false, repositoryId='original', viewerId='me'
+  let failed=false, repositoryId='original'
+  const viewerId='me'
   await run(async()=>{
     if (failed) throw new Error('Temporary failure')
     return {...sample(),issuePage:{total:1,after:null,repositoryId,viewerId}}
@@ -141,8 +143,47 @@ test('a failed background read retains a deadline only for the verified checkout
     assert.equal(view.valueOf(deadline),'')
     await view.type(deadline,'2026-12-24',{replace:true})
     await view.post('dashboard.inventoryChanged',{...inventory,projects:[],directoryPartial:true})
-    viewerId='new-account'
     await view.post('dashboard.inventoryChanged',inventory)
+    await view.press(details)
+    assert.equal(view.valueOf(deadline),'')
+  })
+})
+
+test('changing only the viewer retires a deadline permanently, including across two failed reads',async()=>{
+  let viewer='alice'
+  await run(async()=>{
+    if (!viewer) throw new Error('offline')
+    return {...sample(),issuePage:{total:1,after:null,repositoryId:'repo',viewerId:viewer}}
+  },async view=>{
+    await view.press(details)
+    await view.type(deadline,'2026-12-24',{replace:true})
+    for (const next of ['','bob','','alice']) {
+      viewer=next
+      await view.press({label:'Refresh'})
+      assert.equal(view.find({type:'Badge',text:'At risk'}),null)
+    }
+    await view.press(details)
+    assert.equal(view.valueOf(deadline),'')
+  })
+})
+
+test('missing and contradictory page identities prevent deadline reuse or entry',async()=>{
+  let data=sample()
+  await run(async()=>data,async view=>{
+    await view.press(details)
+    await view.type(deadline,'2026-12-24',{replace:true})
+    for (const state of ['missing','missing','conflicting']) {
+      data=sample()
+      if (state==='missing') delete data.issuePage
+      else data.mergedPage={...data.issuePage!,viewerId:'other'}
+      await view.press({label:'Refresh'})
+      await view.press(details)
+      assert.ok(view.find({type:'Text',text:/Refresh to verify the repository and account/}))
+      assert.equal(view.find(deadline),null)
+      assert.equal(view.find({type:'Badge',text:'At risk'}),null)
+    }
+    data=sample()
+    await view.press({label:'Refresh'})
     await view.press(details)
     assert.equal(view.valueOf(deadline),'')
   })
@@ -164,7 +205,11 @@ test('a late read cannot transfer a deadline, risk or outcome after a project ch
     const refresh=view.press({label:'Refresh'})
     await started
     const selection=view.select(picker,'project:second')
-    release(sample())
+    await new Promise<void>(resolve=>setImmediate(resolve))
+    try {
+      assert.ok(view.find({type:'Text',text:'second outcome'}))
+      assert.equal(view.find({type:'Badge',text:'At risk'}),null)
+    } finally {release(sample())}
     await Promise.all([refresh,selection])
     assert.ok(view.find({type:'Text',text:'second outcome'}))
     assert.equal(view.find({type:'Badge',text:'At risk'}),null)

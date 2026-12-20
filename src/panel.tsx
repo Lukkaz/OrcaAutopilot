@@ -9,7 +9,7 @@ import type { RepositoryActivity } from './repository-activity'
 import { projectQueue, type ProjectQueueRow } from './project-queue'
 import { projectWorkEvidence } from './project-work-evidence'
 import { projectActivity } from './project-activity'
-import { deliveryChanged, deliveryHome, resetDelivery } from './delivery-home'
+import { acceptDelivery, deliveryChanged, deliveryHome, resetDelivery } from './delivery-home'
 import { assignmentRoles } from './assignment-effort'
 import {branchFreshFor, estimatedTimeRemaining, etaStatus, freshForecast, turnPercentRemaining} from './forecast-display'
 import {pagedSection} from './item-pager'
@@ -114,6 +114,7 @@ async function refreshRepository(id:string|null, invalidate=false, fresh=false) 
     }
     await syncRepositoryPages(id,result,fresh,repositoryListVisible,prior)
     if (version!==repositoryVersion || read(selectedProject)!==id) return
+    acceptDelivery(id,result)
     const cached=read(repositoryRead)?.activity
     const report=read(overview)
     const clockChanged=cached && Math.floor(cached.observedAt/60_000)!==Math.floor(result.observedAt/60_000)
