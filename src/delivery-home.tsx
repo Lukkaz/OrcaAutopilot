@@ -91,13 +91,13 @@ export function deliveryHome(projectId:string,work:RepositoryWork) {
     </Row>
     <Text size="xs" muted>{data.repository+' · '+stamp(data.observedAt)}</Text>
     <Text weight="medium">{counts.join(' · ')}</Text>
-    {history && <Text size="sm">{forecast.samples+' issues completed in '+forecast.periodDays+' days'}</Text>}
+    {history && <Text size="sm">{forecast.samples+(forecast.samples===1?' issue':' issues')+' completed in '+forecast.periodDays+' days'}</Text>}
     {blocked.length>0 && <Text tone="warning" size="sm">{blocked.slice(0,2).map(i=>
       '#'+i.number+' blocked by '+i.blockedBy!.slice(0,3).map(n=>'#'+n).join(', ')).join(' · ')+
       (blocked.length>2?' · +'+(blocked.length-2)+' more':'')}</Text>}
     <Text size="sm">{forecast.state==='estimated' ? 'Open issues could finish '+first+(first===last?'':' – '+last)+' UTC' :
       messages[forecast.state]}</Text>
-    {due!==undefined && <Row gap="xs" align="center" wrap>
+    {due!==undefined && forecast.state!=='empty' && <Row gap="xs" align="center" wrap>
       <Badge tone={tone}>{risk}</Badge><Text size="xs">{'Due '+current.date+' UTC'}</Text>
     </Row>}
     {recent.length>0 ? eventRow(recent[0],data.repository) :

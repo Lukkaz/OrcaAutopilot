@@ -109,6 +109,7 @@ async function refreshRepository(id:string|null, invalidate=false, fresh=false) 
     if (prior && (prior.repository!==result.repository || prior.issuePage && result.issuePage &&
       (prior.issuePage.viewerId!==result.issuePage.viewerId || prior.issuePage.repositoryId!==result.issuePage.repositoryId) ||
       prior.mergedPage && result.mergedPage && (prior.mergedPage.viewerId!==result.mergedPage.viewerId || prior.mergedPage.repositoryId!==result.mergedPage.repositoryId))) {
+      resetDelivery()
       resetRepositoryView()
     }
     await syncRepositoryPages(id,result,fresh,repositoryListVisible,prior)
