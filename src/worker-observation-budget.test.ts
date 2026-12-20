@@ -273,6 +273,27 @@ test('in-flight pipeline rows cannot cross a replacement repository or a change 
   }
 })
 
+test('manual refresh replaces an in-flight issue snapshot even at the same revision',async()=>{
+  const m=await desktop('developer')
+  const read=(refresh=false)=>m.worker.request('dashboard.repositoryActivity',{projectId:'p0',refresh})
+  let release!:()=>void
+  try {
+    const captured=new Promise<void>(resolve=>m.hold(new Promise<void>(r=>{release=r}),resolve))
+    m.issue('Before')
+    const first=read()
+    await captured
+    m.issue('After')
+    const refreshed=read(true)
+    // Drain the mock host's microtasks while the first response is held.
+    await new Promise(resolve=>setTimeout(resolve,0))
+    release()
+    assert.equal((await first).issues[0].title,'Before')
+    assert.equal((await refreshed).issues[0].title,'After')
+    assert.equal((await read()).issues[0].title,'After')
+    assert.equal(m.requests.filter(s=>s==='activity:team/p0').length,2)
+  } finally {release();await m.worker.deactivate()}
+})
+
 test('issue-only activity refreshes within a minute, isolates projects and honors explicit refresh',async()=>{
   const clock=Date.now
   let now=clock()

@@ -177,6 +177,21 @@ test('recovers an off-page worktree and includes unresolved peers beyond the ric
   assert.equal((await read()).pulls.some(p=>p.number===12),false)
 })
 
+test('delayed linked PR enrichment cannot refresh the issue observation or shift a fortnight boundary',async t=>{
+  const now=Date.now()
+  let clock=now
+  t.mock.method(Date,'now',()=>clock)
+  const closedAt=new Date(now-14*86400000+1000).toISOString()
+  const activity=await readRepositoryActivity('team/repo',async args=>{
+    if (args[5].includes('query LinkedOpenPulls')) clock+=7*60_000
+    return JSON.stringify({data:{viewer:{id:'V1'},repository:{...repo,id:'R1',issues:{...page([]),totalCount:0},
+      delivery:page([{number:100,closedAt,updatedAt:closedAt,stateReason:'COMPLETED'}])}}})
+  },undefined,{viewerId:'V1',repositoryId:'R1',selections:[{projectId:'p',workspaceId:'w',branch:'feature',number:12}]})
+  assert.equal(clock,now+7*60_000)
+  assert.equal(activity.observedAt,now)
+  assert.equal(activity.completionHistory?.recent,1)
+})
+
 test('reads current-head milestones for a blocked review and rejects mismatched supplemental heads',async()=>{
   const {current,at}=linkedPullFixture()
   let sideHead=head
@@ -245,7 +260,7 @@ test('carries an earlier estimate, caches verified older timelines and scores cl
     const item={...current,createdAt:at(25)}
     return readRepositoryActivity('team/repo',async args=>{
       const older=args[5].includes('query OlderGoalHistory')
-      if (older) archiveCalls++
+      if (older) { archiveCalls++; observedAt+=1000 }
       const goalHistory=older ? (archiveCalls===1 ? {nodes:history,pageInfo:{hasNextPage:true,endCursor:'last'}} :
         {nodes:[sample(25,true)],pageInfo:{hasNextPage:false}}) : {nodes:[],pageInfo:{hasNextPage:secondPage,endCursor:'next'}}
       return JSON.stringify({data:{viewer:{id:'viewer'},repository:{...repo,id:'repo',open:page(completion ? [] : [item]),
@@ -257,6 +272,8 @@ test('carries an earlier estimate, caches verified older timelines and scores cl
   assert.equal(carried.checkpointAccuracy?.issued,1)
   assert.equal(journal[0].source,'earlier')
   const extended=await tracked(true)
+  assert.equal(extended.observedAt,now+2000)
+  assert.equal(archive.at,extended.observedAt)
   assert.equal(extended.pulls[0].goalForecastRange?.cohort,'checkpoint')
   assert.equal(extended.pulls[0].goalForecastRange?.samples,4)
   assert.equal(journal[0].checkpointModel,3)
@@ -786,6 +803,12 @@ test('Home evidence uses terminal timestamps, excludes other closures and requir
     merged:page([{...pull,number:33,mergedAt:at(2)}]),closedPulls:page([{...pull,number:34,updatedAt:at(0),closedAt:at(4)}])}
   const result=await read({...fields,delivery:page(history)})
   assert.deepEqual(result.completionHistory,{periodDays:28,previous:2,recent:2})
+  for (const conflict of [{stateReason:'NOT_PLANNED'},{number:issue.number},{closedAt:at(3)}]) {
+    const activity=await read({...fields,delivery:page(history),
+      closedIssues:page([{...issue,...history[0],...conflict}])})
+    assert.equal(activity.completionHistory,undefined)
+    assert.equal(activity.partial,true)
+  }
   assert.equal(result.closedIssues?.[0].closedAt,Date.parse(history[0].closedAt))
   assert.equal(result.closedIssues?.[1].completedGoal,undefined)
   assert.equal(result.pulls.find(p=>p.merged)?.mergedAt,Date.parse((fields.merged.nodes[0] as {mergedAt:string}).mergedAt))

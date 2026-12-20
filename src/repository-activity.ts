@@ -281,13 +281,14 @@ async function queryRepository(repository:string, document:string, gh:GhRunner, 
   const [owner, name] = repository.split('/')
   const raw = await gh(['api', '--hostname', 'github.com', 'graphql', '-f', 'query=' + document,
     '-f', 'owner=' + owner, '-f', 'name=' + name, ...(after===undefined ? [] : ['-f','after='+after])])
+  const observedAt=Date.now()
   if (Buffer.byteLength(raw) > 2 * 1024 * 1024) throw new Error('Repository activity exceeds read limit')
   let reply
   try { reply = JSON.parse(raw) } catch { throw new Error('Invalid GitHub activity response') }
   const repo = reply?.data?.repository
   if (typeof repo?.nameWithOwner !== 'string' || repo.nameWithOwner.toLowerCase() !== repository)
     throw new Error('Repository activity identity unavailable')
-  return reply
+  return {...reply,observedAt}
 }
 
 const repositoryMergePool=createPullMergePool()
@@ -528,7 +529,7 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
   // A denied optional queue field does not degrade the ordinary issue and PR feeds.
   const responsePartial = errors.some(error=>!queueError(error))
   const base = repo.defaultBranchRef?.name
-  const result: RepositoryActivity = {repository, base: branch(base) ? base : '', observedAt: Date.now(),
+  const result: RepositoryActivity = {repository, base: branch(base) ? base : '', observedAt: reply.observedAt,
     partial: responsePartial || !branch(base), issues: [], pulls: []}
   if (!window && branch(base) && !errors.some(error=>queueError(error) || !Array.isArray(error?.path) || error.path.length<2)) {
     const count=repo.mergeQueue===null ? 0 : repo.mergeQueue?.entries?.totalCount
@@ -930,8 +931,9 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
   // complete open scope and two fully covered fortnights of issue history.
   if (!responsePartial && more===false && result.openIssueTotal===result.issues.length &&
       unique.size===result.issues.length && result.issues.every(i=>i.blockedBy && !i.blockersPartial)) {
-    const history=completionHistory(record(repo.delivery),unique,result.observedAt)
+    const history=completionHistory(record(repo.delivery),record(repo.closedIssues),unique,result.observedAt)
     if (history) result.completionHistory=history
+    else if (repo.delivery) result.partial=true
   }
   // Open PRs can wait indefinitely on review or merge. An incomplete PR feed cannot rule that out.
   if (!responsePartial && !openPartial && Array.isArray(record(repo.closedIssues).nodes)) {
@@ -949,16 +951,27 @@ function projectActivity(repository:string, reply:Awaited<ReturnType<typeof quer
   return result
 }
 
-function completionHistory(connection:Node, seen:Set<unknown>, end:number) {
+function completionHistory(connection:Node, closedIssues:Node, seen:Set<unknown>, end:number) {
   const more=record(connection.pageInfo).hasNextPage
-  if (!Array.isArray(connection.nodes) || typeof more!=='boolean') return
+  if (!Array.isArray(connection.nodes) || typeof more!=='boolean' || !Array.isArray(closedIssues.nodes)) return
   const start=end-28*dayMs
+  // Both aliases describe the same closed issues. Never choose one outcome
+  // over a conflicting outcome or count an issue still in the open scope.
+  const displayed=new Map<number,Node>()
+  for (const raw of closedIssues.nodes) {
+    const row=record(raw)
+    if (!positive(row.number) || seen.has(row.number) || displayed.has(row.number)) return
+    displayed.set(row.number,row)
+  }
   let previous=0, recent=0, oldest=end
   for (const raw of connection.nodes) {
     const row=record(raw)
     const updated=sourceTime(row.updatedAt), closed=sourceTime(row.closedAt)
     if (!positive(row.number) || seen.has(row.number) || updated===undefined || updated>oldest ||
         closed===undefined || closed>updated) return
+    const other=displayed.get(row.number)
+    if (other && (other.stateReason!==row.stateReason || sourceTime(other.closedAt)!==closed)) return
+    displayed.delete(row.number)
     seen.add(row.number)
     oldest=updated
     if (closed<=start) continue
@@ -968,6 +981,6 @@ function completionHistory(connection:Node, seen:Set<unknown>, end:number) {
     else previous++
   }
   // GitHub orders by update, so unseen rows cannot have closed after this bound.
-  if (more && oldest>start) return
+  if (displayed.size || more && oldest>start) return
   return {periodDays:28,previous,recent}
 }

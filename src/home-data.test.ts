@@ -21,6 +21,16 @@ test('Home keeps one latest observation per number and separates outcome clocks 
   assert.equal(buildHomeData(undefined,now).events.length,0)
 })
 
+test('Home prefers a verified merge on ties and abstains on a tied issue closure',()=>{
+  const merged={...pr,merged:true,mergedAt:now}
+  for (const pulls of [[pr,merged],[merged,pr]]) {
+    const data=buildHomeData({...snapshot,pulls,closedIssues:[{...issue,closedAt:now}]},now)
+    assert.equal(data.events.find(e=>e.number===pr.number)?.kind,'pr-merged')
+    assert.equal(data.forecast.state,'incomplete')
+    assert.equal(data.forecast.earliestMs,undefined)
+  }
+})
+
 test('Home projects fixed issue scope using observed periods and explicit deadlines only',()=>{
   const forecast=(days?:number)=>buildHomeData(snapshot,now,days===undefined ? undefined : now+days*day).forecast
   const f=forecast()

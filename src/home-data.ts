@@ -36,7 +36,8 @@ export function buildHomeData(snapshot:RepositoryActivity|null|undefined, nowMs:
       incomplete=true
       at=undefined
     }
-    if (!prior || (prior.at ?? -Infinity)<(at ?? -Infinity))
+    if (!prior || (prior.at ?? -Infinity)<(at ?? -Infinity) ||
+        kind==='pr-merged' && at!==undefined && prior.at===at)
       events.set(number,{number,url,title,kind,at})
   }
   for (const issue of snapshot?.issues ?? []) add(issue,'issue-open',issue.updatedAt)
@@ -57,6 +58,7 @@ export function buildHomeData(snapshot:RepositoryActivity|null|undefined, nowMs:
     deadlineMs:Number.isSafeInteger(deadlineMs) ? deadlineMs : undefined
   }
   const scopeKnown=snapshot && remaining===snapshot.issues.length &&
+    !snapshot.closedIssues?.some(closed=>snapshot.issues.some(open=>open.number===closed.number)) &&
     snapshot.issues.every(i=>i.blockedBy && !i.blockersPartial && events.get(i.number)?.kind==='issue-open') &&
     new Set(snapshot.issues.map(i=>i.number)).size===remaining && !snapshot.unavailableGroups?.includes('issues')
   if (!snapshot) forecast.state='unavailable'

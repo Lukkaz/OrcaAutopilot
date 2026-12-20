@@ -1145,6 +1145,9 @@ export function register(orca: OrcaWorkerApi, adapters = defaults) {
   async function readProjectActivity(projectId:string, expectedRepository?:string, fresh=false) {
     const {result,origin}=await withObservation(projectId,expectedRepository,async repo=>{
       const binding=await bindObservation(repo,!!expectedRepository || fresh)
+      // Detach a read captured before the user's refresh. Passive callers
+      // still share the new flight and forecast writes remain serialized.
+      if (fresh) binding.scope.sources?.invalidateActivity()
       const activity=await binding.remote.activity([projectId])
       if (!await stillCurrent(repo,binding,'activity')) throw new Error('GitHub account or repository changed.')
       return activity
